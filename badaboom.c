@@ -1,0 +1,2392 @@
+/*
+ * BADABOOM · Steppe Run — native Linux port of badaboom.html
+ *
+ * A pure software 3D renderer (scanline rasterizer, z-buffer, near clipping,
+ * 4 render styles) blitted to an X11 window with libxcb (MIT-SHM when the
+ * server has it, plain PutImage otherwise), with all sound synthesized and
+ * played through PipeWire. One file, no other assets.
+ *
+ * Build:
+ *   cc -O2 -o badaboom badaboom.c $(pkg-config --cflags --libs xcb xcb-shm libpipewire-0.3) -lm -lpthread
+ * Packages: Debian/Ubuntu  libxcb1-dev libxcb-shm0-dev libpipewire-0.3-dev
+ *           Fedora         libxcb-devel pipewire-devel
+ *           Arch           libxcb pipewire
+ * Run:
+ *   ./badaboom [--fullscreen] [--size WxH] [--res 160..800] [--renderer 1-4] [--fps N, 0 = uncapped]
+ *
+ * Controls are the browser version's: WASD move, mouse look, Shift sprint,
+ * Space jump / climb out, C crouch, click or F shotgun, R reload, V 1st/3rd
+ * person, 1-4 renderer, [ ] resolution, M mute, Esc or P pause. Native extras:
+ * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
+ *
+ * The world, textures, sky, drones and rules follow badaboom.html line for
+ * line: the same seeded RNG (mulberry32) and hash noise generate the same
+ * steppe, trenches, trees and points of interest as the browser version.
+ * Best score is kept in $XDG_DATA_HOME/badaboom_best (or ~/.badaboom_best).
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <errno.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <xcb/xcb.h>
+#include <xcb/shm.h>
+#include <pipewire/pipewire.h>
+#include <spa/param/audio/format-utils.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#define TAU (M_PI*2)
+
+static inline double clampd(double v,double a,double b){return v<a?a:v>b?b:v;}
+static inline int clampi(int v,int a,int b){return v<a?a:v>b?b:v;}
+static inline double lerp(double a,double b,double t){return a+(b-a)*t;}
+static inline double maxd(double a,double b){return a>b?a:b;}
+static inline double mind(double a,double b){return a<b?a:b;}
+static inline double hyp2(double a,double b){return sqrt(a*a+b*b);}
+static inline double hyp3(double a,double b,double c){return sqrt(a*a+b*b+c*c);}
+static inline double jsround(double x){return floor(x+0.5);}
+static double wrapA(double a){a=fmod(a+M_PI,TAU);if(a<0)a+=TAU;return a-M_PI;}
+
+/* seeded world RNG: mulberry32, bit-identical to the JS one */
+static uint32_t rngState=1;
+static void rngSeed(uint32_t a){rngState=a;}
+static double RNG(void){
+  rngState+=0x6D2B79F5u;uint32_t a=rngState;
+  uint32_t t=(a^(a>>15))*(1u|a);
+  t=(t+((t^(t>>7))*(61u|t)))^t;
+  return (double)(t^(t>>14))/4294967296.0;
+}
+static double rr(double a,double b){return a+(b-a)*RNG();}
+/* gameplay randomness (Math.random) */
+static uint64_t rndState=0x9E3779B97F4A7C15ull;
+static double frand(void){rndState^=rndState<<13;rndState^=rndState>>7;rndState^=rndState<<17;return (double)(rndState>>11)*(1.0/9007199254740992.0);}
+static double rnd(double a,double b){return a+(b-a)*frand();}
+
+static double hash2(int x,int y,int s){
+  uint32_t h=(uint32_t)x*374761393u+(uint32_t)y*668265263u+(uint32_t)s*1442695041u;
+  h=(h^(h>>13))*1274126177u;h^=h>>16;
+  return (double)h/4294967296.0;
+}
+static double vnoise(double x,double y,int s,int P){
+  int xi=(int)floor(x),yi=(int)floor(y);
+  double fx=x-floor(x),fy=y-floor(y),u=fx*fx*(3-2*fx),v=fy*fy*(3-2*fy);
+  int x1=xi+1,y1=yi+1;
+  if(P){xi=((xi%P)+P)%P;yi=((yi%P)+P)%P;x1=((x1%P)+P)%P;y1=((y1%P)+P)%P;}
+  double a=hash2(xi,yi,s),b=hash2(x1,yi,s),c=hash2(xi,y1,s),d=hash2(x1,y1,s);
+  return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v;
+}
+
+/* ---------------- 3x4 affine matrices ---------------- */
+typedef struct{double m[12];}M34;
+static const M34 I3={{1,0,0,0,0,1,0,0,0,0,1,0}};
+static M34 mMul(M34 a,M34 b){const double*A=a.m,*B=b.m;M34 r;double*R=r.m;
+  R[0]=A[0]*B[0]+A[1]*B[4]+A[2]*B[8];R[1]=A[0]*B[1]+A[1]*B[5]+A[2]*B[9];R[2]=A[0]*B[2]+A[1]*B[6]+A[2]*B[10];R[3]=A[0]*B[3]+A[1]*B[7]+A[2]*B[11]+A[3];
+  R[4]=A[4]*B[0]+A[5]*B[4]+A[6]*B[8];R[5]=A[4]*B[1]+A[5]*B[5]+A[6]*B[9];R[6]=A[4]*B[2]+A[5]*B[6]+A[6]*B[10];R[7]=A[4]*B[3]+A[5]*B[7]+A[6]*B[11]+A[7];
+  R[8]=A[8]*B[0]+A[9]*B[4]+A[10]*B[8];R[9]=A[8]*B[1]+A[9]*B[5]+A[10]*B[9];R[10]=A[8]*B[2]+A[9]*B[6]+A[10]*B[10];R[11]=A[8]*B[3]+A[9]*B[7]+A[10]*B[11]+A[11];
+  return r;}
+static M34 mT(double x,double y,double z){M34 r={{1,0,0,x,0,1,0,y,0,0,1,z}};return r;}
+static M34 mS(double x,double y,double z){M34 r={{x,0,0,0,0,y,0,0,0,0,z,0}};return r;}
+static M34 mRX(double a){double c=cos(a),s=sin(a);M34 r={{1,0,0,0,0,c,-s,0,0,s,c,0}};return r;}
+static M34 mRY(double a){double c=cos(a),s=sin(a);M34 r={{c,0,s,0,0,1,0,0,-s,0,c,0}};return r;}
+static M34 mRZ(double a){double c=cos(a),s=sin(a);M34 r={{c,-s,0,0,s,c,0,0,0,0,1,0}};return r;}
+static M34 mRaw(double a,double b,double c,double d,double e,double f,double g,double h,double i,double j,double k,double l){M34 r={{a,b,c,d,e,f,g,h,i,j,k,l}};return r;}
+static M34 mC(int n,...){va_list ap;va_start(ap,n);M34 r=va_arg(ap,M34);for(int i=1;i<n;i++)r=mMul(r,va_arg(ap,M34));va_end(ap);return r;}
+
+/* ---------------- pixels: 0x00RRGGBB ---------------- */
+#define PACK(r,g,b) ((uint32_t)(((int)(r))<<16|((int)(g))<<8|((int)(b))))
+
+/* ---------------- procedural 32x32 textures ---------------- */
+#define TS 32
+enum{TX_GRASS,TX_WHEAT,TX_SUN,TX_PLOW,TX_ROAD,TX_SCORCH,TX_DUCK,TX_PLANK,TX_SAND,TX_BARK,TX_LEAF,TX_OLIVE,TX_BURNT,TX_PLASTER,TX_ROOF,TX_CONC,TX_DRONE,TX_CRATE,TX_DIRT,TX_HAY,TX_FLAT,TX_FOREST,TX_CAMO,TX_SKIN,TX_BRICK,TX_COUNT};
+static uint32_t TEXD[TX_COUNT][TS*TS];
+static double TEXA[TX_COUNT][3];
+static double nz(int x,int y,int sc,int s){return vnoise((double)x/sc,(double)y/sc,s,TS/sc);}
+#define hh hash2
+#define RET(a,b,c) do{o[0]=(a);o[1]=(b);o[2]=(c);return;}while(0)
+static int imin3(int a,int b,int c){int m=a<b?a:b;return m<c?m:c;}
+static void texel(int id,int x,int y,double*o){
+  double k,r,g,b,q,n;
+  switch(id){
+  case TX_GRASS:
+    n=nz(x,y,8,1)*.6+nz(x,y,4,2)*.4;k=.72+.55*n;r=80*k;g=116*k;b=46*k;q=hh(x,y,3);
+    if(q>.9){r+=26;g+=32;b+=12;}else if(q<.08){r-=16;g-=20;b-=8;}
+    if(nz(x,y,16,4)>.7){r+=34;g+=16;b+=4;}RET(r,g,b);
+  case TX_WHEAT:
+    k=.86+.28*nz(x,y,8,5);r=214*k;g=176*k;b=86*k;if((x&3)==0){r*=.76;g*=.72;b*=.66;}
+    q=hh(x,y,6);if(q>.86){r+=24;g+=22;b+=10;}else if(q<.05){r*=.8;g*=.78;}RET(r,g,b);
+  case TX_SUN:{
+    k=.8+.4*nz(x,y,4,7);r=60*k;g=94*k;b=34*k;int cx=x>>3,cy=y>>3;double jx=hh(cx,cy,8)*2.4-1.2,jy=hh(cx,cy,9)*2.4-1.2,dx=x-(cx*8+3.5+jx),dy=y-(cy*8+3.5+jy),d=sqrt(dx*dx+dy*dy);
+    if(d<1.1){r=96;g=58;b=22;}else if(d<2.6){q=.9+.2*hh(x,y,10);r=238*q;g=192*q;b=36*q;}RET(r,g,b);}
+  case TX_PLOW:{k=.8+.35*nz(x,y,8,11);double f=(y&3)<2?1:.7;RET(112*k*f,84*k*f,60*k*f);}
+  case TX_ROAD:
+    k=.84+.3*nz(x,y,8,12);if(abs(x-8)<2||abs(x-24)<2)k*=.78;if(hh(x,y,13)>.94)k*=1.25;RET(134*k,118*k,94*k);
+  case TX_SCORCH:
+    k=.65+.55*nz(x,y,8,14);q=hh(x,y,15);if(q<.16)RET(28,24,22);if(q>.96)RET(124,118,108);RET(64*k,56*k,48*k);
+  case TX_DUCK:
+    if(y%6==5)RET(54,42,30);
+    k=.82+.25*nz(x,y,8,16)+.12*hh(0,y/6,17);RET(126*k,96*k,62*k);
+  case TX_PLANK:{int ly=y&7;if(ly==0)RET(50,38,26);if((x&15)==3&&ly==4)RET(70,70,72);k=.8+.18*hh(0,y>>3,18)+.14*nz(x,y,4,19);RET(128*k,96*k,62*k);}
+  case TX_SAND:{int row=y>>3,lx=(x+((row&1)?8:0))&15,ly=y&7,e=imin3(lx,15-lx,ly);if(7-ly<e)e=7-ly;if(e==0)RET(104,90,62);
+    k=(.84+.04*(e<3?e:3))*(.92+.16*nz(x,y,4,20));RET(178*k,158*k,110*k);}
+  case TX_BARK:k=.68+.42*hh(x,0,21)+.16*nz(x,y,8,22);RET(86*k,66*k,48*k);
+  case TX_LEAF:{int bx=x>>1,by=y>>1;q=hh(bx,by,23);if(hh(bx,by,24)<.12)RET(26,42,20);if(q>.93)RET(92,132,56);k=.7+.5*q;RET(52*k,88*k,36*k);}
+  case TX_OLIVE:k=.9+.14*nz(x,y,8,25);if((x&15)==0||(y&15)==0)k*=.72;if((x&15)==3&&(y&15)==3)k*=.6;RET(92*k,100*k,62*k);
+  case TX_BURNT:q=hh(x,y,26);if(q<.1)RET(28,24,22);if(nz(x,y,8,27)>.6){k=.8+.3*q;RET(148*k,78*k,40*k);}k=.7+.5*nz(x,y,4,28);RET(68*k,48*k,38*k);
+  case TX_PLASTER:
+    if(nz(x,y,16,29)>.66){int row=y>>2,lx=(x+((row&1)?4:0))&7;if((y&3)==0||lx==0)RET(150,140,128);k=.85+.25*hh(x>>3,row,30);RET(172*k,88*k,64*k);}
+    if(fabs(nz(x,y,4,31)-.5)<.03)RET(118,112,104);
+    k=.92+.1*nz(x,y,8,32);RET(216*k,210*k,194*k);
+  case TX_ROOF:k=((x&3)<2?1.06:.82)*(.9+.15*nz(x,y,8,33));if(nz(x,y,16,34)>.72)RET(96*k,112*k,80*k);RET(128*k,132*k,136*k);
+  case TX_CONC:k=.85+.22*nz(x,y,8,35)+.08*hh(x,y,36);RET(154*k,150*k,142*k);
+  case TX_DRONE:k=.9+.1*hh(x,y,37);if((x&15)==0)k*=.75;RET(60*k,62*k,66*k);
+  case TX_CRATE:
+    if(x<2||x>29||y<2||y>29)RET(66,78,44);
+    if((x&7)==0)RET(56,66,38);
+    if(y>12&&y<19&&x>6&&x<25&&x%3!=0&&y%3!=2)RET(196,192,160);
+    k=.88+.18*nz(x,y,4,38);RET(86*k,100*k,60*k);
+  case TX_DIRT:if(hh(x,y,41)>.95)RET(140,128,110);k=.74+.46*nz(x,y,8,39)+.1*nz(x,y,4,40);RET(110*k,88*k,64*k);
+  case TX_HAY:k=.82+.3*nz(x,y,4,42);if(hh(x,y,43)>.8)RET(226,198,120);RET(198*k,168*k,94*k);
+  case TX_FLAT:RET(255,255,255);
+  case TX_FOREST:if(hh(x,y,45)>.85)RET(112,86,46);k=.76+.45*nz(x,y,8,44);RET(60*k,78*k,40*k);
+  case TX_CAMO:if(hh(x>>1,y>>1,46)>.93)RET(58,56,42);if(nz(x,y,8,47)>.6)RET(76,86,52);if(nz(x,y,4,48)>.66)RET(142,128,96);RET(110,112,78);
+  case TX_SKIN:k=.95+.08*hh(x,y,49);RET(208*k,166*k,134*k);
+  case TX_BRICK:{int row=y>>2,ox=(row&1)?4:0,lx=(x+ox)&7;if((y&3)==0||lx==0)RET(146,138,126);k=.82+.3*hh((x+ox)>>3,row,50);RET(168*k,86*k,62*k);}
+  }
+  RET(255,0,255);
+}
+static void genTextures(void){
+  for(int id=0;id<TX_COUNT;id++){double sr=0,sg=0,sb=0;
+    for(int y=0;y<TS;y++)for(int x=0;x<TS;x++){double c[3];texel(id,x,y,c);
+      int r=clampi((int)c[0],0,255),g=clampi((int)c[1],0,255),b=clampi((int)c[2],0,255);
+      TEXD[id][y*TS+x]=PACK(r,g,b);sr+=r;sg+=g;sb+=b;}
+    TEXA[id][0]=sr/1024;TEXA[id][1]=sg/1024;TEXA[id][2]=sb/1024;}
+}
+
+/* ---------------- light & sky panorama ---------------- */
+static double LX=-0.42,LY=0.78,LZ=-0.46;
+#define AMB 0.44
+#define DIF 0.6
+static const double FOGC[3]={196,204,207};
+#define SKW 512
+#define SKH 160
+#define SKE0 (-0.12)
+#define SKE1 1.55
+static uint32_t SKY[SKW*SKH];
+static void genSky(void){
+  double l=hyp3(LX,LY,LZ);LX/=l;LY/=l;LZ/=l;
+  double sa=atan2(LX,LZ),se=asin(LY),sx=sin(sa)*cos(se),sz=cos(sa)*cos(se),sy=sin(se);
+  static const double plumes[5][2]={{0.6,.03},{1.9,.045},{3.5,.028},{4.7,.055},{5.6,.026}};
+  for(int r=0;r<SKH;r++){
+    double e=SKE1-(r+0.5)/SKH*(SKE1-SKE0);
+    for(int u=0;u<SKW;u++){
+      double a=(double)u/SKW*TAU,cr=FOGC[0],cg=FOGC[1],cb=FOGC[2];
+      if(e>0){
+        double t=pow(clampd(e/1.2,0,1),0.55);cr=lerp(FOGC[0],70,t);cg=lerp(FOGC[1],118,t);cb=lerp(FOGC[2],188,t);
+        if(e>0.03){double d=1/tan(e),px=floor(sin(a)*d*0.9*6)/6,pz=floor(cos(a)*d*0.9*6)/6;
+          double n=vnoise(px*1.3,pz*1.3,61,0)*.65+vnoise(px*3.1,pz*3.1,62,0)*.35;
+          if(n>.56){double k=clampd((n-.56)/.2,0,1),fade=clampd((e-.03)/.14,0,1)*(.6+.4*k),sh=.84+.16*k;cr=lerp(cr,236*sh,fade);cg=lerp(cg,238*sh,fade);cb=lerp(cb,236*sh,fade);}}
+        for(int i=0;i<5;i++){double da=fabs(wrapA(a-plumes[i][0])),w=plumes[i][1]*(1+e*9);
+          if(e<0.34&&da<w){double k=(1-da/w)*clampd(1-e/0.34,0,1)*.9;cr=lerp(cr,92,k);cg=lerp(cg,88,k);cb=lerp(cb,86,k);
+            if(e<0.012){cr=lerp(cr,235,.6);cg=lerp(cg,120,.6);cb=lerp(cb,50,.6);}}}
+        double sil=0.006+0.014*vnoise(a*18,0.5,64,0)+0.006*vnoise(a*60,0.5,65,0);
+        if(e<sil){cr=lerp(cr,128,.55);cg=lerp(cg,140,.55);cb=lerp(cb,140,.55);}
+        double dot=sin(a)*cos(e)*sx+cos(a)*cos(e)*sz+sin(e)*sy,sd=acos(clampd(dot,-1,1));
+        if(sd<0.04){cr=255;cg=250;cb=228;}else if(sd<0.26){double k=(1-sd/0.26)*(1-sd/0.26)*.5;cr=lerp(cr,255,k);cg=lerp(cg,244,k);cb=lerp(cb,210,k);}
+      }
+      SKY[r*SKW+u]=PACK((int)cr,(int)cg,(int)cb);
+    }
+  }
+}
+
+/* ---------------- framebuffer & resolution ---------------- */
+static int CW=1280,CH=720;          /* window size in pixels */
+static double UI=1;                 /* HUD scale */
+static int W=320,H=180;             /* internal render resolution */
+static double HW=160,HH=90,FOC=120,KX=1,KY=1,KXN=1,KYN=1;
+static uint32_t*pix=NULL;static float*zb=NULL;static int*skyCol=NULL;
+static const int RES[]={160,240,320,400,480,640,800};static int resIdx=2;
+static int MODE=0;static const char*MODES[]={"VIRTUA","QUAKE","PSX","VECTOR"};
+static void setRes(void){
+  int L=RES[resIdx];double k=(double)L/(CW>CH?CW:CH);
+  W=(int)jsround(CW*k);if(W<80)W=80;H=(int)jsround(CH*k);if(H<60)H=60;
+  free(pix);free(zb);free(skyCol);
+  pix=calloc((size_t)W*H,4);zb=calloc((size_t)W*H,sizeof(float));skyCol=calloc(W,sizeof(int));
+  HW=W/2.0;HH=H/2.0;FOC=mind(HH/tan(34*M_PI/180),HW/tan(31*M_PI/180));
+  KX=HW/FOC*1.03;KY=HH/FOC*1.03;KXN=sqrt(1+KX*KX);KYN=sqrt(1+KY*KY);
+  for(int x=0;x<W;x++)skyCol[x]=(int)jsround(atan((x+0.5-HW)/FOC)/TAU*SKW);
+}
+
+/* =====================================================================
+ *  RASTERIZER
+ * ===================================================================== */
+static double CX=0,CY=0,CZ=0,CYAW=0,CPIT=0,M00=1,M02=0,M10=0,M11=1,M12=0,M20=0,M21=0,M22=1;
+static M34 CMAT={{1,0,0,0,0,1,0,0,0,0,1,0}};
+#define NEAR 0.06
+#define FAR 82.0
+#define FOG0 26.0
+#define FOGK (1.0/(82-26))
+static void setCamera(double x,double y,double z,double yaw,double pit){
+  CX=x;CY=y;CZ=z;CYAW=yaw;CPIT=pit;
+  double cr=cos(yaw),sr=sin(yaw),cp=cos(pit),sp=sin(pit);
+  M00=cr;M02=-sr;M10=-sr*sp;M11=cp;M12=-cr*sp;M20=sr*cp;M21=sp;M22=cr*cp;
+  CMAT=mRaw(M00,0,M02,-(M00*x+M02*z),M10,M11,M12,-(M10*x+M11*y+M12*z),M20,M21,M22,-(M20*x+M21*y+M22*z));
+}
+static double PV[24],CVv[15];
+#define CV CVv
+static const uint32_t*MT=TEXD[0];
+static double MLR=1,MLG=1,MLB=1,MCR=0,MCG=0,MCB=0,ZS=1;
+static int MBL=0,MTWO=0,NOFOG=0,SNAP=0,AFF=0;
+static double WR=60,WG=240,WB=90,FR=196,FG=204,FB=207;static int triCount=0;
+/* blend: 0 opaque, 1 darken (shadows/rotor blur), 2 additive (glow) */
+static void setMat(int tex,double tr,double tg,double tb,double L,int blend,int two){
+  if(MODE==1)L=jsround(L*10)/10;
+  MT=TEXD[tex];MLR=tr*L;MLG=tg*L;MLB=tb*L;const double*A=TEXA[tex];
+  MCR=mind(255,A[0]*MLR);MCG=mind(255,A[1]*MLG);MCB=mind(255,A[2]*MLB);MBL=blend;MTWO=two;
+}
+static void setWire(double r,double g,double b){WR=r;WG=g;WB=b;}
+static const int8_t DITH[16]={0,4,1,5,6,2,7,3,1,5,0,4,7,3,6,2};
+static inline int tex5(double v){return (int)(int64_t)v&31;}
+
+static void rasterTri(int a,int b,int c,int mask){
+  const double x0=PV[a],y0=PV[a+1],x1=PV[b],y1=PV[b+1],x2=PV[c],y2=PV[c+1];
+  const double e1x=x1-x0,e1y=y1-y0,e2x=x2-x0,e2y=y2-y0,area=e1x*e2y-e2x*e1y;
+  if(!(area>1e-5)){if(!MTWO||!(area<-1e-5))return;}
+  triCount++;
+  const double ia=1/area,z0=PV[a+2],zd1=PV[b+2]-z0,zd2=PV[c+2]-z0,dzx=(zd1*e2y-zd2*e1y)*ia,dzy=(zd2*e1x-zd1*e2x)*ia;
+  const double f0=PV[a+5],fd1=PV[b+5]-f0,fd2=PV[c+5]-f0,dfx=(fd1*e2y-fd2*e1y)*ia,dfy=(fd2*e1x-fd1*e2x)*ia;
+  const int mode=MODE,blend=MBL;
+  double u0=0,dux=0,duy=0,v0=0,dvx=0,dvy=0;
+  if((mode==1||mode==2)&&blend==0){u0=PV[a+3];double ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=(ud1*e2y-ud2*e1y)*ia;duy=(ud2*e1x-ud1*e2x)*ia;
+    v0=PV[a+4];double vd1=PV[b+4]-v0,vd2=PV[c+4]-v0;dvx=(vd1*e2y-vd2*e1y)*ia;dvy=(vd2*e1x-vd1*e2x)*ia;}
+  double tx=x0,ty=y0,mx=x1,my=y1,bx=x2,by=y2,t;
+  if(my<ty){t=mx;mx=tx;tx=t;t=my;my=ty;ty=t;}
+  if(by<ty){t=bx;bx=tx;tx=t;t=by;by=ty;ty=t;}
+  if(by<my){t=bx;bx=mx;mx=t;t=by;by=my;my=t;}
+  int ys=(int)ceil(ty-0.5);if(ys<0)ys=0;
+  int ye=(int)ceil(by-0.5);if(ye>H)ye=H;
+  if(ys>=ye)return;
+  const double sL=(bx-tx)/(by-ty),sA=my>ty?(mx-tx)/(my-ty):0,sB=by>my?(bx-mx)/(by-my):0;
+  float*const zbuf=zb;uint32_t*const px=pix;const int Wd=W;const double fr=FR,fg=FG,fb=FB;
+  double b1x=0,b1y=0,b2x=0,b2y=0,t0=-1,t1=-1,t2=-1;
+  if(mode==3&&blend==0){b1x=e2y*ia;b1y=-e2x*ia;b2x=-e1y*ia;b2y=e1x*ia;double aa=0.75/fabs(area);
+    if(mask&2)t0=hyp2(x2-x1,y2-y1)*aa;
+    if(mask&4)t1=hyp2(e2x,e2y)*aa;
+    if(mask&1)t2=hyp2(e1x,e1y)*aa;}
+  const double cr=MCR,cg=MCG,cb=MCB,lr=MLR,lg=MLG,lb=MLB,wr=WR,wg=WG,wb=WB;const uint32_t*tex=MT;
+  for(int y=ys;y<ye;y++){
+    const double yc=y+0.5,xl=tx+(yc-ty)*sL,xm=yc<my?tx+(yc-ty)*sA:mx+(yc-my)*sB;
+    double xa,xb;if(xl<xm){xa=xl;xb=xm;}else{xa=xm;xb=xl;}
+    int xs=(int)ceil(xa-0.5);if(xs<0)xs=0;
+    int xe=(int)ceil(xb-0.5);if(xe>Wd)xe=Wd;
+    if(xs>=xe)continue;
+    const double ddx=xs+0.5-x0,ddy=yc-y0;
+    double iz=z0+ddx*dzx+ddy*dzy;int i=y*Wd+xs;const int end=y*Wd+xe;
+    if(blend==1){for(;i<end;i++){if(iz>zbuf[i])px[i]=(px[i]>>1)&0x7f7f7f;iz+=dzx;}continue;}
+    if(blend==2){for(;i<end;i++){if(iz>zbuf[i]){const uint32_t p=px[i];int r=(int)((p>>16)&255)+(int)cr,g=(int)((p>>8)&255)+(int)cg,bb=(int)(p&255)+(int)cb;
+      if(r>255)r=255;
+      if(g>255)g=255;
+      if(bb>255)bb=255;
+      px[i]=PACK(r,g,bb);}iz+=dzx;}continue;}
+    double ff=f0+ddx*dfx+ddy*dfy;
+    if(mode==0){
+      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double f=ff<0?0:ff>1?1:ff;px[i]=PACK(cr+(fr-cr)*f,cg+(fg-cg)*f,cb+(fb-cb)*f);}iz+=dzx;ff+=dfx;}
+    }else if(mode==3){
+      double q1=ddx*b1x+ddy*b1y,q2=ddx*b2x+ddy*b2y;
+      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;if((1-q1-q2)<t0||q1<t1||q2<t2){const double f=1-(ff<0?0:ff>1?1:ff);px[i]=PACK(wr*f,wg*f,wb*f);}else px[i]=0x070a07;}iz+=dzx;ff+=dfx;q1+=b1x;q2+=b2x;}
+    }else if(mode==1){
+      double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;
+      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double w=1/iz;const uint32_t p=tex[(tex5(vv*w)<<5)|tex5(uu*w)];
+        double r=((p>>16)&255)*lr,g=((p>>8)&255)*lg,bb=(p&255)*lb;if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
+        const double f=ff<0?0:ff>1?1:ff;px[i]=PACK(r+(fr-r)*f,g+(fg-g)*f,bb+(fb-bb)*f);}iz+=dzx;uu+=dux;vv+=dvx;ff+=dfx;}
+    }else{
+      double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;int xq=xs;const int dr=(y&3)<<2;
+      for(;i<end;i++,xq++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const uint32_t p=tex[(tex5(vv)<<5)|tex5(uu)];
+        double r=((p>>16)&255)*lr,g=((p>>8)&255)*lg,bb=(p&255)*lb;const double f=ff<0?0:ff>1?1:ff;r+=(fr-r)*f;g+=(fg-g)*f;bb+=(fb-bb)*f;
+        const int d=DITH[dr|(xq&3)];int ri=(int)(r+d),gi=(int)(g+d),bi=(int)(bb+d);if(ri>255)ri=255;if(gi>255)gi=255;if(bi>255)bi=255;
+        px[i]=PACK(ri&0xf8,gi&0xf8,bi&0xf8);}iz+=dzx;uu+=dux;vv+=dvx;ff+=dfx;}
+    }
+  }
+}
+static void projRaw(int s,double x,double y,double z,double u,double v){
+  const double q=1/z;double sx=HW+x*FOC*q,sy=HH-y*FOC*q;
+  if(SNAP){sx=jsround(sx);sy=jsround(sy);}
+  const double iz=q*ZS;PV[s]=sx;PV[s+1]=sy;PV[s+2]=iz;
+  if(AFF){PV[s+3]=u+8192;PV[s+4]=v+8192;}else{PV[s+3]=(u+8192)*iz;PV[s+4]=(v+8192)*iz;}
+  const double f=NOFOG?0:(z-FOG0)*FOGK;PV[s+5]=f<0?0:f>1?1:f;
+}
+static void proj(int s,int o){projRaw(s,CV[o],CV[o+1],CV[o+2],CV[o+3],CV[o+4]);}
+static void projI(int s,int a,int b){const double za=CV[a+2],t=(NEAR-za)/(CV[b+2]-za);
+  projRaw(s,CV[a]+(CV[b]-CV[a])*t,CV[a+1]+(CV[b+1]-CV[a+1])*t,NEAR,CV[a+3]+(CV[b+3]-CV[a+3])*t,CV[a+4]+(CV[b+4]-CV[a+4])*t);}
+/* triangle in camera space (CV), frustum reject, near-plane clip, rasterize */
+static void tri3(int mask){
+  const double z0=CV[2],z1=CV[7],z2=CV[12];
+  if(z0<NEAR&&z1<NEAR&&z2<NEAR)return;
+  if(z0>FAR&&z1>FAR&&z2>FAR)return;
+  const double x0=CV[0],x1=CV[5],x2=CV[10];
+  if(x0>z0*KX&&x1>z1*KX&&x2>z2*KX)return;
+  if(-x0>z0*KX&&-x1>z1*KX&&-x2>z2*KX)return;
+  const double y0=CV[1],y1=CV[6],y2=CV[11];
+  if(y0>z0*KY&&y1>z1*KY&&y2>z2*KY)return;
+  if(-y0>z0*KY&&-y1>z1*KY&&-y2>z2*KY)return;
+  const int i0=z0>=NEAR,i1=z1>=NEAR,i2=z2>=NEAR;
+  if(i0&&i1&&i2){proj(0,0);proj(6,5);proj(12,10);rasterTri(0,6,12,mask);return;}
+  const int n=i0+i1+i2;
+  const int k=n==1?(i0?0:i1?1:2):(!i0?1:!i1?2:0),k1=(k+1)%3,k2=(k+2)%3,A=k*5,B=k1*5,C=k2*5;
+  const int mab=(mask>>k)&1,mbc=(mask>>k1)&1,mca=(mask>>k2)&1;
+  if(n==1){proj(0,A);projI(6,A,B);projI(12,C,A);rasterTri(0,6,12,mab|(mca<<2));}
+  else{proj(0,A);proj(6,B);projI(12,B,C);projI(18,C,A);rasterTri(0,6,12,mab|(mbc<<1));rasterTri(0,12,18,mca<<2);}
+}
+static void camXf(double x,double y,double z,int o){const double dx=x-CX,dy=y-CY,dz=z-CZ;CV[o]=dx*M00+dz*M02;CV[o+1]=dx*M10+dy*M11+dz*M12;CV[o+2]=dx*M20+dy*M21+dz*M22;}
+static void cvSet(int o,double x,double y,double z,double u,double v){CV[o]=x;CV[o+1]=y;CV[o+2]=z;CV[o+3]=u;CV[o+4]=v;}
+static void wtri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double ua,double va,double ub,double vb,double uc,double vc,int mask){
+  camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=ua;CV[4]=va;CV[8]=ub;CV[9]=vb;CV[13]=uc;CV[14]=vc;tri3(mask);}
+static double triLight(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz){
+  const double ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az,nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nzz=ux*vy-uy*vx;
+  double l=hyp3(nx,ny,nzz);if(l==0)l=1;const double d=(nx*LX+ny*LY+nzz*LZ)/l;return AMB+DIF*(d>0?d:0);}
+
+static void drawSky(void){
+  if(MODE==3){for(int i=0;i<W*H;i++)pix[i]=0x050705;int hy=(int)jsround(HH+tan(CPIT)*FOC);if(hy>=0&&hy<H){for(int x=0;x<W;x++)pix[hy*W+x]=0x326a2a;}return;}
+  const int base=(int)jsround(CYAW/TAU*SKW);
+  for(int y=0;y<H;y++){
+    const double e=CPIT+atan((HH-(y+0.5))/FOC);
+    int r=(int)floor((SKE1-e)/(SKE1-SKE0)*SKH);if(r<0)r=0;else if(r>=SKH)r=SKH-1;
+    const int ro=r*SKW,io=y*W;
+    for(int x=0;x<W;x++)pix[io+x]=SKY[ro+((base+skyCol[x])&(SKW-1))];
+  }
+}
+
+/* ---------------- mesh builder ---------------- */
+typedef struct{double v[3];}V3;
+#define V(a,b,c) ((V3){{(a),(b),(c)}})
+static V3 v3sub(V3 a,V3 b){return V(a.v[0]-b.v[0],a.v[1]-b.v[1],a.v[2]-b.v[2]);}
+static V3 v3cross(V3 a,V3 b){return V(a.v[1]*b.v[2]-a.v[2]*b.v[1],a.v[2]*b.v[0]-a.v[0]*b.v[2],a.v[0]*b.v[1]-a.v[1]*b.v[0]);}
+static double v3dot(V3 a,V3 b){return a.v[0]*b.v[0]+a.v[1]*b.v[1]+a.v[2]*b.v[2];}
+typedef struct{double r,g,b;}Col3;
+#define CL(a,b,c) ((Col3){(a),(b),(c)})
+static const Col3 W1={1,1,1};
+typedef struct{double*p,*uv,*c;uint8_t*t,*e,*d;int n,cap;double S;}MB;
+static void mbInit(MB*b,double S){memset(b,0,sizeof*b);b->S=S;}
+static void mbFree(MB*b){free(b->p);free(b->uv);free(b->c);free(b->t);free(b->e);free(b->d);memset(b,0,sizeof*b);}
+static void mbGrow(MB*b){if(b->n<b->cap)return;int nc=b->cap?b->cap*2:64;
+  b->p=realloc(b->p,sizeof(double)*9*nc);b->uv=realloc(b->uv,sizeof(double)*6*nc);b->c=realloc(b->c,sizeof(double)*3*nc);
+  b->t=realloc(b->t,nc);b->e=realloc(b->e,nc);b->d=realloc(b->d,nc);b->cap=nc;}
+static void uvOf(const MB*b,V3 p,V3 n,double*u,double*v){const double S=b->S,ax=fabs(n.v[0]),ay=fabs(n.v[1]),az=fabs(n.v[2]);
+  if(ay>=ax&&ay>=az){*u=p.v[0]*S;*v=p.v[2]*S;return;}if(ax>=az){*u=p.v[2]*S;*v=-p.v[1]*S;return;}*u=p.v[0]*S;*v=-p.v[1]*S;}
+static void mbTri(MB*b,V3 a,V3 bb,V3 c,int tex,Col3 col,int mask,int two,const V3*nrm,const V3*uvN){
+  V3 n=v3cross(v3sub(bb,a),v3sub(c,a));
+  if(nrm&&v3dot(n,*nrm)<0){V3 t=bb;bb=c;c=t;n=V(-n.v[0],-n.v[1],-n.v[2]);mask=((mask>>2)&1)|(mask&2)|((mask&1)<<2);}
+  V3 un=uvN?*uvN:n;mbGrow(b);int i=b->n;
+  double*P=b->p+i*9;for(int k=0;k<3;k++){P[k]=a.v[k];P[3+k]=bb.v[k];P[6+k]=c.v[k];}
+  double*U=b->uv+i*6;uvOf(b,a,un,U,U+1);uvOf(b,bb,un,U+2,U+3);uvOf(b,c,un,U+4,U+5);
+  b->t[i]=(uint8_t)tex;b->c[i*3]=col.r;b->c[i*3+1]=col.g;b->c[i*3+2]=col.b;b->e[i]=(uint8_t)mask;b->d[i]=two?1:0;b->n++;
+}
+static void mbQuad(MB*b,V3 a,V3 bb,V3 c,V3 d,int tex,Col3 col,const V3*nrm,int two){
+  if(nrm&&v3dot(v3cross(v3sub(bb,a),v3sub(c,a)),*nrm)<0){V3 t=bb;bb=d;d=t;}
+  V3 un=nrm?*nrm:v3cross(v3sub(bb,a),v3sub(c,a));
+  mbTri(b,a,bb,c,tex,col,3,two,NULL,&un);mbTri(b,a,c,d,tex,col,6,two,NULL,&un);
+}
+static void mbQuadN(MB*b,V3 a,V3 bb,V3 c,V3 d,int tex,Col3 col,V3 nrm,int two){mbQuad(b,a,bb,c,d,tex,col,&nrm,two);}
+static void mbBox(MB*b,double x0,double y0,double z0,double x1,double y1,double z1,int tex,Col3 col,const char*skip){
+  V3 P[8]={V(x0,y0,z0),V(x1,y0,z0),V(x1,y1,z0),V(x0,y1,z0),V(x0,y0,z1),V(x1,y0,z1),V(x1,y1,z1),V(x0,y1,z1)};
+  mbQuadN(b,P[0],P[1],P[2],P[3],tex,col,V(0,0,-1),0);mbQuadN(b,P[4],P[5],P[6],P[7],tex,col,V(0,0,1),0);
+  mbQuadN(b,P[0],P[3],P[7],P[4],tex,col,V(-1,0,0),0);mbQuadN(b,P[1],P[2],P[6],P[5],tex,col,V(1,0,0),0);
+  if(!skip||!strchr(skip,'b'))mbQuadN(b,P[0],P[1],P[5],P[4],tex,col,V(0,-1,0),0);
+  if(!skip||!strchr(skip,'t'))mbQuadN(b,P[3],P[2],P[6],P[7],tex,col,V(0,1,0),0);
+}
+static void mbCyl(MB*b,double cx,double cz,double y0,double y1,double r0,double r1,int seg,int tex,Col3 col,int caps){
+  double hgtd=y1-y0;if(hgtd==0)hgtd=1;const double sl=(r0-r1)/hgtd;
+  for(int i=0;i<seg;i++){
+    const double a0=(double)i/seg*TAU,a1=(double)(i+1)/seg*TAU,am=(a0+a1)/2;
+    V3 p0=V(cx+sin(a0)*r0,y0,cz+cos(a0)*r0),p1=V(cx+sin(a1)*r0,y0,cz+cos(a1)*r0),p2=V(cx+sin(a1)*r1,y1,cz+cos(a1)*r1),p3=V(cx+sin(a0)*r1,y1,cz+cos(a0)*r1);
+    mbQuadN(b,p0,p1,p2,p3,tex,col,V(sin(am),sl,cos(am)),0);
+    if(caps){V3 up=V(0,1,0),dn=V(0,-1,0);if(r1>0.001)mbTri(b,V(cx,y1,cz),p3,p2,tex,col,2,0,&up,NULL);if(r0>0.001)mbTri(b,V(cx,y0,cz),p0,p1,tex,col,2,0,&dn,NULL);}
+  }
+}
+static void mbPoly(MB*b,const V3*Vs,const int(*F)[3],int nf,int tex,Col3 col){
+  for(int i=0;i<nf;i++){V3 a=Vs[F[i][0]],bb=Vs[F[i][1]],c=Vs[F[i][2]];V3 n=V(a.v[0]+bb.v[0]+c.v[0],a.v[1]+bb.v[1]+c.v[1],a.v[2]+bb.v[2]+c.v[2]);mbTri(b,a,bb,c,tex,col,7,0,&n,NULL);}}
+static void mbIco(MB*b,double r,int tex,Col3 col){const double t=(1+sqrt(5))/2;
+  double raw[12][3]={{-1,t,0},{1,t,0},{-1,-t,0},{1,-t,0},{0,-1,t},{0,1,t},{0,-1,-t},{0,1,-t},{t,0,-1},{t,0,1},{-t,0,-1},{-t,0,1}};V3 Vs[12];
+  for(int i=0;i<12;i++){double l=hyp3(raw[i][0],raw[i][1],raw[i][2]);Vs[i]=V(raw[i][0]/l*r,raw[i][1]/l*r,raw[i][2]/l*r);}
+  static const int F[20][3]={{0,11,5},{0,5,1},{0,1,7},{0,7,10},{0,10,11},{1,5,9},{5,11,4},{11,10,2},{10,7,6},{7,1,8},{3,9,4},{3,4,2},{3,2,6},{3,6,8},{3,8,9},{4,9,5},{2,4,11},{6,2,10},{8,6,7},{9,8,1}};
+  mbPoly(b,Vs,F,20,tex,col);}
+static void mbOcta(MB*b,double r,int tex,Col3 col){V3 Vs[6]={V(r,0,0),V(-r,0,0),V(0,r,0),V(0,-r,0),V(0,0,r),V(0,0,-r)};
+  static const int F[8][3]={{0,2,4},{4,2,1},{1,2,5},{5,2,0},{0,4,3},{4,1,3},{1,5,3},{5,0,3}};mbPoly(b,Vs,F,8,tex,col);}
+static void mbXf(MB*b,int start,M34 Mm){const double*M=Mm.m;for(int i=start*9;i<b->n*9;i+=3){const double x=b->p[i],y=b->p[i+1],z=b->p[i+2];
+  b->p[i]=M[0]*x+M[1]*y+M[2]*z+M[3];b->p[i+1]=M[4]*x+M[5]*y+M[6]*z+M[7];b->p[i+2]=M[8]*x+M[9]*y+M[10]*z+M[11];}}
+
+typedef struct{float*P,*UV,*Nr,*C;uint8_t*T,*E,*D;int n;double r;}Mesh;
+static Mesh mbMesh(MB*b){Mesh m;const int n=b->n;m.n=n;
+  m.P=malloc(sizeof(float)*9*n);m.UV=malloc(sizeof(float)*6*n);m.Nr=malloc(sizeof(float)*3*n);m.C=malloc(sizeof(float)*3*n);
+  m.T=malloc(n);m.E=malloc(n);m.D=malloc(n);
+  for(int i=0;i<9*n;i++)m.P[i]=(float)b->p[i];
+  for(int i=0;i<6*n;i++)m.UV[i]=(float)b->uv[i];
+  for(int i=0;i<3*n;i++)m.C[i]=(float)b->c[i];
+  memcpy(m.T,b->t,n);memcpy(m.E,b->e,n);memcpy(m.D,b->d,n);
+  for(int t=0;t<n;t++){const float*P=m.P+t*9;double ux=P[3]-P[0],uy=P[4]-P[1],uz=P[5]-P[2],vx=P[6]-P[0],vy=P[7]-P[1],vz=P[8]-P[2];
+    double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nzz=ux*vy-uy*vx,l=hyp3(nx,ny,nzz);if(l==0)l=1;m.Nr[t*3]=(float)(nx/l);m.Nr[t*3+1]=(float)(ny/l);m.Nr[t*3+2]=(float)(nzz/l);}
+  double r=0;for(int i=0;i<9*n;i+=3)r=maxd(r,hyp3(m.P[i],m.P[i+1],m.P[i+2]));m.r=r;
+  mbFree(b);return m;}
+
+/* draw a dynamic mesh with model matrix Mw (world space; or camera space if cam) */
+typedef struct{int _pad,cam,texp1,lit,blend,two;const double*tint;}DOpt; /* texp1: texture override + 1, 0 = mesh textures */
+#define DO(...) ((DOpt){0,__VA_ARGS__})
+static void drawMeshO(const Mesh*m,M34 Mwm,DOpt o){
+  const int cam=o.cam;const M34 Cm=cam?Mwm:mMul(CMAT,Mwm);const double*C=Cm.m,*Mw=Mwm.m;
+  const double sc=maxd(maxd(hyp3(Mw[0],Mw[4],Mw[8]),hyp3(Mw[1],Mw[5],Mw[9])),hyp3(Mw[2],Mw[6],Mw[10]));
+  const double r=m->r*sc,ox=C[3],oy=C[7],oz=C[11];
+  if(oz<-r||oz-r>FAR)return;
+  if(ox-oz*KX>r*KXN||-ox-oz*KX>r*KXN||oy-oz*KY>r*KYN||-oy-oz*KY>r*KYN)return;
+  const float*P=m->P,*UV=m->UV,*Nn=m->Nr;const int n=m->n;
+  const int tex=o.texp1-1,lit=o.lit,blend=o.blend,two=o.two;
+  double lx=LX,ly=LY,lz=LZ;if(cam){lx=M00*LX+M02*LZ;ly=M10*LX+M11*LY+M12*LZ;lz=M20*LX+M21*LY+M22*LZ;}
+  const double tr=o.tint?o.tint[0]:1,tg=o.tint?o.tint[1]:1,tb=o.tint?o.tint[2]:1;
+  for(int t=0;t<n;t++){
+    const int p=t*9,u=t*6;
+    for(int k=0;k<3;k++){const int q=p+k*3,c=k*5;const double x=P[q],y=P[q+1],z=P[q+2];
+      CV[c]=C[0]*x+C[1]*y+C[2]*z+C[3];CV[c+1]=C[4]*x+C[5]*y+C[6]*z+C[7];CV[c+2]=C[8]*x+C[9]*y+C[10]*z+C[11];CV[c+3]=UV[u+k*2];CV[c+4]=UV[u+k*2+1];}
+    double L=1;
+    if(!lit){const double nx=Nn[t*3],ny=Nn[t*3+1],nzz=Nn[t*3+2],wx=Mw[0]*nx+Mw[1]*ny+Mw[2]*nzz,wy=Mw[4]*nx+Mw[5]*ny+Mw[6]*nzz,wz=Mw[8]*nx+Mw[9]*ny+Mw[10]*nzz;
+      double l=hyp3(wx,wy,wz);if(l==0)l=1;const double d=(wx*lx+wy*ly+wz*lz)/l;L=AMB+DIF*(d>0?d:0);}
+    setMat(tex>=0?tex:m->T[t],tr*m->C[t*3],tg*m->C[t*3+1],tb*m->C[t*3+2],L,blend,two||m->D[t]);
+    tri3(m->E[t]);
+  }
+}
+static void drawMesh(const Mesh*m,M34 Mw){drawMeshO(m,Mw,DO());}
+
+/* =====================================================================
+ *  WORLD
+ * ===================================================================== */
+#define N 96
+#define CELL 2
+#define NV (N+1)
+#define WORLD (N*CELL)
+enum{T_GRASS,T_WHEAT,T_SUN,T_PLOW,T_ROAD,T_SCORCH,T_FOREST,T_TRENCH,T_MUD};
+static const int CTEX[9]={TX_GRASS,TX_WHEAT,TX_SUN,TX_PLOW,TX_ROAD,TX_SCORCH,TX_FOREST,TX_DUCK,TX_DIRT};
+static float hgt[NV*NV],hgt0[NV*NV],ctint[N*N],floorH[N*N],roofH[N*N];
+static uint8_t ctype[N*N],ctype0[N*N],covered[N*N];
+typedef struct{float*P,*UV,*C,*Lt;uint8_t*T,*E,*D;int n;double cx,cy,cz,r;}Static;
+static Static*statics=NULL;static int nStatics=0,capStatics=0;
+typedef struct{double x,z,r,y0,y1;}Canopy;
+static Canopy canopies[1024];static int nCanopies=0;
+typedef struct{char n[40];double x,z;}Poi;
+static Poi POIS[24];static int nPois=0;
+static int trenchCells[N*N];static int nTrenchCells=0;
+typedef struct{int x,z;}IP;
+static IP trenchMain[400],trenchSouth[400];static int nTrenchMain=0,nTrenchSouth=0;
+static int roadX=0,roadZ=0;static double spawnX=96,spawnZ=20;
+static int cellAt(double x,double z){const int cx=(int)floor(x/CELL),cz=(int)floor(z/CELL);if(cx<0||cz<0||cx>=N||cz>=N)return -1;return cz*N+cx;}
+static double terrainH(double x,double z){
+  x=clampd(x,0,WORLD-0.001);z=clampd(z,0,WORLD-0.001);
+  const double gx=x/CELL,gz=z/CELL;const int ix=(int)floor(gx),iz=(int)floor(gz);const double fx=gx-ix,fz=gz-iz;const int i=iz*NV+ix;
+  const double h00=hgt[i],h10=hgt[i+1],h01=hgt[i+NV],h11=hgt[i+NV+1];
+  if(((ix+iz)&1)==0){if(fx>=fz)return h00+(h10-h00)*fx+(h11-h10)*fz;return h00+(h11-h01)*fx+(h01-h00)*fz;}
+  if(fx+fz<=1)return h00+(h10-h00)*fx+(h01-h00)*fz;
+  return h11+(h01-h11)*(1-fx)+(h10-h11)*(1-fz);
+}
+static double surfaceH(double x,double z){const int c=cellAt(x,z);if(c>=0&&ctype[c]==T_TRENCH)return covered[c]?roofH[c]:floorH[c];return terrainH(x,z);}
+
+/* ---- colliders (circles + oriented boxes, extruded from ground to 'top') ---- */
+#define CG 8
+#define CGN (WORLD/CG+1)
+typedef struct{int k;double x,z,hx,hz,c,s,r,top;}Coll;
+static Coll*cols=NULL;static int nCols=0,capCols=0;
+typedef struct{int*v;int n,cap;}IList;
+static IList cgrid[CGN*CGN];
+static void addCol(Coll k){
+  if(nCols==capCols){capCols=capCols?capCols*2:256;cols=realloc(cols,sizeof(Coll)*capCols);}
+  const int id=nCols;cols[nCols++]=k;
+  const double rad=(k.k?hyp2(k.hx,k.hz):k.r)+1.2;
+  const int x0=clampi((int)floor((k.x-rad)/CG),0,CGN-1),x1=clampi((int)floor((k.x+rad)/CG),0,CGN-1),z0=clampi((int)floor((k.z-rad)/CG),0,CGN-1),z1=clampi((int)floor((k.z+rad)/CG),0,CGN-1);
+  for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){IList*l=&cgrid[z*CGN+x];if(l->n==l->cap){l->cap=l->cap?l->cap*2:8;l->v=realloc(l->v,sizeof(int)*l->cap);}l->v[l->n++]=id;}
+}
+static const IList EMPTYL={0};
+static const IList*colsNear(double x,double z){const int gx=(int)floor(x/CG),gz=(int)floor(z/CG);if(gx<0||gz<0||gx>=CGN||gz>=CGN)return &EMPTYL;return &cgrid[gz*CGN+gx];}
+static void addBoxCol(double x,double z,double hx,double hz,double yaw,double top){addCol((Coll){.k=1,.x=x,.z=z,.hx=hx,.hz=hz,.c=cos(yaw),.s=sin(yaw),.top=top});}
+static void addCircCol(double x,double z,double r,double top){addCol((Coll){.k=0,.x=x,.z=z,.r=r,.top=top});}
+static int insideCol(const Coll*k,double x,double z,double pad){const double dx=x-k->x,dz=z-k->z;if(k->k==0)return dx*dx+dz*dz<(k->r+pad)*(k->r+pad);
+  const double lx=k->c*dx-k->s*dz,lz=k->s*dx+k->c*dz;return fabs(lx)<k->hx+pad&&fabs(lz)<k->hz+pad;}
+static int solidAt(double x,double y,double z){
+  const int c=cellAt(x,z);
+  if(c>=0&&ctype[c]==T_TRENCH){if(y<floorH[c])return 1;if(covered[c]&&y<roofH[c]&&y>roofH[c]-0.35)return 1;}
+  else if(y<terrainH(x,z))return 1;
+  const IList*l=colsNear(x,z);for(int i=0;i<l->n;i++){const Coll*k=&cols[l->v[i]];if(y<k->top&&insideCol(k,x,z,0))return 1;}
+  return 0;
+}
+static int inCanopy(double x,double y,double z){for(int i=0;i<nCanopies;i++){const Canopy*p=&canopies[i];const double dx=x-p->x,dz=z-p->z;if(dx*dx+dz*dz<p->r*p->r*0.7&&y>p->y0+0.8&&y<p->y1-0.8)return 1;}return 0;}
+
+static void addStatic(MB*mb,M34 Mm){
+  const int n=mb->n;if(n<=0){mbFree(mb);return;}
+  const double*M=Mm.m;float*P=malloc(sizeof(float)*n*9);const double*src=mb->p;double x0=1e9,y0=1e9,z0=1e9,x1=-1e9,y1=-1e9,z1=-1e9;
+  for(int i=0;i<n*9;i+=3){const double x=src[i],y=src[i+1],z=src[i+2];const double wx=M[0]*x+M[1]*y+M[2]*z+M[3],wy=M[4]*x+M[5]*y+M[6]*z+M[7],wz=M[8]*x+M[9]*y+M[10]*z+M[11];
+    P[i]=(float)wx;P[i+1]=(float)wy;P[i+2]=(float)wz;if(wx<x0)x0=wx;if(wx>x1)x1=wx;if(wy<y0)y0=wy;if(wy>y1)y1=wy;if(wz<z0)z0=wz;if(wz>z1)z1=wz;}
+  const double cx=(x0+x1)/2,cy=(y0+y1)/2,cz=(z0+z1)/2;double r=0;for(int i=0;i<n*9;i+=3)r=maxd(r,hyp3(P[i]-cx,P[i+1]-cy,P[i+2]-cz));
+  Static s;s.n=n;s.P=P;s.cx=cx;s.cy=cy;s.cz=cz;s.r=r;
+  s.Lt=malloc(sizeof(float)*(size_t)n);for(int t=0;t<n;t++){const float*q=P+t*9;s.Lt[t]=(float)triLight(q[0],q[1],q[2],q[3],q[4],q[5],q[6],q[7],q[8]);}
+  s.UV=malloc(sizeof(float)*6*(size_t)n);for(int i=0;i<6*n;i++)s.UV[i]=(float)mb->uv[i];
+  s.C=malloc(sizeof(float)*3*(size_t)n);for(int i=0;i<3*n;i++)s.C[i]=(float)mb->c[i];
+  s.T=malloc(n);memcpy(s.T,mb->t,n);s.E=malloc(n);memcpy(s.E,mb->e,n);s.D=malloc(n);memcpy(s.D,mb->d,n);
+  if(nStatics==capStatics){capStatics=capStatics?capStatics*2:256;statics=realloc(statics,sizeof(Static)*capStatics);}
+  statics[nStatics++]=s;mbFree(mb);
+}
+
+static void craterAt(double x,double z,double r,double depth,int pre){
+  const int vx0=(int)maxd(0,floor((x-r)/CELL)),vx1=(int)mind(N,ceil((x+r)/CELL)),vz0=(int)maxd(0,floor((z-r)/CELL)),vz1=(int)mind(N,ceil((z+r)/CELL));
+  for(int vz=vz0;vz<=vz1;vz++)for(int vx=vx0;vx<=vx1;vx++){const double dx=vx*CELL-x,dz=vz*CELL-z,d2=(dx*dx+dz*dz)/(r*r);
+    if(d2<1){const int i=vz*NV+vx;const double k=1-d2;double nh=hgt[i]-depth*k*k;if(!pre&&nh<hgt0[i]-2.2)nh=hgt0[i]-2.2;hgt[i]=(float)nh;}}
+  const double cr=r*0.9;const int cx0=(int)maxd(0,floor((x-cr)/CELL)),cx1=(int)mind(N-1,floor((x+cr)/CELL)),cz0=(int)maxd(0,floor((z-cr)/CELL)),cz1=(int)mind(N-1,floor((z+cr)/CELL));
+  for(int cz=cz0;cz<=cz1;cz++)for(int cx=cx0;cx<=cx1;cx++){const double dx=(cx+.5)*CELL-x,dz=(cz+.5)*CELL-z;
+    if(dx*dx+dz*dz<cr*cr){const int c=cz*N+cx,t=ctype[c];if(t==T_TRENCH)continue;if(pre){if(t!=T_ROAD)ctype[c]=T_MUD;}else ctype[c]=T_SCORCH;}}
+}
+
+/* ---- static object builders (RNG call order matches the JS exactly) ---- */
+static void tree(double x,double z,int burnt){
+  const double g=terrainH(x,z);MB mb;mbInit(&mb,32);
+  const double h=burnt?rr(2.4,4.6):rr(3.8,6.4);const double tw=rr(0.26,0.4);
+  mbBox(&mb,-tw/2,-0.8,-tw/2,tw/2,h,tw/2,TX_BARK,burnt?CL(0.42,0.38,0.36):W1,"b");
+  if(!burnt){
+    const double w=rr(2.3,3.4);const double ch=rr(1.7,2.5);const double y0=h-ch*0.5;const double ox=rr(-0.3,0.3);const double oz=rr(-0.3,0.3);
+    mbBox(&mb,ox-w/2,y0,oz-w/2,ox+w/2,y0+ch,oz+w/2,TX_LEAF,W1,NULL);
+    if(RNG()<0.75){const double w2=w*rr(0.5,0.72);const double px=rr(-0.4,0.4);const double pz=rr(-0.4,0.4);const double yb=y0+ch*0.85;const double top=yb+rr(0.9,1.5);
+      mbBox(&mb,px-w2/2,yb,pz-w2/2,px+w2/2,top,pz+w2/2,TX_LEAF,CL(0.9,1,0.9),NULL);}
+    if(RNG()<0.5){const double w3=w*rr(0.45,0.6);const double sx=rr(-1,1)*w*0.45;const double sz=rr(-1,1)*w*0.45;const double yb=y0-rr(0.5,0.9);const double top=yb+rr(0.9,1.3);
+      mbBox(&mb,sx-w3/2,yb,sz-w3/2,sx+w3/2,top,sz+w3/2,TX_LEAF,CL(1.05,1.05,0.95),NULL);}
+    canopies[nCanopies++]=(Canopy){x,z,w*0.5+0.35,g+y0-1,g+y0+ch+1.6};
+  }else{
+    for(int k=0;k<2;k++){const int st=mb.n;const double bl=rr(0.7,1.4);mbBox(&mb,-0.06,0,-0.06,0.06,bl,0.06,TX_BARK,CL(0.38,0.35,0.33),"b");
+      const double a1=h*rr(0.55,0.9);const double a2=rr(0,TAU);const double a3=rr(0.6,1.1);mbXf(&mb,st,mC(3,mT(0,a1,0),mRY(a2),mRZ(a3)));}
+  }
+  addStatic(&mb,mC(2,mT(x,g,z),mRY(rr(0,TAU))));addCircCol(x,z,tw*0.5+0.12,g+h);
+}
+static void turretInto(MB*mb,double ox,double oy,double oz,double ty){
+  const int st=mb->n;
+  mbBox(mb,-1.15,0,-1.3,1.15,0.72,1.2,TX_BURNT,CL(0.95,0.95,0.95),NULL);
+  mbBox(mb,-0.8,0.72,-0.9,0.8,0.9,0.6,TX_BURNT,CL(0.85,0.85,0.85),"b");
+  const int b=mb->n;mbCyl(mb,0,0,0,4.2,0.09,0.08,6,TX_DRONE,CL(0.5,0.48,0.45),1);mbXf(mb,b,mC(2,mT(0,0.4,1.1),mRX(M_PI/2-0.06)));
+  const double zs[2]={-0.8,0.25};for(int i=0;i<2;i++)mbBox(mb,-1.3,1.25,zs[i],1.3,1.31,zs[i]+0.06,TX_DRONE,CL(0.4,0.4,0.4),NULL);
+  mbBox(mb,-1.3,0.7,-0.8,-1.24,1.31,-0.74,TX_DRONE,CL(0.4,0.4,0.4),NULL);mbBox(mb,1.24,0.7,0.25,1.3,1.31,0.31,TX_DRONE,CL(0.4,0.4,0.4),NULL);
+  mbXf(mb,st,mC(2,mT(ox,oy,oz),mRY(ty)));
+}
+static void tank(double x,double z,double yaw,int turretOff){
+  const double g=terrainH(x,z);MB mb;mbInit(&mb,32);
+  mbBox(&mb,-1.6,-0.5,-3.1,1.6,1.25,3.1,TX_BURNT,W1,"b");
+  mbBox(&mb,-1.78,-0.5,-3.35,-1.18,0.8,3.35,TX_DRONE,CL(0.55,0.5,0.46),"b");
+  mbBox(&mb,1.18,-0.5,-3.35,1.78,0.8,3.35,TX_DRONE,CL(0.55,0.5,0.46),"b");
+  mbQuadN(&mb,V(-1.6,1.25,3.1),V(1.6,1.25,3.1),V(1.6,0.5,3.6),V(-1.6,0.5,3.6),TX_BURNT,CL(0.9,0.9,0.9),V(0,0.6,0.8),0);
+  mbQuadN(&mb,V(-1.6,0.5,3.6),V(1.6,0.5,3.6),V(1.6,-0.3,3.15),V(-1.6,-0.3,3.15),TX_BURNT,CL(0.8,0.8,0.8),V(0,-0.3,1),0);
+  {V3 n=V(-1,0,0);mbTri(&mb,V(-1.6,1.25,3.1),V(-1.6,0.5,3.6),V(-1.6,-0.3,3.1),TX_BURNT,CL(0.8,0.8,0.8),7,0,&n,NULL);}
+  {V3 n=V(1,0,0);mbTri(&mb,V(1.6,1.25,3.1),V(1.6,0.5,3.6),V(1.6,-0.3,3.1),TX_BURNT,CL(0.8,0.8,0.8),7,0,&n,NULL);}
+  if(!turretOff)turretInto(&mb,0,1.25,-0.3,rr(-0.7,0.7));
+  addStatic(&mb,mC(2,mT(x,g,z),mRY(yaw)));addBoxCol(x,z,1.78,3.45,yaw,g+1.25);
+  if(!turretOff)addCircCol(x-sin(yaw)*0.3,z-cos(yaw)*0.3,1.15,g+1.95);
+  else{const double a=yaw+rr(1.2,2);const double d=rr(4.6,6);const double tx=x+sin(a)*d,tz=z+cos(a)*d;MB m2;mbInit(&m2,32);turretInto(&m2,0,0,0,0);
+    const double tg=terrainH(tx,tz);const double ry=rr(0,TAU);const double rz=rr(2.6,2.9);addStatic(&m2,mC(3,mT(tx,tg+0.95,tz),mRY(ry),mRZ(rz)));addCircCol(tx,tz,1.3,tg+1.1);}
+}
+static double hs_x,hs_z,hs_g,hs_c,hs_s,hs_yaw;static MB*hs_mb;
+static void hwall(double x0,double z0,double x1,double z1,double y0,double y1){
+  mbBox(hs_mb,x0,y0,z0,x1,y1,z1,TX_PLASTER,W1,NULL);
+  if(y0<0.5&&y1>0.5){const double lx=(x0+x1)/2,lz=(z0+z1)/2;addBoxCol(hs_x+hs_c*lx+hs_s*lz,hs_z-hs_s*lx+hs_c*lz,(x1-x0)/2,(z1-z0)/2,hs_yaw,hs_g+y1);}
+}
+static void house(double x,double z,double yaw){
+  const double g=terrainH(x,z)-0.05,T=0.35,hl=4,hw=3;MB mb;mbInit(&mb,32);
+  hs_x=x;hs_z=z;hs_g=g;hs_c=cos(yaw);hs_s=sin(yaw);hs_yaw=yaw;hs_mb=&mb;
+  mbBox(&mb,-hl,-0.7,-hw,hl,0.15,hw,TX_CONC,CL(0.85,0.85,0.82),"b");
+  const double f0=-hw,f1=-hw+T,b0=hw-T,b1=hw;
+  hwall(-hl,f0,-2.6,f1,0.15,2.7);hwall(-2.6,f0,-1.4,f1,0.15,1.0);hwall(-2.6,f0,-1.4,f1,2.0,2.7);hwall(-1.4,f0,-0.2,f1,0.15,2.7);
+  hwall(-0.2,f0,0.8,f1,2.15,2.7);hwall(0.8,f0,2.0,f1,0.15,1.8);hwall(2.0,f0,hl,f1,0.15,0.75);
+  hwall(-hl,b0,-1.2,b1,0.15,2.7);hwall(-1.2,b0,0,b1,0.15,1.0);hwall(-1.2,b0,0,b1,2.0,2.7);hwall(0,b0,2.0,b1,0.15,2.2);hwall(2.0,b0,hl,b1,0.15,1.1);
+  hwall(-hl,-hw+T,-hl+T,-0.6,0.15,2.7);hwall(-hl,-0.6,-hl+T,0.6,0.15,1.0);hwall(-hl,-0.6,-hl+T,0.6,2.0,2.7);hwall(-hl,0.6,-hl+T,hw-T,0.15,2.7);
+  hwall(hl-T,-hw+T,hl,-1.0,0.15,2.1);hwall(hl-T,-1.0,hl,hw-T,0.15,0.6);
+  const double rx0=-hl-0.3,rx1=0.6;
+  mbQuadN(&mb,V(rx0,2.65,-hw-0.3),V(rx1,2.65,-hw-0.3),V(rx1,4.0,0),V(rx0,4.0,0),TX_ROOF,W1,V(0,0.9,-0.6),1);
+  mbQuadN(&mb,V(rx0,2.65,hw+0.3),V(rx1,2.65,hw+0.3),V(rx1,4.0,0),V(rx0,4.0,0),TX_ROOF,W1,V(0,0.9,0.6),1);
+  {V3 n=V(-1,0,0);mbTri(&mb,V(-hl,2.7,-hw),V(-hl,2.7,hw),V(-hl,4.0,0),TX_PLASTER,W1,7,1,&n,NULL);}
+  mbQuadN(&mb,V(1.0,0.3,-2.4),V(3.6,0.3,-2.4),V(3.6,1.7,1.6),V(1.0,1.7,1.6),TX_ROOF,CL(0.85,0.85,0.85),V(0,1,-0.8),1);
+  for(int i=0;i<10;i++){const double rx=rr(1.5,5.6);const double rz=rr(-3.8,3.8);const double sz=rr(0.25,0.6);const int st=mb.n;
+    const int tx=RNG()<0.5?TX_BRICK:TX_PLASTER;mbBox(&mb,-sz,-0.2,-sz*0.8,sz,sz*0.7,sz*0.8,tx,CL(0.9,0.88,0.85),"b");
+    const double a=rr(0,TAU);const double b=rr(-0.3,0.3);mbXf(&mb,st,mC(3,mT(rx,0.1,rz),mRY(a),mRZ(b)));}
+  addStatic(&mb,mC(2,mT(x,g,z),mRY(yaw)));
+}
+static void truck(double x,double z,double yaw){
+  const double g=terrainH(x,z);MB mb;mbInit(&mb,32);
+  mbBox(&mb,-1.0,0.25,-3.0,1.0,0.75,3.0,TX_BURNT,CL(0.9,0.9,0.9),NULL);mbBox(&mb,-1.1,0.75,1.5,1.1,2.3,2.9,TX_BURNT,W1,NULL);
+  mbBox(&mb,-1.15,0.75,-2.9,-1.0,1.5,1.3,TX_BURNT,CL(0.8,0.8,0.8),NULL);mbBox(&mb,1.0,0.75,-2.9,1.15,1.5,1.3,TX_BURNT,CL(0.8,0.8,0.8),NULL);mbBox(&mb,-1.15,0.75,-3.0,1.15,1.5,-2.85,TX_BURNT,CL(0.8,0.8,0.8),NULL);
+  const double wzs[3]={-2.2,-1.0,2.1};
+  for(int i=0;i<3;i++)for(int sx=-1;sx<=1;sx+=2){const int st=mb.n;mbCyl(&mb,0,0,-0.18,0.18,0.5,0.5,8,TX_DRONE,CL(0.35,0.33,0.3),1);mbXf(&mb,st,mC(2,mT(sx*1.0,0.5,wzs[i]),mRZ(M_PI/2)));}
+  addStatic(&mb,mC(3,mT(x,g-0.2,z),mRY(yaw),mRZ(rr(-0.06,0.06))));addBoxCol(x,z,1.2,3.05,yaw,g+1.5);
+}
+static void tower(double x,double z){const double g=terrainH(x,z);MB mb;mbInit(&mb,32);
+  mbCyl(&mb,0,0,-0.6,11,1.35,1.15,10,TX_BRICK,W1,0);mbCyl(&mb,0,0,11,11.35,1.7,1.7,10,TX_CONC,CL(0.8,0.8,0.8),1);mbCyl(&mb,0,0,11.35,14.3,2.5,2.5,12,TX_BURNT,W1,1);
+  mbCyl(&mb,0,0,14.3,15.2,2.5,0.25,12,TX_ROOF,CL(0.75,0.75,0.75),0);mbBox(&mb,-0.6,12.2,2.35,0.4,13.1,2.6,TX_SCORCH,CL(0.3,0.3,0.3),NULL);
+  addStatic(&mb,mC(2,mT(x,g,z),mRY(rr(0,TAU))));addCircCol(x,z,1.45,g+11);}
+static void hay(double x,double z,double yaw){const double g=terrainH(x,z);MB mb;mbInit(&mb,32);mbCyl(&mb,0,0,-0.65,0.65,0.75,0.75,10,TX_HAY,W1,1);
+  addStatic(&mb,mC(3,mT(x,g+0.7,z),mRY(yaw),mRX(M_PI/2)));addCircCol(x,z,0.85,g+1.45);}
+static void hedgehog(double x,double z){const double g=terrainH(x,z);MB mb;mbInit(&mb,32);const Col3 t=CL(0.5,0.47,0.44);
+  mbBox(&mb,-0.85,-0.07,-0.07,0.85,0.07,0.07,TX_BURNT,t,NULL);mbBox(&mb,-0.07,-0.85,-0.07,0.07,0.85,0.07,TX_BURNT,t,NULL);mbBox(&mb,-0.07,-0.07,-0.85,0.07,0.07,0.85,TX_BURNT,t,NULL);
+  mbXf(&mb,0,mC(2,mRX(0.62),mRZ(0.79)));addStatic(&mb,mC(2,mT(x,g+0.55,z),mRY(rr(0,TAU))));addCircCol(x,z,0.62,g+1.15);}
+static void tooth(double x,double z){const double g=terrainH(x,z);MB mb;mbInit(&mb,32);const double s=0.48;V3 A=V(0,0.95,0),b[4]={V(-s,-0.3,-s),V(s,-0.3,-s),V(s,-0.3,s),V(-s,-0.3,s)};
+  for(int i=0;i<4;i++){V3 p=b[i],q=b[(i+1)%4];V3 n=V((p.v[0]+q.v[0])/2,0.5,(p.v[2]+q.v[2])/2);mbTri(&mb,A,p,q,TX_CONC,CL(0.95,0.95,0.95),7,0,&n,NULL);}
+  addStatic(&mb,mC(2,mT(x,g,z),mRY(rr(-0.3,0.3))));addCircCol(x,z,0.5,g+0.95);}
+static void sandbags(double x,double z,double yaw,double len,double h){const double g=terrainH(x,z);MB mb;mbInit(&mb,32);mbBox(&mb,-len/2,-0.3,-0.32,len/2,h,0.32,TX_SAND,W1,"b");
+  addStatic(&mb,mC(2,mT(x,g,z),mRY(yaw)));addBoxCol(x,z,len/2,0.32,yaw,g+h);}
+static void crate(double x,double z,double yaw){const double g=terrainH(x,z);MB mb;mbInit(&mb,32);mbBox(&mb,-0.45,-0.2,-0.3,0.45,0.5,0.3,TX_CRATE,W1,"b");
+  addStatic(&mb,mC(2,mT(x,g,z),mRY(yaw)));addBoxCol(x,z,0.45,0.3,yaw,g+0.5);}
+static void pole(double x,double z,double lean){const double g=terrainH(x,z);MB mb;mbInit(&mb,32);mbCyl(&mb,0,0,-0.5,7.5,0.13,0.11,6,TX_BARK,CL(0.7,0.65,0.6),1);
+  mbBox(&mb,-1.1,6.8,-0.06,1.1,6.95,0.06,TX_BARK,CL(0.6,0.55,0.5),NULL);addStatic(&mb,mC(3,mT(x,g,z),mRY(rr(-0.2,0.2)),mRX(lean)));addCircCol(x,z,0.22,g+7);}
+static int spotOK(double x,double z,double r){for(double dz=-r;dz<=r;dz+=1)for(double dx=-r;dx<=r;dx+=1){const int c=cellAt(x+dx,z+dz);if(c<0||ctype[c]==T_TRENCH)return 0;}return 1;}
+static void freeSpot(double x,double z,double*ox,double*oz){
+  for(double r=0;r<10;r+=0.75){for(double a=0;a<TAU;a+=0.5){const double px=x+sin(a)*r,pz=z+cos(a)*r;int ok=1;const IList*l=colsNear(px,pz);
+    for(int i=0;i<l->n;i++)if(insideCol(&cols[l->v[i]],px,pz,0.9)){ok=0;break;}
+    if(ok){*ox=px;*oz=pz;return;}if(r==0)break;}}
+  *ox=x;*oz=z;}
+
+typedef struct{int a,b;}Gap;
+typedef struct{Gap g[4];int n;}Gaps;
+static Gaps mkGaps(void){Gaps G;G.n=0;const int k=2+(int)floor(RNG()*2);for(int i=0;i<k;i++){const int s=(int)floor(rr(4,N-10));G.g[G.n].a=s;G.g[G.n].b=s+3+(int)floor(RNG()*4);G.n++;}return G;}
+static int inGap(const Gaps*G,int i){for(int k=0;k<G->n;k++)if(i>=G->g[k].a&&i<G->g[k].b)return 1;return 0;}
+static void markT(int cx,int cz){if(cx<1||cz<1||cx>=N-1||cz>=N-1)return;const int c=cz*N+cx;if(ctype[c]==T_ROAD)return;if(ctype[c]!=T_TRENCH){ctype[c]=T_TRENCH;trenchCells[nTrenchCells++]=c;}}
+static int carve(int cx,int cz,int dx,int dz,int len,IP*path){
+  int x=cx,z=cz,off=0,side=1,i=0,np=0;
+  while(i<len){
+    const int seg=3+(int)floor(RNG()*3);for(int s=0;s<seg&&i<len;s++,i++){markT(x,z);if(path)path[np]=(IP){x,z};np++;x+=dx;z+=dz;}
+    const int jog=1+(int)floor(RNG()*2);if(abs(off+side*jog)>2)side=-side;
+    for(int j=0;j<jog;j++){markT(x,z);if(path)path[np]=(IP){x,z};np++;x+=side*dz;z+=side*dx;off+=side;}
+    side=-side;
+  }
+  return np;
+}
+static void coverPath(const IP*path,int np,int i0,int step){
+  for(int i=i0;i<np-2;i+=step)for(int j=0;j<2;j++){const IP p=path[i+j];const int c=p.z*N+p.x;if(ctype[c]!=T_TRENCH)continue;covered[c]=1;const int iv=p.z*NV+p.x;
+    roofH[c]=(float)(maxd(maxd(hgt[iv],hgt[iv+1]),maxd(hgt[iv+NV],hgt[iv+NV+1]))+0.3);}
+}
+static void addPoi(const char*n,double x,double z){double px,pz;freeSpot(x,z,&px,&pz);snprintf(POIS[nPois].n,sizeof POIS[0].n,"%s",n);POIS[nPois].x=px;POIS[nPois].z=pz;nPois++;}
+
+static void genWorld(void){
+  rngSeed(4242);
+  for(int vz=0;vz<NV;vz++)for(int vx=0;vx<NV;vx++){const double x=vx*CELL,z=vz*CELL;
+    double h=3.4*vnoise(x/48,z/48,1,0)+1.4*vnoise(x/17,z/17,2,0)+0.35*vnoise(x/6,z/6,3,0);
+    const double dz=z-(176+6*sin(x/19)+3*sin(x/7.3));h-=3.2*exp(-dz*dz/50);hgt[vz*NV+vx]=(float)h;}
+  int XL[4],ZL[4];const double xv[4]={34,76,120,160},zv[4]={38,84,128,164};
+  for(int i=0;i<4;i++)XL[i]=(int)floor((xv[i]+rr(-3,3))/CELL);
+  for(int i=0;i<4;i++)ZL[i]=(int)floor((zv[i]+rr(-3,3))/CELL);
+  const int bxs[6]={0,XL[0],XL[1],XL[2],XL[3],N},bzs[6]={0,ZL[0],ZL[1],ZL[2],ZL[3],N};const int crops[7]={T_WHEAT,T_SUN,T_PLOW,T_GRASS,T_WHEAT,T_SUN,T_GRASS};
+  for(int i=0;i<5;i++)for(int j=0;j<5;j++){const int ty=crops[(int)floor(RNG()*7)];for(int cz=bzs[j];cz<bzs[j+1];cz++)for(int cx=bxs[i];cx<bxs[i+1];cx++)ctype[cz*N+cx]=(uint8_t)ty;}
+  for(int c=0;c<N*N;c++)ctint[c]=(float)(0.93+0.14*RNG());
+  roadZ=ZL[1]-1;roadX=XL[2]+1;
+  for(int cx=0;cx<N;cx++)ctype[roadZ*N+cx]=T_ROAD;
+  for(int cz=0;cz<N;cz++)ctype[cz*N+roadX]=T_ROAD;
+  Gaps gX[4],gZ[4];for(int i=0;i<4;i++)gX[i]=mkGaps();for(int i=0;i<4;i++)gZ[i]=mkGaps();
+  for(int li=0;li<4;li++)for(int cz=0;cz<N;cz++){const int c=cz*N+XL[li];if(ctype[c]!=T_ROAD&&!inGap(&gX[li],cz))ctype[c]=T_FOREST;}
+  for(int li=0;li<4;li++)for(int cx=0;cx<N;cx++){const int c=ZL[li]*N+cx;if(ctype[c]!=T_ROAD&&!inGap(&gZ[li],cx))ctype[c]=T_FOREST;}
+  for(int k=0;k<60;k++){const int big=k<6;const double x=rr(6,WORLD-6);const double z=rr(6,WORLD-6);const double r=big?rr(3.6,4.6):rr(1.5,2.7);const double d=big?rr(1.1,1.5):rr(0.35,0.75);craterAt(x,z,r,d,1);}
+  /* trenches: zigzag paths of grid cells */
+  nTrenchCells=0;
+  nTrenchMain=carve(XL[1]+2,3,0,1,N-8,trenchMain);
+  nTrenchSouth=carve(5,ZL[2]-2,1,0,XL[2]-8,trenchSouth);
+  carve(roadX+3,roadZ-4,1,0,9,NULL);
+  carve(XL[3]-3,ZL[2]+3,0,1,7,NULL);
+  for(int t=0;t<nTrenchCells;t++){const int c=trenchCells[t],cx=c%N,cz=c/N,i=cz*NV+cx;floorH[c]=(float)(mind(mind(hgt[i],hgt[i+1]),mind(hgt[i+NV],hgt[i+NV+1]))-1.75);}
+  for(int it=0;it<10;it++)for(int t=0;t<nTrenchCells;t++){const int c=trenchCells[t],cx=c%N,cz=c/N;static const int O[4][2]={{1,0},{-1,0},{0,1},{0,-1}};
+    for(int o=0;o<4;o++){const int n=(cz+O[o][1])*N+cx+O[o][0];if(ctype[n]==T_TRENCH&&floorH[c]>floorH[n]+0.35)floorH[c]=(float)(floorH[n]+0.35);}}
+  memset(covered,0,sizeof covered);
+  coverPath(trenchMain,nTrenchMain,9,14);coverPath(trenchSouth,nTrenchSouth,12,20);
+  /* ---- statics ---- */
+  nStatics=0;nCols=0;for(int i=0;i<CGN*CGN;i++)cgrid[i].n=0;nCanopies=0;
+  for(int li=0;li<4;li++){const int lx=XL[li];for(double z=rr(0.5,2.5);z<WORLD-0.5;z+=rr(2.5,3.6)){if(inGap(&gX[li],(int)floor(z/CELL)))continue;
+    const double x=(lx+0.5)*CELL+rr(-0.55,0.55);const int c=cellAt(x,z);if(c<0||ctype[c]==T_TRENCH||ctype[c]==T_ROAD)continue;tree(x,z,RNG()<0.3);}}
+  for(int li=0;li<4;li++){const int lz=ZL[li];for(double x=rr(0.5,2.5);x<WORLD-0.5;x+=rr(2.5,3.6)){if(inGap(&gZ[li],(int)floor(x/CELL)))continue;
+    const double z=(lz+0.5)*CELL+rr(-0.55,0.55);const int c=cellAt(x,z);if(c<0||ctype[c]==T_TRENCH||ctype[c]==T_ROAD)continue;tree(x,z,RNG()<0.3);}}
+  for(int c=0;c<N*N;c++)if(covered[c]){const double X0=(c%N)*CELL,Z0=(c/N)*CELL,rh=roofH[c];MB mb;mbInit(&mb,32);
+    mbBox(&mb,X0-0.25,rh-0.32,Z0-0.25,X0+CELL+0.25,rh,Z0+CELL+0.25,TX_BARK,CL(0.75,0.7,0.62),NULL);mbBox(&mb,X0-0.1,rh,Z0+0.15,X0+CELL+0.1,rh+0.26,Z0+0.75,TX_SAND,W1,"b");addStatic(&mb,I3);}
+  for(int i=4;i<nTrenchMain;i+=7){const IP p=trenchMain[i];const double x=(p.x+1)*CELL+0.5,z=(p.z+0.5)*CELL;if(spotOK(x,z,0.6))sandbags(x,z,M_PI/2,2.2,0.78);}
+  house(150,104,0.1);house(46,58,-0.3);
+  {const double sb[3][3]={{143,99,0.2},{155,111,1.5},{52,52,0.5}};for(int i=0;i<3;i++)if(spotOK(sb[i][0],sb[i][1],1.5))sandbags(sb[i][0],sb[i][1],sb[i][2],2.4,0.78);}
+  tank(136,140,0.6,0);tank(143,151,2.2,1);tank(129,153,-0.9,0);tank(57,108,1.3,1);
+  truck(64,(roadZ+0.5)*CELL+2.4,M_PI/2+0.25);truck(172,(roadZ+0.5)*CELL-2.6,M_PI/2-0.4);
+  tower(100,150);
+  for(int k=0;k<10;k++){const double x=rr(158,176);const double z=rr(36,54);if(spotOK(x,z,1))hay(x,z,rr(0,TAU));}
+  for(int k=0;k<9;k++){const double x=roadX*CELL-4-k*2.7,z=(roadZ+0.5)*CELL+3+rr(-0.5,0.5);if(spotOK(x,z,1))hedgehog(x,z);}
+  for(int i=0;i<11;i++){tooth(94+i*2.2,62);tooth(95.1+i*2.2,63.7);}
+  for(int x=10;x<WORLD;x+=22){const double z=roadZ*CELL-1.2;if(spotOK(x,z,0.5)){const double lean=RNG()<0.3?rr(-0.25,0.25):0;pole(x,z,lean);}}
+  for(int k=0;k<14;k++){const IP p=trenchMain[(int)floor(RNG()*nTrenchMain)];const double x=(p.x+rr(1.6,2.6))*CELL;const double z=(p.z+rr(0,1))*CELL;if(spotOK(x,z,1))crate(x,z,rr(0,TAU));}
+  /* ---- points of interest ---- */
+  nPois=0;
+  {const IP tm=trenchMain[(int)floor(nTrenchMain*0.5)];addPoi("TRENCH LINE \"BEREZA\"",(tm.x+.5)*CELL,(tm.z+.5)*CELL);}
+  for(int c=N*60;c<N*N;c++)if(covered[c]){addPoi("DUGOUT \"VOVK\"",(c%N+.5)*CELL,(c/N+.5)*CELL);break;}
+  addPoi("KHUTIR FARM RUINS",150,95);addPoi("OLD FARMSTEAD",46,49);addPoi("CROSSROADS",(roadX+.5)*CELL+4,(roadZ+.5)*CELL+4);
+  addPoi("WATER TOWER",104.5,146);addPoi("TANK GRAVEYARD",134,146);addPoi("HAY FIELD",166,60);
+  addPoi("BALKA RAVINE",60,176+6*sin(60.0/19)+3*sin(60/7.3));
+  {const IP ts=trenchSouth[(int)floor(nTrenchSouth*0.3)];addPoi("SOUTH TRENCH",(ts.x+.5)*CELL,(ts.z+.5)*CELL);}
+  addPoi("DRAGON'S TEETH",105,58);
+  {int have=0;double bx=0,bz=0,bd=1e9;for(int c=0;c<N*N;c++)if(ctype[c]==T_SUN){const double x=(c%N+.5)*CELL,z=(c/N+.5)*CELL,d=hyp2(x-140,z-30);if(d<bd){bd=d;bx=x;bz=z;have=1;}}
+   if(have)addPoi("SUNFLOWER FIELD",bx,bz);}
+  /* spawn at the start of a straight north-running trench segment, facing along it */
+  int si=4;for(int i=2;i<nTrenchMain-4;i++){const IP a=trenchMain[i];int ok=1;for(int j=1;j<=3;j++){const IP b=trenchMain[i+j];if(b.x!=a.x||b.z!=a.z+j){ok=0;break;}}if(ok){si=i;break;}}
+  const IP sp=trenchMain[si];spawnX=(sp.x+.5)*CELL;spawnZ=(sp.z+.5)*CELL;
+}
+
+/* ---------------- world drawing ---------------- */
+static double TVX[NV*NV],TVY[NV*NV],TVZ[NV*NV];
+static void trWall(int nx,int nzc,double ax,double az,double bx,double bz,double ta,double tb,double f,int ix,int iz){
+  if(nx>=0&&nzc>=0&&nx<N&&nzc<N){const int n=nzc*N+nx;if(ctype[n]==T_TRENCH){ta=tb=floorH[n];}}
+  if(ta<f)ta=f;
+  if(tb<f)tb=f;
+  if(ta<=f+0.02&&tb<=f+0.02)return;
+  if((bz-az)*ix-(bx-ax)*iz<0){double t=ax;ax=bx;bx=t;t=az;az=bz;bz=t;t=ta;ta=tb;tb=t;}
+  setMat(TX_PLANK,1,1,1,(AMB+DIF*maxd(0,ix*LX+iz*LZ))*0.86,0,0);
+  wtri(ax,f,az,ax,ta,az,bx,f,bz,0,-f*32,0,-ta*32,64,-f*32,5);
+  wtri(ax,ta,az,bx,tb,bz,bx,f,bz,0,-ta*32,64,-tb*32,64,-f*32,3);
+}
+static void drawTrenchCell(int cx,int cz){
+  const int c=cz*N+cx,i=cz*NV+cx;const double f=floorH[c],X0=cx*CELL,X1=X0+CELL,Z0=cz*CELL,Z1=Z0+CELL;
+  setMat(TX_DUCK,1,1,1,(AMB+DIF*LY)*0.78,0,0);
+  wtri(X0,f,Z0,X0,f,Z1,X1,f,Z1,0,0,0,64,64,64,3);wtri(X0,f,Z0,X1,f,Z1,X1,f,Z0,0,0,64,64,64,0,6);
+  trWall(cx-1,cz,X0,Z0,X0,Z1,hgt[i],hgt[i+NV],f,1,0);
+  trWall(cx+1,cz,X1,Z0,X1,Z1,hgt[i+1],hgt[i+NV+1],f,-1,0);
+  trWall(cx,cz-1,X0,Z0,X1,Z0,hgt[i],hgt[i+1],f,0,1);
+  trWall(cx,cz+1,X0,Z1,X1,Z1,hgt[i+NV],hgt[i+NV+1],f,0,-1);
+}
+static void drawTerrain(void){
+  const int RC=(int)ceil(FAR/CELL)+1,pcx=(int)floor(CX/CELL),pcz=(int)floor(CZ/CELL);
+  const int cx0=pcx-RC<0?0:pcx-RC,cx1=pcx+RC>N-1?N-1:pcx+RC,cz0=pcz-RC<0?0:pcz-RC,cz1=pcz+RC>N-1?N-1:pcz+RC;
+  if(cx0>cx1||cz0>cz1)return;
+  for(int vz=cz0;vz<=cz1+1;vz++)for(int vx=cx0;vx<=cx1+1;vx++){const int i=vz*NV+vx;const double dx=vx*CELL-CX,dy=hgt[i]-CY,dz=vz*CELL-CZ;TVX[i]=dx*M00+dz*M02;TVY[i]=dx*M10+dy*M11+dz*M12;TVZ[i]=dx*M20+dy*M21+dz*M22;}
+  const double far2=(FAR+CELL*1.5)*(FAR+CELL*1.5);
+  for(int cz=cz0;cz<=cz1;cz++){
+    const double ddz=(cz+0.5)*CELL-CZ;
+    for(int cx=cx0;cx<=cx1;cx++){
+      const double ddx=(cx+0.5)*CELL-CX;if(ddx*ddx+ddz*ddz>far2)continue;
+      const int i00=cz*NV+cx,i10=i00+1,i01=i00+NV,i11=i01+1;
+      const double x00=TVX[i00],x10=TVX[i10],x01=TVX[i01],x11=TVX[i11],z00=TVZ[i00],z10=TVZ[i10],z01=TVZ[i01],z11=TVZ[i11];
+      if(x00>z00*KX&&x10>z10*KX&&x01>z01*KX&&x11>z11*KX)continue;
+      if(-x00>z00*KX&&-x10>z10*KX&&-x01>z01*KX&&-x11>z11*KX)continue;
+      const int c=cz*N+cx,ty=ctype[c];
+      if(ty==T_TRENCH){drawTrenchCell(cx,cz);continue;}
+      if(z00<NEAR&&z10<NEAR&&z01<NEAR&&z11<NEAR)continue;
+      const double h00=hgt[i00],h10=hgt[i10],h01=hgt[i01],h11=hgt[i11],X0=cx*CELL,X1=X0+CELL,Z0=cz*CELL,Z1=Z0+CELL;
+      const int tex=CTEX[ty];const double tn=ctint[c],y00=TVY[i00],y10=TVY[i10],y01=TVY[i01],y11=TVY[i11];
+      if(((cx+cz)&1)==0){
+        setMat(tex,tn,tn,tn,triLight(X0,h00,Z0,X1,h11,Z1,X1,h10,Z0),0,0);cvSet(0,x00,y00,z00,0,0);cvSet(5,x11,y11,z11,32,32);cvSet(10,x10,y10,z10,32,0);tri3(6);
+        setMat(tex,tn,tn,tn,triLight(X0,h00,Z0,X0,h01,Z1,X1,h11,Z1),0,0);cvSet(0,x00,y00,z00,0,0);cvSet(5,x01,y01,z01,0,32);cvSet(10,x11,y11,z11,32,32);tri3(3);
+      }else{
+        setMat(tex,tn,tn,tn,triLight(X0,h00,Z0,X0,h01,Z1,X1,h10,Z0),0,0);cvSet(0,x00,y00,z00,0,0);cvSet(5,x01,y01,z01,0,32);cvSet(10,x10,y10,z10,32,0);tri3(5);
+        setMat(tex,tn,tn,tn,triLight(X1,h10,Z0,X0,h01,Z1,X1,h11,Z1),0,0);cvSet(0,x10,y10,z10,32,0);cvSet(5,x01,y01,z01,0,32);cvSet(10,x11,y11,z11,32,32);tri3(6);
+      }
+    }
+  }
+}
+static void drawStatics(void){
+  for(int s=0;s<nStatics;s++){
+    const Static*o=&statics[s];const double dx=o->cx-CX,dy=o->cy-CY,dz=o->cz-CZ,x=dx*M00+dz*M02,y=dx*M10+dy*M11+dz*M12,z=dx*M20+dy*M21+dz*M22,r=o->r;
+    if(z<-r||z-r>FAR)continue;
+    if(x-z*KX>r*KXN||-x-z*KX>r*KXN||y-z*KY>r*KYN||-y-z*KY>r*KYN)continue;
+    const float*P=o->P,*UV=o->UV,*C=o->C,*Lt=o->Lt;const uint8_t*T=o->T,*E=o->E,*D=o->D;const int n=o->n;
+    for(int t=0;t<n;t++){
+      const int p=t*9,u=t*6;
+      for(int k=0;k<3;k++){const int q=p+k*3,c=k*5;const double ex=P[q]-CX,ey=P[q+1]-CY,ez=P[q+2]-CZ;CV[c]=ex*M00+ez*M02;CV[c+1]=ex*M10+ey*M11+ez*M12;CV[c+2]=ex*M20+ey*M21+ez*M22;CV[c+3]=UV[u+k*2];CV[c+4]=UV[u+k*2+1];}
+      setMat(T[t],C[t*3],C[t*3+1],C[t*3+2],Lt[t],0,D[t]);tri3(E[t]);
+    }
+  }
+}
+static void gtri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz){camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(0);}
+static void groundDisc(double x,double z,double r,int seg,double lift){const double y0=surfaceH(x,z)+lift;double px=x+r,pz=z,py=surfaceH(px,pz)+lift;
+  for(int i=1;i<=seg;i++){const double a=(double)i/seg*TAU,nx=x+cos(a)*r,nzz=z+sin(a)*r,ny=surfaceH(nx,nzz)+lift;gtri(x,y0,z,px,py,pz,nx,ny,nzz);px=nx;py=ny;pz=nzz;}}
+static void groundRing(double x,double z,double r0,double r1,int seg,double lift){
+  for(int i=0;i<seg;i++){const double a0=(double)i/seg*TAU,a1=(double)(i+1)/seg*TAU,c0=cos(a0),s0=sin(a0),c1=cos(a1),s1=sin(a1);
+    const double ax=x+c0*r0,az=z+s0*r0,bx=x+c0*r1,bz=z+s0*r1,cx=x+c1*r1,cz=z+s1*r1,dx=x+c1*r0,dz=z+s1*r0;
+    const double ay=surfaceH(ax,az)+lift,by=surfaceH(bx,bz)+lift,cy=surfaceH(cx,cz)+lift,dy=surfaceH(dx,dz)+lift;
+    gtri(ax,ay,az,bx,by,bz,cx,cy,cz);gtri(ax,ay,az,cx,cy,cz,dx,dy,dz);}}
+
+/* ---------------- dynamic meshes ---------------- */
+static Mesh M_UNIT,M_ICO,M_OCTA,M_DISC,M_DROP,M_HEAVY,M_FPV,M_VOG,M_BOMB,M_GUN,M_PUMP,M_FLASH,M_GUN3,M_CRATE;
+static double ROT[3][6][4];static int nROT[3];
+static void buildMeshes(void){
+  MB b;
+  mbInit(&b,32);mbBox(&b,-.5,-.5,-.5,.5,.5,.5,TX_FLAT,W1,NULL);M_UNIT=mbMesh(&b);
+  mbInit(&b,32);mbIco(&b,1,TX_FLAT,W1);M_ICO=mbMesh(&b);
+  mbInit(&b,32);mbOcta(&b,1,TX_FLAT,W1);M_OCTA=mbMesh(&b);
+  mbInit(&b,32);for(int i=0;i<6;i++){const double a0=i/6.0*TAU,a1=(i+1)/6.0*TAU;mbTri(&b,V(0,0,0),V(sin(a0),0,cos(a0)),V(sin(a1),0,cos(a1)),TX_FLAT,W1,2,1,NULL,NULL);}M_DISC=mbMesh(&b);
+  static const int SQ[4][2]={{1,1},{1,-1},{-1,1},{-1,-1}};
+  /* dropper (Mavic-style quad) */
+  mbInit(&b,64);
+  mbBox(&b,-.08,-.045,-.13,.08,.05,.13,TX_DRONE,W1,NULL);mbBox(&b,-.045,-.07,.1,.045,-.02,.16,TX_DRONE,CL(.55,.55,.6),NULL);mbBox(&b,-.05,.05,-.08,.05,.075,.06,TX_DRONE,CL(.8,.8,.85),NULL);
+  for(int q=0;q<4;q++){const int sx=SQ[q][0],sz=SQ[q][1];int s=b.n;mbBox(&b,-.012,-.012,0,.012,.012,.2,TX_DRONE,CL(.85,.85,.85),NULL);mbXf(&b,s,mC(2,mT(0,.02,0),mRY(atan2(sx,sz))));
+    s=b.n;mbCyl(&b,0,0,0,.04,.024,.02,6,TX_DRONE,CL(.45,.45,.45),1);mbXf(&b,s,mT(sx*.1414,.02,sz*.1414));
+    double*r=ROT[0][nROT[0]++];r[0]=sx*.1414;r[1]=.065;r[2]=sz*.1414;r[3]=.12;}
+  mbBox(&b,.07,-.02,.12,.085,0,.135,TX_FLAT,CL(1,.15,.1),NULL);mbBox(&b,-.085,-.02,.12,-.07,0,.135,TX_FLAT,CL(.15,1,.2),NULL);
+  M_DROP=mbMesh(&b);
+  /* heavy hexacopter */
+  mbInit(&b,48);
+  mbBox(&b,-.16,-.07,-.16,.16,.07,.16,TX_DRONE,CL(.9,.9,.95),NULL);mbBox(&b,-.1,.07,-.12,.1,.13,.12,TX_OLIVE,CL(.7,.7,.6),NULL);
+  for(int i=0;i<6;i++){const double a=i/6.0*TAU+M_PI/6;int s=b.n;mbBox(&b,-.02,-.02,0,.02,.02,.58,TX_DRONE,CL(.8,.8,.8),NULL);mbXf(&b,s,mC(2,mT(0,.02,0),mRY(a)));
+    const double px=sin(a)*.58,pz=cos(a)*.58;s=b.n;mbCyl(&b,0,0,0,.07,.05,.04,6,TX_DRONE,CL(.4,.4,.4),1);mbXf(&b,s,mT(px,.02,pz));
+    double*r=ROT[1][nROT[1]++];r[0]=px;r[1]=.1;r[2]=pz;r[3]=.26;}
+  for(int sx=-1;sx<=1;sx+=2){mbBox(&b,sx*.14-.012,-.4,-.15,sx*.14+.012,-.07,-.13,TX_DRONE,CL(.5,.5,.5),NULL);mbBox(&b,sx*.14-.012,-.4,.13,sx*.14+.012,-.07,.15,TX_DRONE,CL(.5,.5,.5),NULL);
+    mbBox(&b,sx*.14-.015,-.42,-.25,sx*.14+.015,-.39,.25,TX_DRONE,CL(.5,.5,.5),NULL);}
+  M_HEAVY=mbMesh(&b);
+  /* FPV with RPG warhead */
+  mbInit(&b,64);
+  mbBox(&b,-.05,-.01,-.08,.05,.012,.08,TX_DRONE,CL(.7,.7,.7),NULL);mbBox(&b,-.035,.012,-.06,.035,.05,.03,TX_FLAT,CL(.85,.2,.15),NULL);mbBox(&b,-.02,-.005,.06,.02,.03,.09,TX_DRONE,CL(.4,.4,.4),NULL);
+  for(int q=0;q<4;q++){const int sx=SQ[q][0],sz=SQ[q][1];const int s=b.n;mbBox(&b,-.01,-.008,0,.01,.006,.13,TX_DRONE,CL(.8,.8,.8),NULL);mbXf(&b,s,mRY(atan2(sx,sz)));
+    double*r=ROT[2][nROT[2]++];r[0]=sx*.092;r[1]=.02;r[2]=sz*.092;r[3]=.075;}
+  {int s=b.n;mbCyl(&b,0,0,0,.2,.034,.034,6,TX_OLIVE,W1,1);mbXf(&b,s,mC(2,mT(0,-.04,-.02),mRX(M_PI/2)));
+   s=b.n;mbCyl(&b,0,0,0,.09,.034,.008,6,TX_OLIVE,CL(.8,.8,.8),0);mbXf(&b,s,mC(2,mT(0,-.04,.18),mRX(M_PI/2)));}
+  mbBox(&b,-.004,.012,-.09,.004,.09,-.082,TX_DRONE,CL(.3,.3,.3),NULL);
+  M_FPV=mbMesh(&b);
+  /* munitions */
+  mbInit(&b,64);mbCyl(&b,0,0,-.06,.05,.024,.024,6,TX_OLIVE,W1,1);mbCyl(&b,0,0,-.1,-.06,.006,.024,6,TX_OLIVE,CL(.85,.85,.85),0);
+  for(int i=0;i<3;i++){const int st=b.n;mbBox(&b,-.002,.04,0,.002,.1,.03,TX_FLAT,CL(.9,.9,.85),NULL);mbXf(&b,st,mRY(i/3.0*TAU));}M_VOG=mbMesh(&b);
+  mbInit(&b,48);mbCyl(&b,0,0,-.2,.25,.07,.07,8,TX_OLIVE,CL(.9,.9,.9),1);mbCyl(&b,0,0,-.34,-.2,.01,.07,8,TX_OLIVE,CL(.8,.8,.8),0);
+  for(int i=0;i<4;i++){const int st=b.n;mbBox(&b,-.004,.18,0,.004,.36,.09,TX_FLAT,CL(.85,.85,.8),NULL);mbXf(&b,st,mRY(i/4.0*TAU));}M_BOMB=mbMesh(&b);
+  /* objective ammo crate */
+  mbInit(&b,32);mbBox(&b,-.45,0,-.3,.45,.5,.3,TX_CRATE,W1,"b");mbBox(&b,-.48,.5,-.33,.48,.58,.33,TX_CRATE,CL(.85,.9,.8),"b");mbBox(&b,-.04,.5,-.34,.04,.72,-.3,TX_FLAT,CL(1,.82,.1),NULL);M_CRATE=mbMesh(&b);
+  /* first-person shotgun (camera space, +Z forward) */
+  mbInit(&b,64);
+  mbBox(&b,-.024,-.04,-.14,.024,.022,.09,TX_DRONE,CL(.75,.75,.78),NULL);mbBox(&b,-.013,0,.09,.013,.024,.56,TX_DRONE,CL(.55,.55,.6),NULL);mbBox(&b,-.012,-.024,.09,.012,-.002,.47,TX_DRONE,CL(.45,.45,.5),NULL);
+  mbBox(&b,-.004,.022,.53,.004,.034,.55,TX_FLAT,CL(.9,.9,.9),NULL);mbBox(&b,-.022,-.11,-.12,.022,-.035,-.06,TX_OLIVE,CL(.6,.62,.5),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);
+  mbBox(&b,-.006,-.06,-.05,.006,-.04,.02,TX_DRONE,CL(.4,.4,.4),NULL);mbBox(&b,-.035,-.12,-.14,.04,-.05,-.04,TX_DRONE,CL(.35,.38,.3),NULL);
+  mbBox(&b,-.05,-.17,-.5,.06,-.07,-.13,TX_CAMO,W1,NULL);mbBox(&b,-.052,-.172,-.36,.062,-.068,-.33,TX_FLAT,CL(1,.82,.1),NULL);
+  M_GUN=mbMesh(&b);
+  mbInit(&b,64);mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.045,-.09,.2,.045,-.02,.3,TX_DRONE,CL(.35,.38,.3),NULL);
+  {const int s=b.n;mbBox(&b,-.045,-.045,-.34,.045,.045,0,TX_CAMO,W1,NULL);mbXf(&b,s,mC(3,mT(-.01,-.07,.24),mRY(.55),mRX(-.35)));}M_PUMP=mbMesh(&b);
+  mbInit(&b,32);mbQuad(&b,V(-.07,-.07,0),V(.07,-.07,0),V(.07,.07,0),V(-.07,.07,0),TX_FLAT,W1,NULL,1);mbQuad(&b,V(0,-.06,-.02),V(0,-.06,.16),V(0,.06,.16),V(0,.06,-.02),TX_FLAT,W1,NULL,1);
+  mbQuad(&b,V(-.06,0,-.02),V(.06,0,-.02),V(.06,0,.16),V(-.06,0,.16),TX_FLAT,W1,NULL,1);M_FLASH=mbMesh(&b);
+  mbInit(&b,64);mbBox(&b,-.024,-.04,-.14,.024,.022,.09,TX_DRONE,CL(.75,.75,.78),NULL);mbBox(&b,-.013,0,.09,.013,.024,.56,TX_DRONE,CL(.55,.55,.6),NULL);
+  mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);M_GUN3=mbMesh(&b);
+}
+
+/* =====================================================================
+ *  GAME STATE
+ * ===================================================================== */
+#undef hh
+enum{FT_LP,FT_BP,FT_HP};
+enum{OSC_SINE,OSC_SQUARE,OSC_SAW};
+static void sndNoise(double delay,double dur,int type,double freq,double q,double gain,double pan,double f2);
+static void sndTone(double delay,double dur,int wave,double f0,double f1,double gain,double pan,int slowAttack);
+static void sndExplosion(double dist,double pan,double s);
+static void sndShot(void);
+static void sndStep(void);
+static void sndWhistle(double dur,double pan,double hd);
+static void sndTinnitus(double a);
+static void sndCheckpoint(void);
+static void stopVoice(int v);
+static void saveBest(void);
+static void releaseMouse(void);
+
+enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_COUNT};
+static int K[KC_COUNT];
+enum{GS_MENU,GS_PLAY,GS_PAUSE,GS_DEAD};
+static int gstate=GS_MENU;
+
+static struct{
+  double x,y,z,vx,vz,vy,yaw,pitch,hp,stam,stamCD;int exhausted,crouch;double ch;int grounded,alive;
+  int ammo,reserve;double reload,fireCD,kick,flash,shotT,hurt,hitT,bob,bobAmt,ecam,landDip;
+  int mantleOn;double mTop,mDx,mDz;double ledgeTop,ledgeT,ledgeDir[2];
+  int inTrench,underRoof,hidden;double detect;int surface;double deathT,jumpBuf,ccT;
+}PL;
+#define STEP 0.55
+#define PR 0.3
+#define GRAV 18.0
+
+enum{DT_DROP,DT_HEAVY,DT_FPV};
+enum{DS_HUNT,DS_APPROACH,DS_ATTACK,DS_LEAVE,DS_FALL};
+typedef struct{double spd,acc,alt0,alt1;int ammo;double rad;int hp;double scale;}DCfg;
+static const DCfg DTC[3]={{11,9,18,24,2,0.42,1,1.5},{7,5,26,32,2,0.9,3,1},{24,30,9,13,0,0.35,1,1.5}};
+typedef struct{int id,type;const DCfg*cfg;double x,y,z,vx,vy,vz,alt;int ammo,hp,state;double aimT,cool;int track;double lastSeen,lx,lz,lvx,lvz,yaw,tilt,roll,searchA;
+  int voice,dead;double life,battery,errX,errZ;M34 M;}Drone;
+#define MAXD 48
+static Drone drones[MAXD];static int nDrones=0;
+enum{EK_VOG,EK_BOMB,EK_FPV,EK_DRONE,EK_DEMO};
+typedef struct{double x,y,z,vx,vy,vz;int kind;double spin,pred[4];int hasPred,dead;}Muni;
+#define MAXM 64
+static Muni munis[MAXM];static int nMunis=0;
+typedef struct{int k;double x,y,z,vx,vy,vz,life,max,size,rot,rv,grow;double col[3];int hasCol;}Part;
+#define MAXP 420
+static Part parts[MAXP];static int nParts=0;
+typedef struct{char s[96];uint32_t c;double t,max;}Toast;
+static Toast toasts[5];static int nToasts=0;
+
+static double gameT=0,score=0,shake=0,flashT=0,menuT=0,demoT=2,spawnT=5,fpvT=16,hbT=0,ambT=4,lastDt=0.016;
+static int wave=1,kills=0,cps=0,fps=60,thirdPerson=0,muted=0,deadShown=0,droneId=0;
+static struct{int on;double x,z,emit;char n[40];}OBJ;
+static int lastPoi=-1,best=0,fireReq=0,mouseHeld=0;
+
+static void fmtTime(char*o,size_t n,double t){const int m=(int)floor(t/60),s=(int)floor(fmod(t,60));snprintf(o,n,"%d:%s%d",m,s<10?"0":"",s);}
+static void toast(const char*s,uint32_t c,double t){
+  if(nToasts==5){memmove(toasts,toasts+1,sizeof(Toast)*4);nToasts=4;}
+  Toast*o=&toasts[nToasts++];snprintf(o->s,sizeof o->s,"%s",s);o->c=c;o->t=t;o->max=t;
+}
+
+static double groundAt(double x,double z,double feet){
+  const int c=cellAt(x,z);double g;
+  if(c>=0&&ctype[c]==T_TRENCH){g=floorH[c];if(covered[c]&&feet>=roofH[c]-STEP)g=roofH[c];}
+  else g=terrainH(x,z);
+  const IList*l=colsNear(x,z);for(int i=0;i<l->n;i++){const Coll*k=&cols[l->v[i]];if(k->top<=g||feet<k->top-STEP)continue;if(insideCol(k,x,z,0))g=k->top;}
+  return g;
+}
+static double footTop(double x,double z){const double f=PL.y;double m=groundAt(x,z,f);
+  m=maxd(m,groundAt(x+PR,z,f));m=maxd(m,groundAt(x-PR,z,f));m=maxd(m,groundAt(x,z+PR,f));m=maxd(m,groundAt(x,z-PR,f));return m;}
+static double pushOut(double x,double z,double feet,double*ox,double*oz){
+  double bx=x,bz=z,top=-1e9;const IList*l=colsNear(x,z);
+  for(int i=0;i<l->n;i++){const Coll*k=&cols[l->v[i]];if(k->top<=feet+STEP)continue;
+    if(k->k==0){const double dx=bx-k->x,dz=bz-k->z,R2=k->r+PR,d2=dx*dx+dz*dz;if(d2<R2*R2){double d=sqrt(d2);if(d==0)d=1e-4;bx=k->x+dx/d*R2;bz=k->z+dz/d*R2;if(k->top>top)top=k->top;}}
+    else{const double dx=bx-k->x,dz=bz-k->z,lx=k->c*dx-k->s*dz,lz=k->s*dx+k->c*dz,ex=k->hx+PR,ez=k->hz+PR;
+      if(fabs(lx)<ex&&fabs(lz)<ez){double nlx=lx,nlz=lz;if(ex-fabs(lx)<ez-fabs(lz))nlx=(lx<0?-1:1)*ex;else nlz=(lz<0?-1:1)*ez;
+        bx=k->x+k->c*nlx+k->s*nlz;bz=k->z-k->s*nlx+k->c*nlz;if(k->top>top)top=k->top;}}
+  }
+  *ox=bx;*oz=bz;return top;
+}
+static void moveH(double dx,double dz){
+  double nx=clampd(PL.x+dx,1,WORLD-1),nzz=clampd(PL.z+dz,1,WORLD-1);
+  double l=hyp2(dx,dz);if(l==0)l=1;
+  const double top=pushOut(nx,nzz,PL.y,&nx,&nzz);
+  if(top>-1e8){PL.ledgeTop=top;PL.ledgeT=gameT;PL.ledgeDir[0]=dx/l;PL.ledgeDir[1]=dz/l;}
+  const double lim=PL.y+STEP,bt=footTop(nx,nzz);
+  if(bt<=lim){PL.x=nx;PL.z=nzz;return;}
+  PL.ledgeTop=bt;PL.ledgeT=gameT;PL.ledgeDir[0]=dx/l;PL.ledgeDir[1]=dz/l;
+  if(footTop(nx,PL.z)<=lim)PL.x=nx;else if(footTop(PL.x,nzz)<=lim)PL.z=nzz;
+}
+static void updateConceal(void){
+  const int c=cellAt(PL.x,PL.z),t=c>=0?ctype[c]:0;
+  PL.inTrench=t==T_TRENCH&&PL.y<floorH[c]+0.9;PL.underRoof=PL.inTrench&&covered[c]==1;
+  int can=0;const double hy=PL.y+1.5;
+  for(int i=0;i<nCanopies;i++){const Canopy*p=&canopies[i];const double dx=p->x-PL.x,dz=p->z-PL.z;if(dx*dx+dz*dz<p->r*p->r&&hy<p->y1){can=1;break;}}
+  PL.hidden=can||PL.underRoof;
+  double r=64;if(PL.crouch)r*=0.62;if(PL.crouch&&(t==T_WHEAT||t==T_SUN))r*=0.5;if(PL.inTrench)r*=0.7;if(PL.hidden)r=0;
+  PL.detect=r;PL.surface=t;
+}
+static void updatePlayer(double dt){
+  if(!PL.alive)return;
+  PL.yaw+=(((K[KC_RIGHT]||K[KC_E])?1:0)-((K[KC_LEFT]||K[KC_Q])?1:0))*2.2*dt;
+  double fw=((K[KC_W]||K[KC_UP])?1:0)-((K[KC_S]||K[KC_DOWN])?1:0),st=(K[KC_D]?1:0)-(K[KC_A]?1:0);
+  double il=hyp2(fw,st);if(il>1){fw/=il;st/=il;il=1;}
+  const double sy=sin(PL.yaw),cy=cos(PL.yaw),wx=sy*fw+cy*st,wz=cy*fw-sy*st;
+  const int wantSprint=(K[KC_LSHIFT]||K[KC_RSHIFT])&&fw>0.3;
+  if(PL.crouch&&wantSprint)PL.crouch=0;
+  const int sprint=wantSprint&&PL.stam>1&&!PL.exhausted;
+  double spd=PL.crouch?2.3:sprint?7.3:4.5;
+  const int t=PL.surface;if(t==T_WHEAT||t==T_SUN)spd*=0.88;else if(t==T_PLOW||t==T_MUD||t==T_SCORCH)spd*=0.85;else if(t==T_ROAD)spd*=1.06;
+  if(sprint&&il>0.1){PL.stam-=24*dt;PL.stamCD=0.9;if(PL.stam<=0){PL.stam=0;PL.exhausted=1;}}
+  else{PL.stamCD-=dt;if(PL.stamCD<=0)PL.stam=mind(100,PL.stam+16*dt);if(PL.stam>30)PL.exhausted=0;}
+  const double acc=(PL.grounded?32:7)*dt;double ddx=wx*spd-PL.vx,ddz=wz*spd-PL.vz;const double dl=hyp2(ddx,ddz);if(dl>acc){ddx*=acc/dl;ddz*=acc/dl;}PL.vx+=ddx;PL.vz+=ddz;
+  PL.ch+=((PL.crouch?1:0)-PL.ch)*mind(1,dt*10);
+  PL.jumpBuf-=dt;
+  if(!PL.mantleOn&&PL.jumpBuf>0){
+    const double up=PL.ledgeTop-PL.y;
+    if(gameT-PL.ledgeT<0.25&&up>STEP&&up<2.25){PL.mantleOn=1;PL.mTop=PL.ledgeTop;PL.mDx=PL.ledgeDir[0];PL.mDz=PL.ledgeDir[1];PL.jumpBuf=0;PL.vy=0;sndNoise(0,0.12,FT_BP,900,1,0.08,0,0);}
+    else if(PL.grounded){PL.vy=6.3;PL.grounded=0;PL.jumpBuf=0;PL.crouch=0;}
+  }
+  if(PL.mantleOn){
+    PL.y=mind(PL.mTop+0.02,PL.y+5.5*dt);PL.vy=0;
+    if(PL.y>=PL.mTop+0.01){for(int k=0;k<6;k++)moveH(PL.mDx*0.1,PL.mDz*0.1);PL.mantleOn=0;PL.grounded=0;PL.vx=PL.mDx*3;PL.vz=PL.mDz*3;}
+  }else{
+    const double hs=hyp2(PL.vx,PL.vz);int steps=(int)ceil(hs*dt/0.25);if(steps<1)steps=1;
+    for(int i=0;i<steps;i++)moveH(PL.vx*dt/steps,PL.vz*dt/steps);
+    const double g=groundAt(PL.x,PL.z,PL.y);
+    if(PL.grounded){if(PL.y-g>0.6||PL.vy>0)PL.grounded=0;else{PL.y=g;PL.vy=0;}}
+    if(!PL.grounded){PL.vy-=GRAV*dt;PL.y+=PL.vy*dt;const double g2=groundAt(PL.x,PL.z,PL.y);
+      if(PL.y<=g2){if(PL.vy<-8.5){PL.landDip=0.22;sndNoise(0,0.16,FT_LP,500,0.7,0.14,0,0);}PL.y=g2;PL.vy=0;PL.grounded=1;}}
+    const int c=cellAt(PL.x,PL.z);if(c>=0&&covered[c]&&ctype[c]==T_TRENCH&&PL.y<roofH[c]-1&&PL.y>roofH[c]-2.0){PL.y=roofH[c]-2.0;if(PL.vy>0)PL.vy=0;}
+  }
+  const double hs=hyp2(PL.vx,PL.vz);PL.bobAmt=lerp(PL.bobAmt,PL.grounded?mind(1,hs/7):0,mind(1,dt*8));
+  if(PL.grounded){const double pv=floor(PL.bob/M_PI);PL.bob+=hs*dt*1.9;if(floor(PL.bob/M_PI)!=pv&&hs>1)sndStep();}
+}
+static void addPart(Part p){if(nParts<MAXP)parts[nParts++]=p;}
+static void startReload(void){if(PL.ammo<6&&PL.reserve>0&&PL.reload<=0)PL.reload=0.5;}
+static void tryFire(void){
+  if(PL.reload>0){if(PL.ammo>0)PL.reload=0;else return;}
+  if(PL.fireCD>0)return;
+  if(PL.ammo<=0){PL.fireCD=0.3;sndNoise(0,0.04,FT_BP,3000,5,0.1,0,0);startReload();return;}
+  PL.ammo--;PL.fireCD=0.78;PL.kick=1;PL.flash=0.06;PL.shotT=0;sndShot();
+  const double dx=sin(CYAW)*cos(CPIT),dy=sin(CPIT),dz=cos(CYAW)*cos(CPIT);
+  Drone*hit=NULL;double bt=1e9;
+  for(int i=0;i<nDrones;i++){Drone*d=&drones[i];if(d->dead||d->state==DS_FALL)continue;const double vx=d->x-CX,vy=d->y-CY,vz=d->z-CZ,t=vx*dx+vy*dy+vz*dz;if(t<1||t>50)continue;
+    const double perp=hyp3(vx-dx*t,vy-dy*t,vz-dz*t),eff=d->cfg->rad*d->cfg->scale*0.9+0.03*t+0.15;if(perp<eff&&t<bt){bt=t;hit=d;}}
+  double ht=50;for(double t=1;t<50;t+=0.5){const double x=CX+dx*t,y=CY+dy*t,z=CZ+dz*t;if(solidAt(x,y,z)){ht=t;
+    if(!hit||bt>t)for(int i=0;i<3;i++)addPart((Part){.k=6,.x=x,.y=y+0.1,.z=z,.vx=rnd(-.5,.5),.vy=rnd(.6,1.4),.vz=rnd(-.5,.5),.life=0.8,.max=0.8,.size=rnd(.12,.22),.rot=rnd(0,TAU),.rv=1,.grow=1});
+    break;}}
+  if(hit&&bt<ht){
+    if(frand()<clampd(1.35-bt/38,0.35,1)){
+      hit->hp--;PL.hitT=0.3;for(int i=0;i<6;i++)addPart((Part){.k=3,.x=hit->x,.y=hit->y,.z=hit->z,.vx=rnd(-4,4),.vy=rnd(0,4),.vz=rnd(-4,4),.life=0.5,.max=0.5,.size=0.06});
+      if(hit->hp<=0){hit->state=DS_FALL;kills++;const int pts=hit->type==DT_FPV?150:hit->type==DT_HEAVY?300:100;score+=pts;char b[64];
+        snprintf(b,sizeof b,"%s +%d",hit->type==DT_FPV?"FPV DOWN":hit->type==DT_HEAVY?"HEXACOPTER DOWN":"DRONE DOWN",pts);toast(b,0xff7dff8a,2.2);}
+      else toast("HIT",0xffff9a1f,0.8);
+    }
+  }
+  const double sy=sin(CYAW),cy=cos(CYAW);
+  addPart((Part){.k=7,.x=CX+cy*0.25+sy*0.3,.y=CY-0.2,.z=CZ-sy*0.25+cy*0.3,.vx=cy*2.5+rnd(-.4,.4),.vy=rnd(2,3),.vz=-sy*2.5+rnd(-.4,.4),.life=1.6,.max=1.6,.size=0.07,.rv=12});
+}
+static void weapon(double dt){
+  PL.fireCD=maxd(0,PL.fireCD-dt);PL.kick=maxd(0,PL.kick-dt*5);PL.flash=maxd(0,PL.flash-dt);PL.shotT+=dt;
+  if(PL.reload>0){PL.reload-=dt;if(PL.reload<=0){if(PL.reserve>0&&PL.ammo<6){PL.ammo++;PL.reserve--;sndNoise(0,0.05,FT_BP,2300,4,0.12,0.2,0);}PL.reload=(PL.ammo<6&&PL.reserve>0)?0.5:0;}}
+  const int want=fireReq||mouseHeld||K[KC_F];fireReq=0;
+  if(want&&PL.alive)tryFire();
+  if(PL.ammo==0&&PL.reserve>0&&PL.reload<=0&&PL.fireCD<=0)startReload();
+}
+static void die(void){
+  PL.alive=0;gstate=GS_DEAD;PL.deathT=0;deadShown=0;if((int)floor(score)>best)best=(int)floor(score);
+  saveBest();
+}
+static void hurt(double dmg){
+  PL.hp-=dmg;PL.hurt=mind(1,PL.hurt+dmg/40);shake+=dmg/60;
+  if(dmg>18)sndTinnitus(mind(1,dmg/70));
+  if(PL.hp<=0){PL.hp=0;die();}
+}
+static void closeCall(void){if(gameT-PL.ccT<1.5)return;PL.ccT=gameT;score+=25;toast("CLOSE CALL +25",0xffff9a1f,1.6);}
+
+/* ---------------- drones ---------------- */
+static void newErr(Drone*d){const double m=maxd(0.3,1.5-0.13*wave),a=frand()*TAU,r=frand()*m;d->errX=sin(a)*r;d->errZ=cos(a)*r;}
+static Drone*spawnDrone(int type,int given,double x,double z){
+  if(nDrones>=MAXD)return NULL;
+  const DCfg*cfg=&DTC[type];
+  if(!given){const double a=rnd(0,TAU),d=rnd(85,105);x=PL.x+sin(a)*d;z=PL.z+cos(a)*d;}
+  const double alt=rnd(cfg->alt0,cfg->alt1);
+  Drone*d=&drones[nDrones++];memset(d,0,sizeof*d);
+  d->id=droneId++;d->type=type;d->cfg=cfg;d->x=x;d->y=terrainH(x,z)+alt;d->z=z;d->alt=alt;d->ammo=cfg->ammo;d->hp=cfg->hp;
+  d->state=type==DT_FPV?DS_APPROACH:DS_HUNT;d->cool=2;d->lastSeen=-99;d->lx=given?x:PL.x;d->lz=given?z:PL.z;
+  d->yaw=rnd(0,TAU);d->searchA=rnd(0,TAU);d->voice=-1;d->battery=28;d->M=I3;
+  newErr(d);return d;
+}
+static int canSee(const Drone*d){if(gstate!=GS_PLAY||!PL.alive||PL.hidden)return 0;const double dx=d->x-PL.x,dz=d->z-PL.z;return dx*dx+dz*dz<PL.detect*PL.detect;}
+static void steer(Drone*d,double tx,double ty,double tz,double max,double acc,double dt){
+  const double dx=tx-d->x,dy=ty-d->y,dz=tz-d->z,dist=hyp3(dx,dy,dz);double vx=0,vy=0,vz=0;
+  if(dist>0.01){const double s=mind(max,dist*1.2)/dist;vx=dx*s;vy=dy*s;vz=dz*s;}
+  double ex=vx-d->vx,ey=vy-d->vy,ez=vz-d->vz;const double el=hyp3(ex,ey,ez),a=acc*dt;if(el>a){ex*=a/el;ey*=a/el;ez*=a/el;}
+  d->vx+=ex;d->vy+=ey;d->vz+=ez;
+}
+static void predictImpact(const Muni*m,double*o){double t=0,gy=surfaceH(m->x,m->z);
+  for(int k=0;k<3;k++){const double disc=m->vy*m->vy+19.6*(m->y-gy);t=disc>0?(m->vy+sqrt(disc))/9.8:0;gy=surfaceH(m->x+m->vx*t,m->z+m->vz*t);}
+  o[0]=m->x+m->vx*t;o[1]=gy;o[2]=m->z+m->vz*t;o[3]=t;}
+static double panOf(double x,double z){return clampd(sin(atan2(x-CX,z-CZ)-CYAW),-1,1)*0.85;}
+static void dropMuni(Drone*d){
+  if(nMunis>=MAXM)return;
+  Muni*m=&munis[nMunis++];memset(m,0,sizeof*m);
+  m->kind=d->type==DT_HEAVY?EK_BOMB:EK_VOG;m->x=d->x;m->y=d->y-0.3;m->z=d->z;m->vx=d->vx*0.3;m->vy=mind(0,d->vy);m->vz=d->vz*0.3;
+  predictImpact(m,m->pred);m->hasPred=1;d->ammo--;d->aimT=0;d->cool=2.6;newErr(d);if(d->ammo<=0)d->state=DS_LEAVE;
+  const double hd=hyp2(m->pred[0]-PL.x,m->pred[2]-PL.z);if(hd<35)sndWhistle(m->pred[3],panOf(m->x,m->z),hd);
+}
+static void updDropper(Drone*d,double dt){
+  const DCfg*c=d->cfg;d->cool-=dt;d->life+=dt;
+  const int sees=canSee(d);
+  if(sees){d->track=1;d->lastSeen=gameT;d->lx=PL.x;d->lz=PL.z;d->lvx=PL.vx;d->lvz=PL.vz;}else if(gameT-d->lastSeen>3.5)d->track=0;
+  double tx,ty,tz;
+  if(d->state==DS_LEAVE){const double ax=d->x-PL.x,az=d->z-PL.z;double l=hyp2(ax,az);if(l==0)l=1;tx=d->x+ax/l*40;tz=d->z+az/l*40;ty=terrainH(d->x,d->z)+d->alt+10;if(l>130)d->dead=1;}
+  else if(d->track){
+    const double tf=sqrt(2*maxd(4,d->y-PL.y)/9.8),acc=mind(1,0.55+0.09*wave);
+    tx=d->lx+d->lvx*tf*acc+d->errX;tz=d->lz+d->lvz*tf*acc+d->errZ;ty=terrainH(tx,tz)+d->alt;
+    const double err=hyp2(tx-d->x,tz-d->z),hs=hyp2(d->vx,d->vz);
+    if(d->ammo>0&&d->cool<=0&&err<1.6&&hs<4&&sees){d->aimT+=dt;if(d->aimT>maxd(0.35,1.0-wave*0.08))dropMuni(d);}
+    else d->aimT=maxd(0,d->aimT-dt*2);
+  }else{d->searchA+=dt*0.35;tx=d->lx+sin(d->searchA)*14;tz=d->lz+cos(d->searchA)*14;ty=terrainH(tx,tz)+d->alt;d->aimT=0;}
+  steer(d,tx,ty,tz,c->spd,c->acc,dt);
+  if(d->life>150&&d->state!=DS_LEAVE)d->state=DS_LEAVE;
+}
+static void explodeAt(double x,double y,double z,int kind);
+static void updFPV(Drone*d,double dt){
+  d->battery-=dt;if(d->battery<=0){d->state=DS_FALL;return;}
+  if(solidAt(d->x,d->y,d->z)||inCanopy(d->x,d->y,d->z)){d->dead=1;explodeAt(d->x,maxd(d->y,surfaceH(d->x,d->z)),d->z,EK_FPV);return;}
+  if(gstate==GS_PLAY&&PL.alive&&hyp3(PL.x-d->x,PL.y+1-d->y,PL.z-d->z)<1.5){d->dead=1;explodeAt(d->x,d->y,d->z,EK_FPV);return;}
+  const int sees=canSee(d);if(sees){d->track=1;d->lastSeen=gameT;d->lx=PL.x;d->lz=PL.z;}
+  if(d->state==DS_APPROACH){
+    steer(d,d->lx,terrainH(d->x,d->z)+d->alt,d->lz,21,16,dt);
+    if(sees&&hyp2(PL.x-d->x,PL.z-d->z)<55)d->state=DS_ATTACK;
+    if(!sees&&hyp2(d->lx-d->x,d->lz-d->z)<8){d->lx+=rnd(-20,20);d->lz+=rnd(-20,20);}
+  }else{
+    if(!sees&&gameT-d->lastSeen>1.2){d->state=DS_APPROACH;return;}
+    double spd=hyp3(d->vx,d->vy,d->vz);const double py=PL.y+1,dist=hyp3(PL.x-d->x,py-d->y,PL.z-d->z),tt=dist/maxd(spd,10);
+    double wx=PL.x+PL.vx*tt*0.85-d->x,wy=py-d->y,wz=PL.z+PL.vz*tt*0.85-d->z;double wl=hyp3(wx,wy,wz);if(wl==0)wl=1;wx/=wl;wy/=wl;wz/=wl;
+    if(spd<1){d->vx=wx*12;d->vy=wy*12;d->vz=wz*12;spd=12;}
+    const double cx=d->vx/spd,cy=d->vy/spd,cz=d->vz/spd,ang=acos(clampd(cx*wx+cy*wy+cz*wz,-1,1)),maxA=1.9*dt;
+    double nx=wx,ny=wy,nzz=wz;if(ang>maxA){const double k=maxA/ang;nx=cx+(wx-cx)*k;ny=cy+(wy-cy)*k;nzz=cz+(wz-cz)*k;double l=hyp3(nx,ny,nzz);if(l==0)l=1;nx/=l;ny/=l;nzz/=l;}
+    spd=mind(27,spd+10*dt);d->vx=nx*spd;d->vy=ny*spd;d->vz=nzz*spd;
+  }
+}
+static void fallUpdate(Drone*d,double dt){
+  d->vy-=9.8*dt;d->vx*=1-0.5*dt;d->vz*=1-0.5*dt;
+  if(solidAt(d->x,d->y,d->z)||d->y<-20){const int kind=d->type==DT_FPV?EK_FPV:(d->ammo>0?(d->type==DT_HEAVY?EK_BOMB:EK_VOG):EK_DRONE);d->dead=1;explodeAt(d->x,maxd(d->y,surfaceH(d->x,d->z)),d->z,kind);}
+}
+static void updateDrones(double dt){
+  for(int i=0;i<nDrones;i++){
+    Drone*d=&drones[i];if(d->dead)continue;
+    if(d->state==DS_FALL)fallUpdate(d,dt);else if(d->type==DT_FPV)updFPV(d,dt);else updDropper(d,dt);
+    if(d->dead)continue;
+    d->x+=d->vx*dt;d->y+=d->vy*dt;d->z+=d->vz*dt;
+    const double hs=hyp2(d->vx,d->vz);
+    if(d->state==DS_FALL){d->yaw+=dt*9;d->tilt+=dt*2;}
+    else if(d->type==DT_FPV){d->yaw=atan2(d->vx,d->vz);d->tilt=atan2(-d->vy,maxd(hs,0.1))*0.9+0.35;d->roll=0;}
+    else{if(hs>0.4)d->yaw+=wrapA(atan2(d->vx,d->vz)-d->yaw)*mind(1,dt*2.5);d->tilt=clampd(hs*0.03,0,0.4)+sin(gameT*2.3+d->id)*0.03;d->roll=sin(gameT*1.7+d->id*2)*0.04;
+      const double g=terrainH(d->x,d->z)+5;if(d->y<g){d->y=g;if(d->vy<0)d->vy=0;}}
+  }
+  int j=0;for(int i=0;i<nDrones;i++){if(drones[i].dead){if(drones[i].voice>=0)stopVoice(drones[i].voice);continue;}if(j!=i)drones[j]=drones[i];j++;}nDrones=j;
+}
+static void updateMunis(double dt){
+  for(int i=0;i<nMunis;i++){Muni*m=&munis[i];if(m->dead)continue;m->vy-=9.8*dt;m->x+=m->vx*dt;m->y+=m->vy*dt;m->z+=m->vz*dt;m->spin+=dt*4;
+    if(solidAt(m->x,m->y,m->z)||inCanopy(m->x,m->y,m->z)||m->y<-30){m->dead=1;explodeAt(m->x,maxd(m->y,surfaceH(m->x,m->z)),m->z,m->kind);continue;}
+    predictImpact(m,m->pred);}
+  int j=0;for(int i=0;i<nMunis;i++){if(munis[i].dead)continue;if(j!=i)munis[j]=munis[i];j++;}nMunis=j;
+}
+static void director(double dt){
+  int nD=0,nH=0,nF=0;for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead)continue;if(d->type==DT_FPV)nF++;else{nD++;if(d->type==DT_HEAVY)nH++;}}
+  const int maxD=(int)mind(5,1+floor((wave-1)*0.8)+(gameT>60?1:0));
+  spawnT-=dt;if(spawnT<=0){if(nD<maxD)spawnDrone(wave>=4&&nH==0&&frand()<0.35?DT_HEAVY:DT_DROP,0,0,0);spawnT=maxd(3.5,rnd(7,11)-wave*0.6);}
+  if(wave>=2){fpvT-=dt;if(fpvT<=0){if(nF<mind(3,floor(wave/2.0)))spawnDrone(DT_FPV,0,0,0);fpvT=maxd(6,rnd(14,22)-wave*1.5);}}
+}
+
+/* ---------------- explosions & particles ---------------- */
+static const struct{double r,d,fx;}EXP[5]={{5.5,110,1},{9,170,1.8},{4.8,130,1.1},{3,45,0.6},{4,0,1}};
+static int losBlocked(double x0,double y0,double z0,double x1,double y1,double z1){const double d=hyp3(x1-x0,y1-y0,z1-z0);const int n=(int)ceil(d/0.45);
+  for(int i=1;i<n;i++){const double t=(double)i/n;if(d*(1-t)<0.5)break;if(solidAt(x0+(x1-x0)*t,y0+(y1-y0)*t,z0+(z1-z0)*t))return 1;}return 0;}
+static void explodeAt(double x,double y,double z,int kind){
+  const double s=EXP[kind].fx;const int c=cellAt(x,z),ct=c>=0?ctype[c]:0;
+  double dc[3]={1,1,1};if(ct==T_WHEAT){dc[0]=1.5;dc[1]=1.25;dc[2]=0.8;}else if(ct==T_SUN){dc[0]=0.8;dc[1]=1;dc[2]=0.5;}
+  addPart((Part){.k=2,.x=x,.y=y+0.3,.z=z,.vy=0.6,.life=0.55*s+0.2,.max=0.55*s+0.2,.size=1.8*s,.rot=rnd(0,TAU),.rv=rnd(-1,1)});
+  for(int i=0;i<(int)jsround(14*s);i++){const double a=rnd(0,TAU),sp=rnd(2,7)*s;Part p={.k=0,.x=x,.y=y+0.2,.z=z,.vx=sin(a)*sp,.vy=rnd(5,12)*sqrt(s),.vz=cos(a)*sp,.life=rnd(1.2,2.4),.max=2.4,.size=rnd(0.12,0.3)*s,.rot=rnd(0,TAU),.rv=rnd(-8,8),.hasCol=1};
+    memcpy(p.col,dc,sizeof dc);addPart(p);}
+  for(int i=0;i<(int)jsround(6*s);i++)addPart((Part){.k=1,.x=x+rnd(-1,1)*s,.y=y+rnd(0.3,1.5)*s,.z=z+rnd(-1,1)*s,.vx=rnd(-0.4,0.4),.vy=rnd(0.8,1.8),.vz=rnd(-0.4,0.4),.life=rnd(3,5.5),.max=5.5,.size=rnd(0.9,1.6)*s,.rot=rnd(0,TAU),.rv=rnd(-0.3,0.3),.grow=rnd(0.5,0.9)});
+  for(int i=0;i<(int)jsround(8*s);i++)addPart((Part){.k=3,.x=x,.y=y+0.4,.z=z,.vx=rnd(-9,9),.vy=rnd(2,10),.vz=rnd(-9,9),.life=rnd(0.3,0.7),.max=0.7,.size=0.07});
+  addPart((Part){.k=5,.x=x,.y=y,.z=z,.life=0.35,.max=0.35,.size=maxd(2.5,EXP[kind].r*0.9)});
+  const double g=surfaceH(x,z);
+  if(y-g<1.2&&c>=0){if(ct!=T_TRENCH)craterAt(x,z,1.3+EXP[kind].r*0.22,0.3+0.12*s*s,0);}
+  if(gstate==GS_PLAY&&PL.alive&&EXP[kind].d>0){
+    const double px=PL.x,py=PL.y+(PL.crouch?0.6:0.95),pz=PL.z,d=hyp3(px-x,(py-y)*0.85,pz-z),er=EXP[kind].r;
+    if(d<er){double f=pow(1-d/er,1.6);if(losBlocked(x,y+0.4,z,px,py+0.3,pz))f*=0.3;if(PL.crouch)f*=0.85;const double dmg=EXP[kind].d*f;if(dmg>1)hurt(dmg);if(PL.alive&&d>er*0.45&&dmg<35)closeCall();}
+    else if(d<er*1.6)closeCall();
+  }
+  for(int i=0;i<nDrones;i++){Drone*d=&drones[i];if(!d->dead&&d->state!=DS_FALL&&hyp3(d->x-x,d->y-y,d->z-z)<maxd(2,EXP[kind].r*0.6))d->state=DS_FALL;}
+  const double cd=hyp3(CX-x,CY-y,CZ-z);
+  shake=maxd(shake,clampd(1.6*s/(1+cd*0.12),0,1.5));
+  if(cd<25)flashT=maxd(flashT,clampd(0.5*s/(1+cd*0.3),0,0.6));
+  sndExplosion(cd,panOf(x,z),s);
+}
+static void updateParts(double dt){
+  for(int i=nParts-1;i>=0;i--){
+    Part*p=&parts[i];p->life-=dt;if(p->life<=0){parts[i]=parts[nParts-1];nParts--;continue;}
+    p->rot+=p->rv*dt;
+    if(p->k==0||p->k==3||p->k==7){p->vy-=(p->k==3?14:18)*dt;p->x+=p->vx*dt;p->y+=p->vy*dt;p->z+=p->vz*dt;const double g=surfaceH(p->x,p->z);
+      if(p->y<g+p->size*0.5){p->y=g+p->size*0.5;p->vy*=-0.3;p->vx*=0.6;p->vz*=0.6;p->rv*=0.6;if(p->k==3)p->life=0;}}
+    else if(p->k==1||p->k==4||p->k==6){p->vx+=0.25*dt;p->x+=p->vx*dt;p->y+=p->vy*dt;p->z+=p->vz*dt;p->vy*=1-0.25*dt;}
+    else if(p->k==2)p->y+=p->vy*dt;
+  }
+}
+/* ---------------- objective ---------------- */
+static void nextObjective(void){
+  int cand[24],nc=0;
+  for(int i=0;i<nPois;i++){const double d=hyp2(POIS[i].x-PL.x,POIS[i].z-PL.z);if(i!=lastPoi&&d>45&&d<120)cand[nc++]=i;}
+  if(!nc)for(int i=0;i<nPois;i++)if(i!=lastPoi)cand[nc++]=i;
+  const int o=cand[(int)floor(frand()*nc)];lastPoi=o;OBJ.on=1;OBJ.x=POIS[o].x;OBJ.z=POIS[o].z;OBJ.emit=0;snprintf(OBJ.n,sizeof OBJ.n,"%s",POIS[o].n);
+}
+static void updateObjective(double dt){
+  if(!OBJ.on)return;
+  OBJ.emit-=dt;if(OBJ.emit<=0){OBJ.emit=0.22;addPart((Part){.k=4,.x=OBJ.x+rnd(-.3,.3),.y=surfaceH(OBJ.x,OBJ.z)+0.7,.z=OBJ.z+rnd(-.3,.3),.vx=rnd(-.2,.2)+0.2,.vy=rnd(1.6,2.2),.vz=rnd(-.2,.2),.life=6,.max=6,.size=rnd(.5,.8),.rot=rnd(0,TAU),.rv=rnd(-.5,.5),.grow=0.5});}
+  if(gstate==GS_PLAY&&PL.alive&&hyp2(PL.x-OBJ.x,PL.z-OBJ.z)<3.2&&fabs(PL.y-surfaceH(OBJ.x,OBJ.z))<2.4){
+    cps++;wave++;score+=250;PL.hp=mind(100,PL.hp+30);PL.reserve=PL.reserve+12>36?36:PL.reserve+12;PL.stam=100;
+    toast("CHECKPOINT +250 \xc2\xb7 RESUPPLIED",0xff7dff8a,2.8);
+    char b[64];snprintf(b,sizeof b,"WAVE %d%s",wave,wave==2?" \xc2\xb7 FPV DRONES INBOUND":"");toast(b,0xffffd400,2.8);sndCheckpoint();nextObjective();
+  }
+}
+static void menuDemo(double dt){
+  demoT-=dt;
+  if(demoT<=0){demoT=rnd(2.2,4.5);const double a=menuT*0.045+M_PI+rnd(-0.6,0.6),cx=96+sin(menuT*0.045)*46,cz=96+cos(menuT*0.045)*46,d=rnd(22,48);
+    const double x=clampd(cx+sin(a)*d,4,WORLD-4),z=clampd(cz+cos(a)*d,4,WORLD-4);explodeAt(x,surfaceH(x,z),z,EK_DEMO);}
+  if(nDrones<3)spawnDrone(DT_DROP,1,rnd(50,140),rnd(50,140));
+}
+static void resetGame(void){
+  memcpy(hgt,hgt0,sizeof hgt);memcpy(ctype,ctype0,sizeof ctype);
+  for(int i=0;i<nDrones;i++)if(drones[i].voice>=0)stopVoice(drones[i].voice);
+  nDrones=0;nMunis=0;nParts=0;nToasts=0;
+  memset(&PL,0,sizeof PL);
+  PL.x=spawnX;PL.z=spawnZ;PL.hp=100;PL.stam=100;PL.grounded=1;PL.alive=1;PL.ammo=6;PL.reserve=24;PL.shotT=9;PL.ledgeTop=-1e9;PL.ledgeT=-9;PL.ledgeDir[1]=1;PL.ccT=-9;PL.detect=64;
+  PL.y=groundAt(PL.x,PL.z,-1e9);PL.ecam=PL.y+1.62;
+  gameT=0;score=0;wave=1;kills=0;cps=0;spawnT=5;fpvT=16;lastPoi=-1;shake=0;flashT=0;
+  nextObjective();
+}
+
+/* =====================================================================
+ *  AUDIO — a tiny synth that mirrors the WebAudio graph of the HTML
+ *  version (noise/oscillator voices through biquads, equal-power panning,
+ *  master gain -> master lowpass -> compressor), played via PipeWire.
+ * ===================================================================== */
+#define SR 48000
+#define CTRL 32 /* control-rate block: filter coefficients are refreshed every CTRL samples */
+typedef struct{double b0,b1,b2,a1,a2,z1,z2;}Biquad;
+static void bqSet(Biquad*q,int type,double f,double Q){
+  if(f<1)f=1;
+  if(f>SR*0.499)f=SR*0.499;
+  const double w=2*M_PI*f/SR,cw=cos(w),sw=sin(w);double alpha,b0,b1,b2;
+  if(type==FT_BP){alpha=sw/(2*(Q>1e-4?Q:1e-4));b0=alpha;b1=0;b2=-alpha;}
+  else{alpha=sw/(2*pow(10,Q/20)); /* WebAudio: lowpass/highpass Q is in dB */
+    if(type==FT_LP){b0=(1-cw)/2;b1=1-cw;b2=(1-cw)/2;}else{b0=(1+cw)/2;b1=-(1+cw);b2=(1+cw)/2;}}
+  const double a0=1+alpha;q->b0=b0/a0;q->b1=b1/a0;q->b2=b2/a0;q->a1=-2*cw/a0;q->a2=(1-alpha)/a0;
+}
+static inline double bqRun(Biquad*q,double x){const double y=q->b0*x+q->z1;q->z1=q->b1*x-q->a1*y+q->z2;q->z2=q->b2*x-q->a2*y;return y;}
+static inline double polyblep(double t,double dt){if(t<dt){t/=dt;return t+t-t*t-1;}if(t>1-dt){t=(t-1)/dt;return t*t+t+t+1;}return 0;}
+static inline double oscRun(int wave,double ph,double dt){
+  if(wave==OSC_SINE)return sin(2*M_PI*ph);
+  if(wave==OSC_SAW)return 2*ph-1-polyblep(ph,dt);
+  double v=ph<0.5?1:-1;v+=polyblep(ph,dt);double p2=ph+0.5;if(p2>=1)p2-=1;v-=polyblep(p2,dt);return v;
+}
+typedef struct{uint32_t s;}NRng;
+static inline double nrand(NRng*r){r->s^=r->s<<13;r->s^=r->s>>17;r->s^=r->s<<5;return (double)r->s/2147483648.0-1.0;}
+
+typedef struct{
+  int on,noise,wave,ftype;
+  int64_t start,attEnd,decEnd,stop;  /* sample clock */
+  double peak,g,gmul,f,fmul;int64_t fEnd;
+  double q,pl,pr,ph;Biquad bq;NRng rng;
+}OneShot;
+#define MAXV 96
+typedef struct{int on,stopping;uint32_t gen;int64_t stopAt;double base,ph1,ph2,g,gt,f,ft,lf,lft,pan,pant,pl,pr;Biquad bq;}DVoice;
+#define MAXDV 24
+static struct{
+  pthread_mutex_t mu;int ready,running,suspended;int64_t t;
+  OneShot v[MAXV];DVoice dv[MAXDV];
+  double outGain;
+  Biquad lp,lpR;double lpF,lpMul;int64_t lpEnd;
+  Biquad wind;NRng wrng;
+  double env,makeup;
+}AU;
+static struct pw_thread_loop*pwLoop=NULL;static struct pw_stream*pwStream=NULL;
+
+static double compCurve(double x){const double T=-24,Kn=30,R=12;const double d=x-T;
+  if(2*d<-Kn)return x;
+  if(2*fabs(d)<=Kn){const double e=d+Kn/2;return x+(1/R-1)*e*e/(2*Kn);}return T+d/R;}
+static void synthRender(float*out,int n){
+  pthread_mutex_lock(&AU.mu);
+  if(AU.suspended||!AU.running){memset(out,0,sizeof(float)*2*n);pthread_mutex_unlock(&AU.mu);return;}
+  const double atk=1-exp(-1.0/(SR*0.003)),rel=1-exp(-1.0/(SR*0.25));
+  const double ksm=1-exp(-1.0/(SR*0.06)),kfl=1-exp(-1.0/(SR*0.1)),kst=1-exp(-1.0/(SR*0.05));
+  for(int i=0;i<n;i++){
+    const int64_t t=AU.t;double L=0,R=0;
+    const int ctrl=(t%CTRL)==0;
+    for(int k=0;k<MAXV;k++){OneShot*v=&AU.v[k];if(!v->on||t<v->start)continue;
+      if(t>=v->stop){v->on=0;continue;}
+      if(t==v->start||ctrl){bqSet(&v->bq,v->ftype,v->f,v->q);}
+      double s;
+      if(v->noise){s=bqRun(&v->bq,nrand(&v->rng));}
+      else{const double dt=v->f/SR;s=oscRun(v->wave,v->ph,dt);v->ph+=dt;if(v->ph>=1)v->ph-=floor(v->ph);}
+      s*=v->g;L+=s*v->pl;R+=s*v->pr;
+      /* envelopes: exponential ramps, like AudioParam.exponentialRampToValueAtTime */
+      if(t<v->attEnd){v->g*=v->gmul;if(t+1==v->attEnd){v->g=v->peak;const double len=(double)(v->decEnd-v->attEnd);v->gmul=len>0?pow(0.0001/v->peak,1.0/len):1;}}
+      else if(t<v->decEnd){v->g*=v->gmul;if(t+1==v->decEnd)v->g=0.0001;}
+      if(t<v->fEnd)v->f*=v->fmul;
+    }
+    for(int k=0;k<MAXDV;k++){DVoice*v=&AU.dv[k];if(!v->on)continue;
+      if(v->stopping&&t>=v->stopAt){v->on=0;continue;}
+      v->g+=(v->gt-v->g)*(v->stopping?kst:ksm);v->f+=(v->ft-v->f)*ksm;v->lf+=(v->lft-v->lf)*kfl;v->pan+=(v->pant-v->pan)*ksm;
+      if(ctrl||v->pl==0){bqSet(&v->bq,FT_LP,v->lf,1);const double x=(clampd(v->pan,-1,1)+1)*0.25*M_PI;v->pl=cos(x);v->pr=sin(x);}
+      const double d1=v->f/SR,d2=v->f*1.013/SR;
+      double s=oscRun(OSC_SAW,v->ph1,d1)+oscRun(OSC_SAW,v->ph2,d2);v->ph1+=d1;if(v->ph1>=1)v->ph1-=1;v->ph2+=d2;if(v->ph2>=1)v->ph2-=1;
+      s=bqRun(&v->bq,s)*v->g;L+=s*v->pl;R+=s*v->pr;
+    }
+    { /* ambient wind: looped noise -> bandpass 380 Hz -> gain 0.045 */
+      const double w=bqRun(&AU.wind,nrand(&AU.wrng))*0.045;L+=w;R+=w;}
+    L*=AU.outGain;R*=AU.outGain;
+    if(ctrl){bqSet(&AU.lp,FT_LP,AU.lpF,1);AU.lpR.b0=AU.lp.b0;AU.lpR.b1=AU.lp.b1;AU.lpR.b2=AU.lp.b2;AU.lpR.a1=AU.lp.a1;AU.lpR.a2=AU.lp.a2;}
+    if(t<AU.lpEnd)AU.lpF*=AU.lpMul;
+    L=bqRun(&AU.lp,L);R=bqRun(&AU.lpR,R);
+    /* DynamicsCompressor defaults: threshold -24 dB, knee 30, ratio 12, attack 3 ms, release 250 ms, auto makeup */
+    const double pk=fmax(fabs(L),fabs(R));const double lv=pk>1e-6?20*log10(pk):-120;const double red=compCurve(lv)-lv;
+    AU.env+=(red-AU.env)*(red<AU.env?atk:rel);
+    const double gain=pow(10,AU.env/20)*AU.makeup;
+    L*=gain;R*=gain;
+    if(L>1)L=1;else if(L<-1)L=-1;if(R>1)R=1;else if(R<-1)R=-1;
+    out[i*2]=(float)L;out[i*2+1]=(float)R;
+    AU.t++;
+  }
+  pthread_mutex_unlock(&AU.mu);
+}
+static void onProcess(void*ud){
+  (void)ud;struct pw_buffer*b=pw_stream_dequeue_buffer(pwStream);if(!b)return;
+  struct spa_buffer*buf=b->buffer;float*dst=buf->datas[0].data;if(!dst){pw_stream_queue_buffer(pwStream,b);return;}
+  const uint32_t stride=sizeof(float)*2;uint32_t n=buf->datas[0].maxsize/stride;
+#if PW_CHECK_VERSION(0,3,49)
+  if(b->requested&&b->requested<n)n=(uint32_t)b->requested;
+#endif
+  synthRender(dst,(int)n);
+  buf->datas[0].chunk->offset=0;buf->datas[0].chunk->stride=stride;buf->datas[0].chunk->size=n*stride;
+  pw_stream_queue_buffer(pwStream,b);
+}
+static void onState(void*ud,enum pw_stream_state old,enum pw_stream_state st,const char*err){
+  (void)ud;(void)old;if(st==PW_STREAM_STATE_ERROR){fprintf(stderr,"badaboom: PipeWire stream error: %s (continuing without sound)\n",err?err:"?");pthread_mutex_lock(&AU.mu);AU.running=0;pthread_mutex_unlock(&AU.mu);}
+}
+static const struct pw_stream_events streamEvents={PW_VERSION_STREAM_EVENTS,.state_changed=onState,.process=onProcess};
+
+static void audioInit(void){
+  if(AU.ready){pthread_mutex_lock(&AU.mu);AU.suspended=0;pthread_mutex_unlock(&AU.mu);return;}
+  AU.ready=1;
+  pthread_mutex_init(&AU.mu,NULL);
+  AU.outGain=muted?0:0.7;AU.lpF=18000;AU.lpEnd=0;bqSet(&AU.lp,FT_LP,18000,1);bqSet(&AU.wind,FT_BP,380,0.6);AU.wrng.s=0x1234567u;
+  AU.makeup=pow(1/pow(10,compCurve(0)/20),0.6);
+  pw_init(NULL,NULL);
+  pwLoop=pw_thread_loop_new("badaboom-audio",NULL);
+  if(!pwLoop){fprintf(stderr,"badaboom: no PipeWire loop, sound off\n");return;}
+  struct pw_properties*props=pw_properties_new(PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CATEGORY,"Playback",PW_KEY_MEDIA_ROLE,"Game",
+    PW_KEY_APP_NAME,"Badaboom",PW_KEY_NODE_NAME,"badaboom",PW_KEY_NODE_LATENCY,"512/48000",NULL);
+  pwStream=pw_stream_new_simple(pw_thread_loop_get_loop(pwLoop),"Badaboom",props,&streamEvents,NULL);
+  if(!pwStream){fprintf(stderr,"badaboom: cannot reach PipeWire (%s), sound off\n",strerror(errno));pw_thread_loop_destroy(pwLoop);pwLoop=NULL;return;}
+  uint8_t pod[1024];struct spa_pod_builder bld=SPA_POD_BUILDER_INIT(pod,sizeof pod);const struct spa_pod*params[1];
+  struct spa_audio_info_raw info=SPA_AUDIO_INFO_RAW_INIT(.format=SPA_AUDIO_FORMAT_F32,.channels=2,.rate=SR);
+  info.position[0]=SPA_AUDIO_CHANNEL_FL;info.position[1]=SPA_AUDIO_CHANNEL_FR;
+  params[0]=spa_format_audio_raw_build(&bld,SPA_PARAM_EnumFormat,&info);
+  AU.running=1;
+  if(pw_stream_connect(pwStream,PW_DIRECTION_OUTPUT,PW_ID_ANY,PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS,params,1)<0){
+    fprintf(stderr,"badaboom: PipeWire connect failed, sound off\n");AU.running=0;pw_stream_destroy(pwStream);pwStream=NULL;pw_thread_loop_destroy(pwLoop);pwLoop=NULL;return;}
+  pw_thread_loop_start(pwLoop);
+}
+static void audioShutdown(void){
+  if(!pwLoop)return;
+  pw_thread_loop_stop(pwLoop);
+  if(pwStream)pw_stream_destroy(pwStream);
+  pw_thread_loop_destroy(pwLoop);pwLoop=NULL;pwStream=NULL;pw_deinit();
+}
+static void audioSuspend(int s){if(!AU.ready)return;pthread_mutex_lock(&AU.mu);AU.suspended=s;pthread_mutex_unlock(&AU.mu);}
+static int auLive(void){return AU.ready&&AU.running;}
+static void panGains(double p,double*l,double*r){const double x=(clampd(p,-1,1)+1)*0.25*M_PI;*l=cos(x);*r=sin(x);}
+static OneShot*voiceSlot(void){for(int k=0;k<MAXV;k++)if(!AU.v[k].on)return &AU.v[k];return NULL;}
+static void sndNoise(double delay,double dur,int type,double freq,double q,double gain,double pan,double f2){
+  if(!auLive()||muted)return;
+  pthread_mutex_lock(&AU.mu);OneShot*v=voiceSlot();
+  if(v){memset(v,0,sizeof*v);v->on=1;v->noise=1;v->ftype=type;v->start=AU.t+(int64_t)(delay*SR);
+    const int64_t att=(int64_t)(0.005*SR),len=(int64_t)(dur*SR);
+    v->attEnd=v->start+att;v->decEnd=v->start+(len>att?len:att+1);v->stop=v->start+len+(int64_t)(0.05*SR);
+    v->peak=maxd(0.0002,gain);v->g=0.0001;v->gmul=pow(v->peak/0.0001,1.0/(double)att);
+    v->f=freq;v->fmul=1;v->fEnd=0;if(f2>0){v->fmul=pow(f2/freq,1.0/(double)len);v->fEnd=v->start+len;}
+    v->q=q;panGains(pan,&v->pl,&v->pr);v->rng.s=(uint32_t)(frand()*4294967295.0)|1u;}
+  pthread_mutex_unlock(&AU.mu);
+}
+static void sndTone(double delay,double dur,int wave,double f0,double f1,double gain,double pan,int slowAttack){
+  if(!auLive()||muted)return;
+  pthread_mutex_lock(&AU.mu);OneShot*v=voiceSlot();
+  if(v){memset(v,0,sizeof*v);v->on=1;v->noise=0;v->wave=wave;v->ftype=FT_LP;v->start=AU.t+(int64_t)(delay*SR);
+    int64_t att=(int64_t)((slowAttack?dur*0.9:0.01)*SR);if(att<1)att=1;const int64_t len=(int64_t)(dur*SR);
+    v->attEnd=v->start+att;v->decEnd=v->start+(len>att?len:att+1);v->stop=v->start+len+(int64_t)(0.05*SR);
+    v->peak=maxd(0.0002,gain);v->g=0.0001;v->gmul=pow(v->peak/0.0001,1.0/(double)att);
+    v->f=f0;v->fmul=1;v->fEnd=0;if(f1!=f0){v->fmul=pow(f1/f0,1.0/(double)len);v->fEnd=v->start+len;}
+    v->q=1;panGains(pan,&v->pl,&v->pr);}
+  pthread_mutex_unlock(&AU.mu);
+}
+static void sndExplosion(double dist,double pan,double s){const double delay=dist/340,v=mind(1.3,14/(dist+6))*(0.8+0.3*s);
+  sndNoise(delay,1.6+0.4*s,FT_LP,dist<30?2600:800,0.7,v,pan,90);sndTone(delay,0.7,OSC_SINE,85,28,v*0.9,pan,0);if(dist<30)sndNoise(delay,0.15,FT_HP,1400,0.5,v*0.5,pan,0);}
+static void sndShot(void){sndNoise(0,0.32,FT_LP,3600,0.6,0.55,0,300);sndTone(0,0.16,OSC_SINE,150,50,0.45,0,0);sndNoise(0.24,0.05,FT_BP,1800,4,0.16,0.15,0);sndNoise(0.42,0.05,FT_BP,1400,4,0.18,0.15,0);}
+static void sndStep(void){const int t=PL.surface,crop=t==T_WHEAT||t==T_SUN;sndNoise(0,crop?0.14:0.08,FT_BP,crop?2800:t==T_TRENCH?500:750,1.2,crop?0.06:0.07,0,0);}
+static void sndWhistle(double dur,double pan,double hd){sndTone(0,maxd(0.4,dur),OSC_SINE,1500,720,0.09*clampd(1-hd/35,0.2,1),pan,1);}
+static void sndTinnitus(double a){if(!auLive()||muted)return;sndTone(0,2.6,OSC_SINE,3900,3850,0.05*a,0,0);
+  pthread_mutex_lock(&AU.mu);AU.lpF=450;const int64_t len=(int64_t)((2.2+a)*SR);AU.lpMul=pow(18000.0/450,1.0/(double)len);AU.lpEnd=AU.t+len;pthread_mutex_unlock(&AU.mu);}
+static void sndCheckpoint(void){sndTone(0,0.09,OSC_SQUARE,880,880,0.06,0,0);sndTone(0.11,0.16,OSC_SQUARE,1320,1320,0.06,0,0);}
+static int makeVoice(int type){
+  int id=-1;pthread_mutex_lock(&AU.mu);
+  for(int k=0;k<MAXDV;k++)if(!AU.dv[k].on){DVoice*v=&AU.dv[k];uint32_t gen=v->gen+1;memset(v,0,sizeof*v);v->gen=gen;v->on=1;
+    v->base=type==DT_FPV?310:type==DT_HEAVY?95:170;v->f=v->ft=v->base;v->lf=v->lft=1200;v->ph2=0.37;id=k|(int)((gen&0xffff)<<8);break;}
+  pthread_mutex_unlock(&AU.mu);return id;
+}
+static DVoice*dvOf(int id){if(id<0)return NULL;DVoice*v=&AU.dv[id&0xff];if(!v->on||(v->gen&0xffff)!=(uint32_t)((id>>8)&0xffff))return NULL;return v;}
+static void stopVoice(int id){if(!auLive())return;pthread_mutex_lock(&AU.mu);DVoice*v=dvOf(id);if(v&&!v->stopping){v->stopping=1;v->gt=0;v->stopAt=AU.t+(int64_t)(0.3*SR);}pthread_mutex_unlock(&AU.mu);}
+static void updateVoices(void){
+  if(!auLive())return;
+  for(int i=0;i<nDrones;i++){
+    Drone*d=&drones[i];if(d->dead)continue;const double dx=d->x-CX,dy=d->y-CY,dz=d->z-CZ,dist=hyp3(dx,dy,dz);
+    if(dist<140&&!muted){
+      if(d->voice<0)d->voice=makeVoice(d->type);
+      pthread_mutex_lock(&AU.mu);DVoice*v=dvOf(d->voice);
+      if(v){const double rel=-(d->vx*dx+d->vy*dy+d->vz*dz)/(dist>0?dist:1),fq=v->base*(1+rel/340)*(1+0.025*sin(gameT*7+d->id))*(d->state==DS_FALL?0.7:1);
+        v->gt=(d->type==DT_FPV?0.32:0.25)/(1+dist/8);v->ft=fq;v->lft=300+4200/(1+dist*0.08);v->pant=panOf(d->x,d->z);}
+      pthread_mutex_unlock(&AU.mu);
+    }else if(d->voice>=0){stopVoice(d->voice);d->voice=-1;}
+  }
+}
+static void toggleMute(void){
+  muted=!muted;if(AU.ready){pthread_mutex_lock(&AU.mu);AU.outGain=muted?0:0.7;pthread_mutex_unlock(&AU.mu);}
+  if(muted)for(int i=0;i<nDrones;i++)if(drones[i].voice>=0){stopVoice(drones[i].voice);drones[i].voice=-1;}
+  toast(muted?"SOUND OFF":"SOUND ON",0xff9fd8ff,1.2);
+}
+
+/* =====================================================================
+ *  RENDER
+ * ===================================================================== */
+static void part3(M34 M,double ox,double oy,double oz,double sx,double sy,double sz,int tex,const double*tint){
+  drawMeshO(&M_UNIT,mMul(M,mRaw(sx,0,0,ox,0,sy,0,oy,0,0,sz,oz)),DO(.texp1=tex+1,.tint=tint));}
+static void drawSoldier(void){
+  const double sp=hyp2(PL.vx,PL.vz),ph=PL.bob,amp=mind(1,sp/6),cr=PL.ch;static const double Wt[3]={1,1,1};
+  const double fallA=PL.alive?0:mind(1,PL.deathT*2.2)*1.45;
+  const M34 root=mC(3,mT(PL.x,PL.y,PL.z),mRY(PL.yaw),mRX(-fallA));
+  const M34 hips=mMul(root,mT(0,0.95-cr*0.38+fabs(sin(ph))*0.04*amp,0));
+  const M34 torso=mMul(hips,mRX((sp>6?0.25:0.08)*amp+cr*0.3));
+  setWire(80,220,255);
+  static const double T1[3]={0.75,0.8,0.7},T2[3]={0.85,0.85,0.8},T3[3]={0.8,0.85,0.7},T4[3]={0.7,0.65,0.6},T5[3]={1,0.82,0.1};
+  part3(torso,0,0.3,0,0.42,0.6,0.24,TX_CAMO,Wt);part3(torso,0,0.34,0,0.46,0.42,0.3,TX_OLIVE,T1);part3(torso,0,0.36,-0.22,0.36,0.46,0.16,TX_OLIVE,T2);
+  const M34 head=mMul(torso,mC(2,mT(0,0.72,0.02),mRX(-PL.pitch*0.4)));
+  part3(head,0,0,0,0.2,0.22,0.22,TX_SKIN,Wt);part3(head,0,0.1,0,0.27,0.13,0.29,TX_OLIVE,T3);
+  for(int side=-1;side<=1;side+=2){
+    const double q=ph+(side>0?0:M_PI),a=sin(q)*0.75*amp;
+    const M34 hip=mMul(hips,mC(2,mT(side*0.12,0,0),mRX(-a-cr*1.25)));part3(hip,0,-0.22,0,0.17,0.46,0.18,TX_CAMO,Wt);
+    const M34 knee=mMul(hip,mC(2,mT(0,-0.45,0),mRX(maxd(0,sin(q-1.3))*1.1*amp+cr*2.1)));part3(knee,0,-0.21,0,0.15,0.44,0.16,TX_CAMO,Wt);part3(knee,0,-0.45,0.05,0.16,0.1,0.28,TX_DRONE,T4);
+    const M34 sh=mMul(torso,mC(3,mT(side*0.27,0.55,0),mRX(-1.15-PL.pitch*0.5),mRZ(side*-0.25)));part3(sh,0,-0.15,0,0.12,0.3,0.12,TX_CAMO,Wt);
+    if(side<0)part3(sh,0,-0.08,0,0.13,0.06,0.13,TX_FLAT,T5);
+    const M34 el=mMul(sh,mC(2,mT(0,-0.3,0),mRX(-0.5)));part3(el,0,-0.13,0,0.1,0.27,0.1,TX_CAMO,Wt);
+  }
+  drawMesh(&M_GUN3,mMul(torso,mC(2,mT(0.08,0.42,0.32),mRX(-PL.pitch*0.7))));
+}
+static void drawViewModel(void){
+  const double bx=sin(PL.bob)*0.012*PL.bobAmt,by=-fabs(cos(PL.bob))*0.012*PL.bobAmt,rl=PL.reload>0?1:0;
+  const double pump=PL.shotT>0.18&&PL.shotT<0.55?sin((PL.shotT-0.18)/0.37*M_PI)*0.09:0;
+  const M34 M=mC(4,mT(0.17+bx,-0.17+by-rl*0.05-PL.landDip*0.2,0.24-PL.kick*0.07),mRY(-0.04),mRX(-PL.kick*0.25-rl*0.25),mRZ(rl*0.35));
+  ZS=60;NOFOG=1;setWire(255,220,80);
+  drawMeshO(&M_GUN,M,DO(.cam=1));drawMeshO(&M_PUMP,mMul(M,mT(0,0,-pump)),DO(.cam=1));
+  static const double FT[3]={1,0.75,0.3};
+  if(PL.flash>0)drawMeshO(&M_FLASH,mMul(M,mT(0,0.013,0.58)),DO(.cam=1,.lit=1,.blend=2,.two=1,.tint=FT));
+  ZS=1;NOFOG=0;
+}
+static const Mesh*droneMesh(int t){return t==DT_FPV?&M_FPV:t==DT_HEAVY?&M_HEAVY:&M_DROP;}
+static void drawDynamic(void){
+  for(int i=0;i<nDrones;i++){
+    Drone*d=&drones[i];const double s=d->cfg->scale;d->M=mC(5,mT(d->x,d->y,d->z),mRY(d->yaw),mRX(d->tilt),mRZ(d->roll),mS(s,s,s));
+    setWire(255,70,60);drawMesh(droneMesh(d->type),d->M);
+    if(d->ammo>0&&d->type!=DT_FPV)drawMesh(d->type==DT_HEAVY?&M_BOMB:&M_VOG,mMul(d->M,mT(0,d->type==DT_HEAVY?-0.15:-0.07,0)));
+  }
+  setWire(255,120,60);
+  for(int i=0;i<nMunis;i++){const Muni*m=&munis[i];const double s=m->kind==EK_BOMB?1.4:2.2;drawMesh(m->kind==EK_BOMB?&M_BOMB:&M_VOG,mC(3,mT(m->x,m->y,m->z),mRY(m->spin),mS(s,s,s)));}
+  if(OBJ.on&&gstate!=GS_MENU){setWire(255,230,80);drawMesh(&M_CRATE,mC(2,mT(OBJ.x,surfaceH(OBJ.x,OBJ.z),OBJ.z),mRY(gameT*0.5)));}
+  setWire(200,200,200);
+  for(int i=0;i<nParts;i++){
+    const Part*p=&parts[i];const double age=1-p->life/p->max;
+    if(p->k==1||p->k==4||p->k==6){const double sz=p->size*(1+age*(p->grow?p->grow:1)*2.5);if(hyp3(p->x-CX,p->y-CY,p->z-CZ)<sz*1.25+0.8)continue;}
+    switch(p->k){
+      case 0:drawMeshO(&M_UNIT,mC(4,mT(p->x,p->y,p->z),mRY(p->rot),mRX(p->rot*0.7),mS(p->size,p->size,p->size)),DO(.texp1=TX_DIRT+1,.tint=p->hasCol?p->col:NULL));break;
+      case 1:{const double sz=p->size*(1+age*p->grow*2),g=0.62-0.25*age;const double t[3]={g,g*0.97,g*0.94};drawMeshO(&M_OCTA,mC(3,mT(p->x,p->y,p->z),mRY(p->rot),mS(sz,sz*0.8,sz)),DO(.tint=t));break;}
+      case 2:{const double sz=p->size*(0.4+age*1.3);static const double c1[3]={1,0.95,0.7},c2[3]={1,0.6,0.2},c3[3]={0.36,0.3,0.27};
+        drawMeshO(&M_ICO,mC(3,mT(p->x,p->y,p->z),mRY(p->rot),mS(sz,sz*0.85,sz)),DO(.lit=1,.tint=age<0.3?c1:age<0.6?c2:c3));break;}
+      case 3:{static const double t[3]={1,0.85,0.3};drawMeshO(&M_UNIT,mC(2,mT(p->x,p->y,p->z),mS(p->size,p->size,p->size)),DO(.lit=1,.tint=t));break;}
+      case 4:{const double sz=p->size*(1+age*p->grow*2.5);static const double t[3]={0.38,0.9,0.42};drawMeshO(&M_OCTA,mC(3,mT(p->x,p->y,p->z),mRY(p->rot),mS(sz,sz*0.8,sz)),DO(.tint=t));break;}
+      case 6:{const double sz=p->size*(1+age*2);static const double t[3]={0.62,0.52,0.4};drawMeshO(&M_OCTA,mC(2,mT(p->x,p->y,p->z),mS(sz,sz,sz)),DO(.tint=t));break;}
+      case 7:{static const double t[3]={0.85,0.12,0.08};drawMeshO(&M_UNIT,mC(4,mT(p->x,p->y,p->z),mRY(p->rot),mRX(p->rot*0.6),mS(0.035,0.035,0.07)),DO(.tint=t));break;}
+    }
+  }
+  if(thirdPerson&&gstate!=GS_MENU)drawSoldier();
+}
+static void drawBlended(void){
+  /* rotor blur discs + ground shadows (darken), impact rings (additive) */
+  for(int i=0;i<nDrones;i++){
+    const Drone*d=&drones[i];
+    for(int k=0;k<nROT[d->type];k++){const double*r=ROT[d->type][k];drawMeshO(&M_DISC,mMul(d->M,mRaw(r[3],0,0,r[0],0,1,0,r[1],0,0,r[3],r[2])),DO(.blend=1,.two=1,.lit=1));}
+    setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(d->x,d->z,0.35*d->cfg->scale+(d->type==DT_HEAVY?0.5:0.2),8,0.08);
+  }
+  for(int i=0;i<nMunis;i++){const Muni*m=&munis[i];if(!m->hasPred)continue;const double*p=m->pred;setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(p[0],p[2],0.45+0.6*(1-clampd(p[3]/2.5,0,1)),8,0.1);
+    const double er=EXP[m->kind].r,pulse=0.55+0.45*sin(gameT*18);setMat(TX_FLAT,0.9*pulse,0.1*pulse,0.06,1,2,1);groundRing(p[0],p[2],er-0.22,er,24,0.12);}
+  for(int i=0;i<nParts;i++){const Part*p=&parts[i];if(p->k==5){const double age=1-p->life/p->max;setMat(TX_FLAT,1,1,1,1,1,1);const double r=p->size*(0.3+age*0.9);groundRing(p->x,p->z,r*0.7,r,16,0.1);}}
+  if(thirdPerson&&gstate!=GS_MENU){setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(PL.x,PL.z,0.45,8,0.06);}
+}
+static void render3D(void){
+  double cx,cy,cz,yaw,pit;
+  if(gstate==GS_MENU){const double a=menuT*0.045;cx=96+sin(a)*46;cz=96+cos(a)*46;cy=terrainH(cx,cz)+17;yaw=atan2(96-cx,96-cz);pit=-0.26;}
+  else{
+    const double eye=lerp(1.62,1.0,PL.ch);
+    PL.ecam+=(PL.y+eye-PL.ecam)*mind(1,lastDt*18);
+    if(!PL.alive&&!thirdPerson){const double k=mind(1,PL.deathT*1.4);cx=PL.x;cz=PL.z;cy=lerp(PL.ecam,PL.y+0.35,k);yaw=PL.yaw;pit=lerp(PL.pitch,0.55,k);}
+    else if(thirdPerson){
+      const double head=PL.y+lerp(1.6,1.05,PL.ch),fx=sin(PL.yaw)*cos(PL.pitch),fy=sin(PL.pitch),fz=cos(PL.yaw)*cos(PL.pitch),rx=cos(PL.yaw),rz=-sin(PL.yaw);
+      const double dd=PL.alive?3.6:3.6+PL.deathT;cx=PL.x-fx*dd+rx*0.6;cz=PL.z-fz*dd+rz*0.6;cy=head+0.35-fy*dd;const double g=surfaceH(cx,cz)+0.4;if(cy<g)cy=g;yaw=PL.yaw;pit=PL.pitch;
+    }else{cx=PL.x;cz=PL.z;cy=PL.ecam-fabs(sin(PL.bob))*0.05*PL.bobAmt-PL.landDip*0.3;yaw=PL.yaw;pit=PL.pitch;}
+  }
+  if(shake>0){yaw+=rnd(-1,1)*shake*0.02;pit+=rnd(-1,1)*shake*0.02;cy+=rnd(-1,1)*shake*0.05;}
+  setCamera(cx,cy,cz,yaw,pit);
+  SNAP=AFF=MODE==2;
+  if(MODE==3){FR=FG=FB=0;}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
+  triCount=0;
+  drawSky();memset(zb,0,sizeof(float)*W*H);
+  setWire(50,230,90);drawTerrain();drawStatics();
+  drawDynamic();drawBlended();
+  if(gstate!=GS_MENU&&!thirdPerson&&PL.alive)drawViewModel();
+}
+
+/* =====================================================================
+ *  2D: window framebuffer, blending, text
+ * ===================================================================== */
+static uint32_t*fb=NULL;            /* CW x CH, what gets sent to X */
+static int*upX=NULL,*upY=NULL;      /* nearest-neighbour upscale tables */
+static double gAlpha=1;             /* like ctx.globalAlpha */
+static uint16_t*ovMap=NULL;         /* menu backdrop alpha (0..256) per pixel */
+static uint8_t*vigMap=NULL;         /* hurt vignette ramp (0..255) per pixel */
+static void buildMaps(void){
+  free(ovMap);free(vigMap);ovMap=malloc(sizeof(uint16_t)*(size_t)CW*CH);vigMap=malloc((size_t)CW*CH);
+  const double hx=CW/2.0,hy=CH/2.0,r0=CH*0.3,r1=CH*0.85;
+  for(int y=0;y<CH;y++)for(int x=0;x<CW;x++){const size_t i=(size_t)y*CW+x;
+    /* radial-gradient(ellipse at center, rgba(0,0,0,.1), rgba(0,0,0,.62)) */
+    const double ex=(x+0.5-hx)/hx,ey=(y+0.5-hy)/hy,t=mind(1,sqrt((ex*ex+ey*ey)/2));ovMap[i]=(uint16_t)((0.1+0.52*t)*256);
+    /* createRadialGradient(w/2,h/2,h*.3, w/2,h/2,h*.85) */
+    const double dx=x+0.5-hx,dy=y+0.5-hy,d=sqrt(dx*dx+dy*dy);vigMap[i]=(uint8_t)(d<=r0?0:d>=r1?255:(d-r0)/(r1-r0)*255);}
+}
+#define RGBA(r,g,b,a) ((uint32_t)(((uint32_t)(int)((a)*255+0.5))<<24|(uint32_t)(r)<<16|(uint32_t)(g)<<8|(uint32_t)(b)))
+#define HEX(h) (0xff000000u|(uint32_t)(h))
+static inline void blendPx(uint32_t*d,uint32_t c,int a){ /* a: 0..256 */
+  if(a<=0)return;
+  if(a>=256){*d=c&0xffffff;return;}
+  const uint32_t p=*d;const int ia=256-a;
+  const uint32_t rb=((((p&0xff00ff)*ia)+((c&0xff00ff)*a))>>8)&0xff00ff,g=((((p&0x00ff00)*ia)+((c&0x00ff00)*a))>>8)&0x00ff00;*d=rb|g;}
+static inline int alphaOf(uint32_t c){return (int)(((c>>24)&255)*gAlpha*256/255.0+0.5);}
+static void fillRect(double x,double y,double w,double h,uint32_t c){
+  int x0=(int)jsround(x),y0=(int)jsround(y),x1=(int)jsround(x+w),y1=(int)jsround(y+h);
+  if(x0<0)x0=0;
+  if(y0<0)y0=0;
+  if(x1>CW)x1=CW;
+  if(y1>CH)y1=CH;
+  const int a=alphaOf(c);if(a<=0)return;
+  for(int yy=y0;yy<y1;yy++){uint32_t*r=fb+(size_t)yy*CW;for(int xx=x0;xx<x1;xx++)blendPx(r+xx,c,a);}
+}
+static void strokeRect(double x,double y,double w,double h,double lw,uint32_t c){
+  fillRect(x-lw/2,y-lw/2,w+lw,lw,c);fillRect(x-lw/2,y+h-lw/2,w+lw,lw,c);
+  fillRect(x-lw/2,y+lw/2,lw,h-lw,c);fillRect(x+w-lw/2,y+lw/2,lw,h-lw,c);
+}
+/* simple scanline polygon fill (non-zero winding not needed: all shapes here are convex) */
+static void fillPoly(const double*pts,int n,uint32_t c){
+  double y0=1e9,y1=-1e9;for(int i=0;i<n;i++){if(pts[i*2+1]<y0)y0=pts[i*2+1];if(pts[i*2+1]>y1)y1=pts[i*2+1];}
+  int ys=(int)ceil(y0-0.5),ye=(int)ceil(y1-0.5);if(ys<0)ys=0;if(ye>CH)ye=CH;const int a=alphaOf(c);if(a<=0)return;
+  for(int y=ys;y<ye;y++){const double yc=y+0.5;double xs[16];int nx=0;
+    for(int i=0;i<n&&nx<16;i++){const double ax=pts[i*2],ay=pts[i*2+1],bx=pts[((i+1)%n)*2],by=pts[((i+1)%n)*2+1];
+      if((ay<=yc&&by>yc)||(by<=yc&&ay>yc))xs[nx++]=ax+(yc-ay)/(by-ay)*(bx-ax);}
+    for(int i=1;i<nx;i++){double v=xs[i];int j=i-1;while(j>=0&&xs[j]>v){xs[j+1]=xs[j];j--;}xs[j+1]=v;}
+    for(int i=0;i+1<nx;i+=2){int xa=(int)ceil(xs[i]-0.5),xb=(int)ceil(xs[i+1]-0.5);if(xa<0)xa=0;if(xb>CW)xb=CW;uint32_t*r=fb+(size_t)y*CW;for(int x=xa;x<xb;x++)blendPx(r+x,c,a);}
+  }
+}
+static void thickLine(double x0,double y0,double x1,double y1,double w,uint32_t c){
+  double dx=x1-x0,dy=y1-y0,l=hyp2(dx,dy);if(l<1e-6)return;const double nx=-dy/l*w/2,ny=dx/l*w/2;
+  const double ex=dx/l*w/2,ey=dy/l*w/2; /* square caps so polyline corners close */
+  const double p[8]={x0-ex+nx,y0-ey+ny,x1+ex+nx,y1+ey+ny,x1+ex-nx,y1+ey-ny,x0-ex-nx,y0-ey-ny};fillPoly(p,4,c);}
+
+/* ---- embedded font: Courier 10 Pitch Bold, rasterized to a 1-bit atlas ----
+ * (c) Copyright 1989-1992, Bitstream Inc., Cambridge, MA.
+ * You are hereby granted permission under all Bitstream propriety rights to use,
+ * copy, modify, sublicense, sell, and redistribute the 4 Bitstream Charter (r)
+ * Type 1 outline fonts and the 4 Courier Type 1 outline fonts for any purpose
+ * and without restriction; provided, that this notice is left intact on all
+ * copies of such fonts and that Bitstream's trademark is acknowledged as shown
+ * below on all unmodified copies of the 4 Charter Type 1 fonts.
+ * BITSTREAM CHARTER is a registered trademark of Bitstream Inc.
+ * Glyph order: ASCII 32..126, then U+00B7 U+00D7 U+2014 U+2013 U+25B6 U+25BC U+2212. */
+#define FONT_PX 40 /* em size the glyphs were rasterized at */
+#define FONT_CW 26
+#define FONT_CH 44
+#define FONT_BASE 32
+#define FONT_NG 102
+static const char FONT_BOLD_B64[]=
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAAAHgAAD8AAA"
+"/AAAPwAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAADAAAAAAAAMAAAPwAAH+AAB/gAAf4AAD8AAAeAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHh4AB8+AAfHgAHh4AB4eAAeHgADhwAA4cAAOHAADAwAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMMAAH"
+"nAAB5wAAecAAHnAABxwAAccAAHHAABxwAAccAB//4Af/+AH//gAHPAADzwAA88AAPPAAf/+AH//gB//4ADzgAA84AAOOAADjgAA44AAOOAADjgAA44AAOMAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAADgAAA4AAB/8AB//gA//4Afz+AHwPgB8BwAfAMAH4AAB/gAAP+A"
+"AD/4AAf/gAB/8AAD/gAAP4AcA+APAPgD4D4A/A+AP//gD//wAf/4AAP4AADwAAA8AAAPAAADwAAA8AAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAD4AAB/gAA/8AAePAAHBwABwcAAcHAAHjwAA/8AAH+AAA+HgAAH4AAP4AAP4AAfwAAfwAAHh8AAh/gAA/8AAPHgADg4AB4OAAODgA"
+"Dx4AA/8AAH+AAAfAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8AAB/4AA//A"
+"AP/wAD44AA+AAAPgAAD8AAAfAAAH4AAB/HwA/58Af+fAPv/gD5/wB8P8AfB+AH4fgB/P8AP//wD//8Af+eAB8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAADAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AABgAAA4AAAeAAAPAAAHgAAD4AAA8AAAfAAAHwAAD4AAA+AAAfgAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfgAAD4AAA+AAAPgAAB8AAAfAAAD4AAAe"
+"AAAHwAAA8AAAHgAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAeAAADwAAA8AAAHgAAB8AAAPgAAD4AAAfAAAHwAAB8AAA"
+"PgAAD4AAA+AAAPgAAD4AAA+AAAPgAAD4AAA+AAAPgAAHwAAB8AAAfAAAPgAAD4AAB8AAAeAAAPgAADwAAB4AAAcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAHgAAB4AAAeAAAHgAAx4wAfN+AH//gA//wAA/AAAPwAAH+AADzwAB8+AAeHgABAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAHgAAB4AAAeAAAHgAAB"
+"4AAAeAAAHgAAB4AB///g///8P///B///gAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfg"
+"AAP4AAD8AAA/AAAPgAAH4AAB8AAAfAAAHgAAD4AAA8AAAPAAADgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/+AP//wD//8A///AP//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAD8AAB/gAAf4AAH+AAB/gAAPwAAB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"OAAAHgAAB4AAA+AAAPgAAHwAAB8AAAeAAAPgAADwAAB8AAAeAAAPgAADwAAB8AAAeAAAPgAADwAAB8AAAfAAAPgAAD4AAB8AAAfAAAPgAAD4AAA8AAAfAAAH"
+"gAAA4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPwAAP/AAH/4AD//AB//4Afh+APwPwD8B8A+AfAPgHw"
+"H4B+B+AfgfgH4H4B+B+AfgfgH4H4B+A+AfAPgHwD8B8A/A/AH4fgB//4AP/8AB/+AAP/AAA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAA/wAAf8AAP/AAD/wAAZ8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAA"
+"fAAD//gB//8Af//AD//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH8AAH/wAH/+AB//wA/n8A"
+"PgfgB4H4AcB+AAAfgAAH4AAB8AAA/AAAPwAAH4AAD8AAB+AAA/AAAfgAAPwAAH4EAD8HgB+B4A//+AP//gH//4A//+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfwAAf/AAP/4AH//AB8PwAMB8AAAfAAAHwAAB8AAA/AAB/gAA/gAAP8AAD/gAAH8AAA/gAA"
+"H4AAA+AAAPgAAD4AAA+AHAfgD+fwA//8AP/+AA//AAD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AHgAAD8AAA/AAAfwAAP8AAD/AAB7wAAe8AAPPAADjwAB48AA8PAAPDwAHg8AB4PAA8D3AP//wD//8A///AH//gAAPAAADwAAP/gAH/8AB//AAf/gAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/8AH//gB//4Af/+AHwAAB8AAAfAAAHwAAB/+AAf/wAH/"
+"+AB//wAfD+ADAfgAAD4AAA/AAAPwAAD8AAA+AAAPgAgH4A/v+AP//AD//gAf/wAB/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAA/gAB/4AA/+AA/+AAfwAAH4AAD8AAA+AAAfAAAHwAAB9/AA//4AP//AD//4A/x+APwPgD8D8A/AfAPgHwB8B8AfAfAHwPgA+H4"
+"AP/8AB//AAP/AAA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//AD//wA//8Af//AHgHgAwB"
+"4AAAeAAAPgAADwAAB8AAAfAAAHgAAD4AAA+AAAPgAAHwAAB8AAAfAAAPwAAD4AAA+AAAfgAAHwAAB8AAA/AAAPgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH+AAD/4AD//AB//4Afh+APwPwD4B8A+AfAPwPwB8D4Afh+AD//AAf/gAD/wAD//AB/P4AfA+APgHw"
+"D4B8A+AfAPgHwD8D8Afh+AH//gA//wAH/4AAf4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfwAAf/"
+"AAP/4AH//AB+PwA/A+APgPgD4D4A+A/APgPwD4D8A/B/AH4/wB//8AP//AB//gAP74AAA+AAAfgAAHwAAD8AAB+AAA/AAP/gAH/wAB/4AAfwAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAAAPwAAH+AAB/gA"
+"Af4AAH+AAA/AAAAAAAAAAAAAAAAAAAAD8AAB/gAAf4AAH+AAB/gAAPwAAB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8AAB/gAAf4AAH+AAB/gAAPwAAB4AAAAAAAAAAAAAAAAfgAAP4AAD8AAA/AAAPgAAH"
+"4AAB8AAAfAAAHgAAD4AAA8AAAPAAADgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAAPgAAf4AAf+A"
+"Af+AAf+AAf+AAf+AAf8AAH8AAB/gAAP+AAA/4AAD/wAAP/AAA/8AAD/gAAP4AAA+AAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH//+D///w///8H//+AAAAAAAAAAAAAAAAAAf//4P///D///wf/"
+"/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAABwAAAfAAAH+AAB/4AAH/gAAf+AAB/4AAH/gAAP+AAA/gAAf4AAf8AAf8AA/8AA/8AA/8AAf8AAH8AAB8AAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/AAD/8AA//gAP/8ADwfAA4H4AOA+AAAPgAAH4AAD8AAD/AAD/gAA/"
+"gAAfgAAHwAAB8AAAOAAAAAAAAAAAAfAAAP4AAD+AAA/gAAP4AAB8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAYAAB/wAA/+AAf/wAPx8AHwPAB8D4AeA+APgHgDwf4A8P+APH/gDzx4A88eAPOHgDzh4A88+APP/gDx/8A+P/APgAAB4AAAfAAAHwAAA+AAAH/4AB/+A"
+"AH/gAAfgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/8AA//gAP/4AB/+AAD/wAA98AAPf"
+"AAHz4AB4+AAePwAPB8ADwfAB//4Af/+AH//gD//8A8AfAPAHwHwB+H/B/5/4/+f+H/n/B/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/8AP//wD//+Af//wD8H8AfA/AHwPwB8D8AfB/AH//gB//wAf/+AH//wB8D+AfAPgHwD8B8A/AfAPw"
+"HwP4H//+D///A///gH//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD+MAD//gB//"
+"4B//+Af5/gPwH4H4A+B+AHgfgB4PwAMD8AAA/AAAPwAAD8AAA/AAAPwAAB+AAAfgAAH8AOA/APgH+f8B//+AP//AA//AAD/AAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/8AD//4A///AH//4A/H/AHwfwB8B+AfAfgHwD4B8A/AfAPwHwD8B8A/A"
+"fAPwHwD4B8B+AfAfgHwfwB8/8B//+A///AP//gB//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAf//wP//+D///gf//4D8A+AfAHgHwB4B8eeAfHiAH/4AB/+AAf/gAH/4AB8eAAfHnAHwB4B8AeAfAHgHwD4H//+D///g///4H//+AAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB///gf//4H//+B///gHwB4B8AeAfAHgHx54B"
+"8eMAf/gAH/4AB/+AAf/gAHx4AB8eAAfAAAHwAAB8AAAfAAAf+AAH/gAB/4AAf+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP4wAP/+AP//gH//4D/n+A/AfgfgD4H4A+B8AHg/ABwPwAAD8AAA/AAAPwf/j8H/4/B/+PwP/B+APgfgD4D8A+A/w"
+"/gH//4A//+AD//AAP+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf8/4P/P/D/z/wf"
+"8/4D8D8AfA+AHwPgB8D4AfA+AH//gB//4Af/+AH//gB8D4AfA+AHwPgB8D4AfA+AHwPwH/P+D/z/w/8/8H/P+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/+AH//gB//4Af/+AAPwAAD8AAA/AAAPwAAD8AAA/AAAPwAAD8AAA/AAAPwAAD8"
+"AAA/AAAPwAAD8AAA/AAH//gB//4Af/+AH//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAD//AB//wAf/8AD//AAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfADAHwB4B8AeAfAHgHwB8B8AfA/AHwPwB/P8Af/+AH//gA//wAB/gAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf8f4P/P/D/z/wf8/4D8H4AfD8AHx+AB8/AAffgAH/w"
+"AB/8AAf/gAH/8AB//gAfn4AHw/AB8PwAfB+AHwPgH/D/D/wfw/8H8H/A/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAD/8AA//gAP/4AD/+AAD4AAA+AAAPgAAD4AAA+AAAPgAAD4AAA+AAAPgAAD4A8A+APAPgDwD4A8A+APAPgHw///8P///D"
+"///w///8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPwA/H+Af5/gH+f8D/h/A/"
+"gfwP4H+H+B/h/gf8f4H/P+B9zvgfe74H3++B8/PgfPz4Hz8+B8eHgeDB4HwA+H+Af5/wP+f8D/n+Af4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfgf8P8P/D/j/w/4/8D/B8A/wfAP+HwD/h8A/8fAPvnwD758A+ffAPn3wD4/8A+P/APh/wD"
+"4P8A+D/APgfwP/H8D/w/A/8PwH/B8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8A"
+"AH/4AD//AB//4A///APwPwH4B+B+Afg/AD8PwA/D8APw/AD8PwA/D8APw/AD8PwA/D8APwfgH4H4B+A/A/AP//wB//4AP/8AB/+AAD8AAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//AB//8Af//wD//8Af//gDwH4A8B+APAPgDwH4A8B+APj/gD"
+"//wA//8AP/8AD/8AA8AAAPAAADwAAB+AAA/8AAf/gAH/4AA/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAA/AAB/+AA//wAf/+AP//wD8D8B+AfgfgH4PwA/D8APw/AD8PwA/D8APw/AD8PwA/D8APw/AD8H4B+B+AfgPwPwD/P8Af/+AD//AAf/"
+"gAB/AAA4AAAf+GAP//gD//8B//+AOAeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB//wAf//AH//4B///AHwfwB8D8Af"
+"AfgHwHwB8D8AfB/AH//gB//wAf/4AH/+AB8fgAfD8AHw/gB8H4AfA/Af8P+H/h/h/4P4f8B8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfzgAf/8AP//AH//wD+H8A/AfAPgHwD8A4A/AAAP+AAD/+AAf/8AD//gAf/8AA//AAA/4HgD+B8AfgfAH"
+"4H4B+B/A/Af//wH//4B//8AOf8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf//4P/"
+"//D///w///8Pj8fDw/Dw8Pw8PD8PDw/Dw8Pw8GD8GAA/AAAPwAAD8AAA/AAAPwAAD8AAA/AAAPwAB//4Af/+AH//gB//4AAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/h/w/4f+f+H/j/h/wPgHwD4B8A+AfAPgHwD4B8A+AfAPgHwD4B8A+Af"
+"APgHwD4B8A+AfAPgHwD4B8A/A/AH8/gB//4AP/8AB/+AAH+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAP+D/H/x/5/8f+f+D/h+APgPgDwD8B8AfAfAHwHgB+D4APg+AD4PAA/HwAHx4AB8eAAfvgAD7wAA/8AAH/AAB/gAAf4AAD+AAA/AAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/wP+f8D/n/A/5/wP+HwA+B8APgfHj4Hz8+"
+"B8/PgfPz4Dz88A93vAPc7wD3O8A/z/AP4fwD+H8A/h/APwPwB8D4AfA+AHgHgB4B4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/z/Af+/4H/v+B/z/gH4fAA+HwAHz4AA/8AAP+AAB/gAAPwAAD8AAA/gAAf4AAP/AAHz4AB4/AA+HwAfB+Af"
+"8/8P/P/D/z/wf4/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/H+B/z/gf8/4"
+"H/H+Afg+AD4fAA+HwAHx4AB8+AAPvAAD/wAAf4AAH8AAA/AAAPwAAD8AAA/AAAPwAAD8AAP/8AH//gA//4AP/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH//gB//4A//+AP//gD4PwA+D8APh+AD4/AAcPwACH4AAD8AAA/AAAfgAAPw4AD"
+"4eAB+HgA/B4APgeAH4HgD//4A//+AP//gD//4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAA/wAAf8AAH/AAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfA"
+"AAHwAAB/wAAf8AAD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAAHgAAB8AAAPAAAD4AAA+AAAHwAAB8AAAPgAAD4AAAfAAAHwAAA8AAAPgAAB"
+"4AAAfAAADwAAA+AAAHgAAB8AAAPAAAD4AAA+AAAHwAAB8AAAPgAAD4AAAeAAAHgAAA4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/gAAf8AAH/AAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfA"
+"AAHwAAB8AAAfAAAHwAAB8AAAfAAB/wAAf8AAH+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAeAAAPwAAH+AAD/wAA8+AAeHgAPA8AHg"
+"DgBgAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////////////////8AAAAAAAAAAAAAAAAAAAAAAGAAADwAAA/AAAP8"
+"AAAfwAAA+AAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/4AA//gAf/8AH//AB8H4AAA+AAAPg"
+"AP/4AP/+AH//gD+D4B+A+AfgPgHwD4B+A+Afg/4D//+A///gH/34AfgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAH4AAD/AAA/wAAH8AAA/AAAHwAAB8AAAfAAAHz8AB//wAf/+AH//wB/n8AfgfgHwH4B8A/AfAPwHgD8B8A/AfAPwHwH4D+B+B/5/g///wP//4B+"
+"/8AAH8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8MAH//g"
+"D//4B//+A/x/gPwH4H4A+B+AHgfAAwHwAAB8AAAfAAAH4AAB+ADAPwD4D/D+Af//AD//wAf/wAA/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP+AAD/gAA/4AAP+AAAPgAAB4AAAeAAAHgAPx4AP/+AH//gD//4A/n+AfgfgH4D4B8A+A/APgPwB4D8A+A/APgH4"
+"D4B+B/AP5/4D///Af//wD/34APwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAA/gAB/+AA//wAf/+APwPwD4B8B8APgfAD4H//+B///gf//4HwAAB8AAAfgAwD8A+A/g/gH//4A//8AH/+AAP8AAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/wAA/+AAf/gAP/4AD4AAB+AAAfAAAHwAAP/8AH//gB//4Af/+AAfgAAHwAAB8AAAf"
+"AAAHwAAB8AAAfAAAHwAAB8AAAfgAB//wAf/+AH//gA//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/AAA/9+Af//wP//8H+P+B+B/AfgPgPwD4D8A+A/APgPwD4B8A+AfgfgH8P4A//+AH//gA//4AD+eAAAHgAAB4"
+"AAA+AAAPgA8f4AP/8AH//AA//AAH/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH8AAB/AAAfwAAH8AAAfAAAHwAAB8AAAfPwAH3+AB//wAf/"
+"+AH8fgB+D4AfA+AHwPgB8D4AfA+AHwPgB8D4AfA+AHwPgB8D4B/z/gf8/8H/P/B/x/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAeAAAHgAAB4AAA+AAAHgAAB4AAAAAAAAAAAAAAAH/AAD/wAA/8AAH/AAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwA"
+"B//8A///AP//wB//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcAAAPgAAD4AAA+AAAPgAADwAAAA"
+"AAAAAAAAAAB//AA//wAP/8AB//AAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAD8ABh+AA//gAP/wAD/4AAf"
+"4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH8AAB/AAAfwAAH8AAAfAAAHwAAB8AAAfAAAHw/wB8f8AfH/AHw/wB8fgAfPwAH34AB/8AAf/gA"
+"H/8AB//AAfn4AHw/AB8H4B/B/gfw/8H8P/B/B/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/g"
+"AA/8AAP/AAD/wAAD8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAAAPwAD//8A///AP//wB//4AAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAePgf/38H///h///4fz8+B"
+"8fHgeHx8Hh4fB4eHweHh8Hh4fB4eHweHh8Hh4fB8fHx/n5+f5/f3+fn9/n5+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPwAfn+AH//wB//+Af+/gB+D4Afg+AHwPgB8D4AfA+AHwPgB8D4AfA+AHwPgB8D8B/z/gf8"
+"/8H/P/B/x/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"H+AAH/4AD//AB//4A/x/AfwP4H4B+B8APg/AD8PwA/D8APw/AD8HwA+B+AfgfwP4D+H8Af/+AD//gAf/gAB/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8AH7/wD//+A///wH/n8A/gfgHwH4B8A/AfAPwHgD8B8A/AfA"
+"PgHwH4B+B+Afx/AH//wB//4Af/8AHn8AB4AAAeAAAHgAAD8AAH/8AB//AAf/wAD/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAD8AAD/34B///A///wP5/4H4H8B+A+A/APgPwD4D8AeA/APgPwD4B+A+AfgfgD+P4A//+AH//gA//4AD+eAAAHgAAB4AAAeAAAPw"
+"AA//gAP/4AD/+AA//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8Afx/gP9/8D///A///wB/g4Afw"
+"AAH4AAB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAD//gB//4Af/+AD//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/3AA//4Af/+AH5/gD8D4A+AcAPwAAD/4AAf/wAH//AAf/4AB//AAA/wDwD8A+AfAPwPwD/n4A//+A"
+"P//AB3/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAAAHwAAB8AAAfAAAHwAAB8A"
+"AAfAAB//8Af//AH//wB//4AB8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAfAcAH9/gB//4AP/8AB/+AAP8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB+D+A/w/gP8P4B/D+APwPgB8D4AfA+AHwPgB8D4AfA+AHwPgB8D4A"
+"fA+AHwfgB+P+Af//gD//4Af5+AD8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAH+H+D/z/w/8/8H/H+A/A/AHwPgA+DwAPh8AD4fAAfPgAHz4AA+8AAP/AAD/gAAf4AAH8AAA/AAAPgAAB4AAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/gH+/4B//+Af//gH/PgAfB4eHgeHh4H"
+"z8+B8/PgfPz4Dz++A9zvAPc7wD/P8A/z/AH4fwB+H4Afh+ADwPAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/x/Af8/4H/P+B/x/AD8fAAfPgAD/wAAf4AAD8AAA/AAAf4AAP/AAHz4AD4fAD+P+B/z/gf8/4D+P8AAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH+H+D/z/w/"
+"8/8H/H+A/A/AHwPgA+DwAPh8AD4fAAfPgAHz4AA+8AAP/AAB/gAAf4AAH8AAA/AAAPgAAD4AAA8AAAfAAAHwAA//AAf/4AH/+AA//AAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH//AB//4Af/+AH//AB4PwAeH4AHD8AAB+AAA/AAAfgAAPwwAH4eAD8HgA+B"
+"4Af/+AP//gD//4Af/+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+AAAfwAA"
+"P8AAD4AAA8AAAfAAAHwAAB8AAAfAAAHwAAB8AAAeAAAPgAAf4AAH4AAB+AAAf4AAA+AAAHgAAB8AAAfAAAHwAAB8AAAfAAAHwAAA8AAAPgAAD/AAAfwAAD4A"
+"AAAAAAAAAAAAAAAAAAAAAAAMAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHg"
+"AAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAfAAAH8AAB/AAAH4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHwAAB+AAAP4AAB/AAAfwAAP4AAH4AAB8AAAeAAAHgAAB4AAAeAAAHgAAB4AA"
+"AeAAAfgAAfwAAH8AAB8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP4D"
+"gP//4H//+B///AeD/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAAA+AAAfwAAH8AAB/AAAPgAABwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHADAB4B4"
+"AfA+AH4fgA/PwAH/4AA/8AAH+AAA/AAAf4AAP/AAH/4AD8/AB+H4AfA+AHgHgAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD////////////9/"
+"///AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////////////3///8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAA4AAAPAAAD8AAA/wAAP+AAD/4AA//AAP/8AD//wA//+AP//4D//4A/"
+"/8AP/8AD/8AA/+AAP+AAD/AAA/AAAPAAADgAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAD///gf//wH//8A//+AP//gB//wAf/8AD/+AA//gAH/wAB/8AAP+AAD/gAAfwAAH8AAA+AAAPgAABwAAAcAAACAAAAgAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAf//wH//8B///Af//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAA";
+static const char FONT_REG_B64[]=
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAAHgAAB4AAA"
+"eAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAADAAAAAAAAAAAAHgAAD8AAB/gAAf4AAD8AAAeAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHh4AB8+AAfHgAHh4AB4eAAeHgADhwAA4cAAOHAADAwAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMYAAD"
+"HAAAxwAAMcAADHAAAxgAAMYAAHGAABxgAAcYAB//4Af/+AD//AAHOAABzgAAc4AAHOAAf/+AH//gA//wABjgAAY4AAGOAABjgAAYwAAGMAADjAAA4wAAGMAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAADgAAA4AAB/IAA//AAf/wAPA8ADgHAB4AwAeAAADgAAA+AAAH4A"
+"AB/wAAH/AAAf4AAA/AAAD4AAAeAHAHgBwB4AeAeAH4fAB//gAf/wAAPgAABwAAAcAAAHAAABwAAAcAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAA+AAAf4AAPfAAHBwABwMAAcDAAHAwAA48AAP+AAA/DgAAH4AAH4AAP4AAPwAAPwAAHj8AAB/wAA8cAAMDgADA4AAwOAAODgA"
+"DzwAAf4AAB8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYAAAfwAAP+A"
+"AHjgABwAAAcAAAHAAAB4AAAOAAADwAAA+AAAfw4AP8eAHnngB49wAcP4AHB+ABwPgAeD4AHx/gA//4AH8eAA8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAADAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAGAAADgAABwAAAcAAAPAAADgAAB4AAAeAAAPAAADwAAA8AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAADwAAA8AAAPAAABwAAAeAAADgAAA8"
+"AAAHAAABwAAAOAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYAAAHAAAA4AAAOAAADwAAAcAAAHgAAA4AAAPAAADwAAA8AAA"
+"HgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAADwAAA8AAAPAAADgAAB4AAAeAAAPAAADgAAA4AAAcAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAHgAAB4AAAeAAADAAAwwwAfM+AH//gAf/gAAeAAAPwAAH+AADzwAA4cAAeHgABAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAADAAAB4AAAeAAAHgAAB"
+"4AAAeAAAHgAAB4AA///Af//4H//+AAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAADAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfg"
+"AAH4AAD8AAA/AAAPgAAD4AAB8AAAfAAAHgAAB4AAA8AAAPAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//wD//8A///AP//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAB4AAA/AAAf4AAH+AAB/gAAPwAAB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"GAAADgAAA4AAAcAAAHAAADgAAA4AAAcAAAHAAADgAAA4AAAeAAAHAAADwAAA4AAAeAAAHAAABwAAA4AAAOAAAHAAABwAAA4AAAOAAAHAAABwAAA8AAAOAAAD"
+"gAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAH+AAD/wAB4eAAcDgAPA8ADgHAA4BwAeAeAHgHg"
+"BwA4AcAOAHADgBwA4AcAOAHADgBwA4AeAeAHgHgA4BwAOAcADwPAAcDgAHh4AA/8AAH+AAA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAA/gAAf4AAP+AAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAA"
+"OAAADgAAf/wAP/+AD//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH8AAH/gAD/8AB8HgAeA8A"
+"HAPAAgBwAAAcAAAHAAADwAAA8AAAeAAAHgAADwAAB4AAA8AAAeAAAPAAAHgAADwAAB4AAA8AwAeAMAP//AD//wAf/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPwAAP/AAP/4ADweAAwDwAAA8AAAHAAABwAAA8AAAOAAAPAAAfgAAH8AAA/gAAB8AAAPAAA"
+"B4AAAeAAAHgAAB4AAAeAAAHgBwDwAfB8AH/+AA/+AAB/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"ADgAAB8AAA/AAAPwAAHcAABnAAA5wAAMcAAHHAADhwAA4cAAcHAAHBwADgcAA4HAAcBwAHAdAD//4A//+AH//AAAHAAABwAAAcAAA/wAAf8AAH/AAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/4AD/+AA//gAOAAADgAAA4AAAOAAADgAAA4AAAO/AAD/"
+"8AA//gAOB8AAAPAAAB4AAAeAAADgAAA4AAAOAAAHgAAB4AAA8AHgeAD//gAf/gAA/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAA/AAA/4AA/8AAfAAAPgAADwAAB4AAA8AAAPAAADgAAA48AAe/wAH/+AB/HgAfA8AHwHgB4B4AeAeAHgDgB4B4AOAeADwHgA8Dw"
+"AHh8AA/+AAH/AAAfAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//AB//4Af/+AHAHAAgBwAAA"
+"cAAAOAAADgAAA4AAAcAAAHAAABwAAA4AAAOAAADgAABwAAAcAAAHAAADwAAA4AAAOAAAHgAABwAAA8AAAPAAADgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8AAD/wAB/+AA8DwAOAcAHgHgB4B4AeAeAHgHgA4BwAPg8AD/+AAf/AAB/gAA/8AAeHgAPA8AHgHg"
+"B4B4AcAOAHADgB4B4AOAeADwPAAf/gAD/wAAPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAP+"
+"AAH/wAD4eAA4DgAeA8AHgHABwBwAcAeAHgHgB4B4AeA+ADwPgA+P4AH/+AA/3gADxwAAAcAAAPAAADgAAB4AAA8AAAfAAAfgAD/wAB/wAAPwAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAAAPwAAH+AAB/gA"
+"Af4AAD8AAAeAAAAAAAAAAAAAAAAAAAAB4AAA/AAAf4AAH+AAB/gAAPwAAB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB4AAA/AAAf4AAH+AAB/gAAPwAAB4AAAAAAAAAAAAAAAAAAAAHwAAD8AAA/AAAPgAAD"
+"4AAB8AAAfAAAHgAAB4AAA8AAAPAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAPgAAfwAAfwA"
+"AfwAAfwAAfwAA/wAAfwAAPwAAB/AAAH8AAAfwAAB/AAAH8AAAfwAAB/AAAD4AAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB///gf//4H//+AAAAAAAAAAAAAB///gf//4H//+AAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAwAAAfAAAD8AAAPwAAA/gAAD+AAAP4AAA/gAAD+AAAPwAAH4AAH8AAP8AAP4AAP4AAP4AAP4AAH4AAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+AAB/4AA//gAPB4ADgPAA4BwAAAcAAAHAAABwAAA8AAAeAAA/AAAf"
+"gAAPgAADgAAA4AAAGAAAAAAAAAAAAPAAAH4AAD+AAA/gAAH4AAA8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAA/gAAf8AAPHAAHA4ABwOAA4DgAOAYADgGAAwfgAMf4AHHuABzhgAcwYAHMGAB3BgAcwYAHOOAAz/wAMf8ADgCAA4AAAOAAABwAAAcAAADgAAAf+A"
+"AD/AAAfgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/4AAf/AAD/wAAD8AAB3gAAc4AAGP"
+"AADhwAA4cAAcHgAHA4ABwPAA4BwAP/8AH//gB//4AcAPAOABwDgAcA4AHg/wP+f8D/n/A/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/4AH//gB//+ADgHgA4A8AOAPADgDwA4A8AOAOADgPgA//wAP/+ADg/wA4A+AOAHgDgA4A4AOAOADg"
+"DgB4A4A8B///Af//gH//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD+MAD//AB//"
+"wA8B8AeAPAPADwDgAcB4AHAeAAwHAAABwAAAcAAAPAAABwAAAcAAAHgAAB4AAAeAAADwAAA8ADAHwD4A/D8AH/+AA//AAD+AAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/8AB//wAf//ABwH4AcAfAHADwBwAeAcAHgHAA4BwAOAcADgHAA4BwAOA"
+"cADgHAA4BwAeAcAHAHADwBwB4AcB+Af//AH//AB//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAf//wP//8B///ADgBwA4AcAOAHADgBwA4MMAODgADg4AA/+AAP/gADg4AA4OAAOBAADgAwA4AcAOAHADgBwA4AcB///A///wH//8AAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB///Af//4H//+APADgDwA4A8AOAPBDgDwYwA"
+"8GAAP/gAD/4AA/+AAPBgADwYAA8EAAPAAADwAAA8AAAPAAADwAAH/4AB/+AAf/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP4gAP/8AH//ADwPwB4A8A8APAOABwHgAIBwAAAcAAAPAAADwAAA8AAAPAP+DwH/wcB/8HgAcB4AHAPABwDwAcAeA"
+"HAH4DwAf/8AD/+AAP+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf4f4H/P+B/h/gH"
+"ADgBwA4AcAOAHADgBwA4AcAOAH//gB//4Af/+AHADgBwA4AcAOAHADgBwA4AcAOAHADgBwA4B/h/gf8/4H+H+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/+AH//gB//4AAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4"
+"AAAeAAAHgAAB4AAAeAAAHgAB//4Af/+AH//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAH//AD//wAf/4AADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAgA4AcAOAHADgBwA4AcAOAHAHgB4B4AfA8AH//AAf/gAB/gAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf8f4P/H+B/x/gDgPAA4HgAODwADh4AA48AAOeAADvA"
+"AA/4AAP/AAD74AA8PAAOBwADgeAA4DwAOAcADgHgA4A4B/wPg/8B8H/AfAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAD/+AA//wAH/4AAHAAABwAAAcAAAHAAABwAAAcAAAHAAABwAAAcAAAHAAABwAYAcAOAHADgBwA4AcAOAHADgBwA4H//+D"
+"///g///4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPwA/D+AfwfgH4D8D8A/A/"
+"AOwNwDuHcA7hnAOYZwDnOcA5zHAOMxwDj8cA4+HAOHhwDhwcA4AHAOABwDgAcA4AHA/wH8f8D/j/A/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/Af4P4H/D/B/gHwBwB+AcAfgHAHcBwB3gcAc4HAHHBwBxwcAcOHAHDxwBwccAcDnAHA5wB"
+"wHcAcB/AHAPwBwD8B/wfAf8DwH/A4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8A"
+"AD/wAD//AB8D4AeAeAPADwDgAcB4AHgeAA4HAAOBwADw8AA8PAAPDwADwcAA8HAAOB4ADgeAB4DgAcA8APAHgHgB8D4AP/8AA/8AAD8AAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH//AB//8Af//gAcB8AHAPABwB4AcAeAHAHgBwB4AcAeAHAPAB"
+"wPwAf/4AH/4AB/gAAcAAAHAAABwAAAcAAAHAAAf/gAH/8AB/+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAA/AAA/8AAf/gAPA8AHgHgDwA8A4AHAeAB4HgAeBwADgcAA4PAAPDwADw8AA8HAAPBwADgeAA4HgAeA4AHgPADwB4B4AfA+AD//AAP/"
+"AAB/AAAYAAAP+EAH//gB4/wAIAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB//gA//+AH//wAOA+ADgHgA4A4AO"
+"APADgDgA4A4AOA+AD//AA//gAP/gADh4AA4PAAOB4ADgPAA4DwAOAeADgDwH/A/D/wHwf8A8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPzAAP/4AP/+ADwPgB4B4AcAOAPADgDwAAAcAAAHgAAB/AAAP/gAA/+AAD/4AAA+AAADwBAA8A4AHAOAB"
+"wDwA8A8APAPwPgD//wA//4AOP4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf//4H/"
+"/+B///gcHg4HB4OBweDgcHg4HB4OBweDgYHgYAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAH/4AD//AAf/wAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/h/g/4f8H8D+AcAHAHABwBwAcAcAHAHABwBwAcAcAHAHABwBwAcAcAH"
+"AHABwBwA8AcAPAHADgBwA4AeAOAHgHgA+DwAH/8AA/8AAD+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAP8D/H/h/4/wP8DgAcA4AHAPABwBwA4AeAOADgHgA4BwAPAcABwOAAeDgADh4AA4cAAPHAABzgAAe4AADuAAA/AAAPwAAB4AAAeAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/wP+f8D/j+A/wcAA4HAAOBwMDgcHg4Dh4M"
+"A4eDAOPxwDj8cA4zHAOM5wDnOcAdhnAHYdgB+HYAfg+AHwPgB8D4AfAeADgHgA4BwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/h/Af4f4D8D8AeAeADwPAAeDgAHhwAA88AAH+AAA/AAAPgAAB4AAA/AAAf4AAHOAADjwAB4eAA8DwAOAcAH"
+"gHgH+H+B/h/gf4f4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH+D+D/h/gf4P4"
+"B4A4AOAcADwPAAeDgADhwAA8cAAHOAAB7gAAPwAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAB/+AA//wAP/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//AA//4AP/+AHgPABwDgAcB4AHA8ABweAAMHgAADwAAB4AAAeAAAPAAAHgAAB"
+"wMAA8DgAeA4APAeADwHAB4BwAf/8AH//AB//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAB/gAAf4AAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeA"
+"AAHgAAB4AAAf4AAH+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAADgAAA4AAAPAAABwAAAcAAADgAAA4AAAHAAABwAAAOAAADgAAAcAAAHAAAA"
+"4AAAOAAADwAAAcAAAHgAAA4AAAPAAABwAAAcAAADgAAA4AAAHAAABwAAAOAAADgAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf4AAH+AAAHgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADg"
+"AAA4AAAOAAADgAAA4AAAOAAADgAAA4AAH+AAB/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAeAAAPwAAH+AABzwAA4cAAcDgAOAcADA"
+"DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD////////////8AAAAAAAAAAAAAAAAAAAAAAEAAADwAAA+AAAH4"
+"AAAfgAAA+AAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf4AAf/AAP/4ADwfAAQBwAAAcAAAHA"
+"AH/wAP/8AH//AD4BwA8AcAOAHADgBwA4A8APAfAD4f+Af//wD/z4AfgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAHwAAD8AAAfAAABwAAAcAAAHAAABwAAAcAAAHP8AB3/wAf/+AH8HwB8A8AeAHgHgA4BwAOAcADwHAA8BwAPAcADgHgB4B4AeAfAPAf8PwP3/4B8"
+"/4AAH4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH8IAH//A"
+"D//wB+H8A+AfAPADwHgA8B4AHAeAAAHAAABwAAAeAAAHgAAB4AAAPABwD4B8AfA+AD//AAf/gAB/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB+AAAfgAAH4AAAOAAADgAAA4AAAOAAADgAH44AH/uAD//gB8H4A8A+AeAHgHgA4B4AOAcADgHAA4BwAOAeADgHg"
+"A4B8AeAPAPgB8P+Af//wB/78AP4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAA/gAB/+AA//wAfA+APgHwDwA8A4AHAeAB4H//+B///gf//wHgAAB4AAAeAAADwAAA8AHgHwH4A//8AH/8AAf4AAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/gAB/8AA//AAPAAADgAAB4AAAeAAAHgAAf/8AH//gB//4AA4AAAOAAADgAAA4AAAO"
+"AAADgAAA4AAAOAAADgAAA4AAAOAAADgAAf/8AH//gB//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH4+AH/vwD//4B8H4AcA+APAHgDgA4A4AOAOADgDgA4A4AOAPAHgD4D4AfB+AD//gAf+4AB+OAAADgAAA4"
+"AAAOAAAHgAAB4AAB8AA/+AAP/AAB/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAB+AAAPgAAA4AAAOAAADgAAA4AAAOPgADv+AA//gAPw"
+"8ADwHAA4B4AOAOADgDgA4A4AOAOADgDgA4A4AOAOADgDgA4A4AOAOAP4P4H+H+B/h/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAOAAAHgAAB4AAAeAAAHgAAAAAAAAAAAAAAAAAAAH+AAD/gAAf4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgA"
+"AA4AAf//AP//4B//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAADwAAA8AAAPAAADgAAAAAAAA"
+"AAAAAAAAAAA//gAP/4AD/+AAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAeAAAHgAAHwAD/4AA/8AAH"
+"8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH4AAB/AAAPwAAA8AAAPAAADwAAA8AAAPAAADw/wA8P8APB/ADw8AA8eAAPOAAD/AAA/wAAP+AA"
+"D7wAA8cAAPDgADw8AA8HgAPA8APwP4H4D/B+A/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/g"
+"AA/4AAP+AAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAf//AH//wB//8AAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+Pgf/38H///A/H54Dg8OA"
+"4ODgODg4Dg4OA4ODgODg4Dg4OA4ODgODg4Dg4OA4ODgODg4P4+Pn+Pj9/j4eAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPgAfv+AH//gA/w8ADwHAA4B4AOAOADgDgA4A4AOAOADgDgA4A4AOAOADgDgA4A4AOAOAP4"
+"P4H+H+B/h/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"H+AAH/4AD//AB8D4A+AfAPADwHgAeB4AHgeAA4HAAOBwADgeAA4HgAeB4AHgPADwD4B8AfA+AD//AAf/gAB/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHx/AD9/8Af//gB/D8AfAPAHgB4B4AOAcADgHAA8BwAPAcA"
+"DwHAA4B4AeAfAPgH4HwB//4Ad/8AHH8ABwAAAcAAAHAAABwAAAcAAAf/AAP/wAB/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAfj4Af+/Af//gPw/gDwD4B4AeAeADgHAA4BwAOAcADgHAA4B4AOAeAHgDwD4A+B+AH//gA/+4AD+OAAADgAAA4AAAOAAADg"
+"AAA4AAH/gAD/8AA/+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8A/j/gP5/4B++eAD+AAA+AAAPA"
+"AADwAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAA//wAf/+AH//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfzAAf/wAP/8AHgfABwBwAcAMAHAAAB4AAAf/wAD//AAP/wAAA+AAADgBgA4A8AOAPADgD8B4A//8A"
+"P/+ABn+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAADgAAA4AAAOAAADgAAA4A"
+"AAOAAB//8Af//AH//wADgAAA4AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAADgDAA8H4AH/+AB/+AAH8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8D8A/A/gHwP4AcAOAHADgBwA4AcAOAHADgBwA4AcAOAHADgBwB4A"
+"cAeAHAHgB4D4APB/gD//4Af8+AB8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAP8H/D/h/w/wf8DwA4AcAOAHgHAA4BwAPA8ABwOAAcHgAHhwAA4cAAPOAABzgAAdwAAD8AAA/AAAHgAABwAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/gH+f4B/n+Af4cAA4HAAOBwMDgeHhwD"
+"h4cA4fHAOPxwBzc4AczOAHc7gA/OwAPh8AD4fAAeHgAHB4ABwOAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/h/gf4f4D+D+APAcAB4OAAPHAAB7gAAPwAAB4AAAfAAAP4AAHPAADh4ABwPAA8B4B/g/gf4f8H+D+AAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH+D+D/g/wf"
+"wP4BwA8AeAOADgHgA8BwAHA8AB4OAAOHgADxwAAc8AAHuAAA/AAAPwAAB4AAAeAAAHAAABwAAA4AAAOAAAHAAABwAAf/AAH/4AB/8AAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//gB//4Af/+AHAHgBwDwAcB4AAA8AAAeAAAPAAAHgAADwAAB4AAA8BgAeA"
+"4APAOAH//gB//4Af/+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAAAfwAA"
+"H4AADwAAA8AAAOAAADgAAA4AAAOAAADgAAA4AAAOAAAHgAAPwAAH4AAB+AAAPwAAAeAAAHgAAA4AAAOAAADgAAA4AAAOAAADgAAA8AAAPAAAB+AAAfwAAB4A"
+"AAAAAAAAAAAAAAAAAAAAAAAMAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHg"
+"AAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAB4AAAeAAAHgAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAeAAAH4AAB/AAADwAAAcAAAHAAABwAAAcAAAHAAABwAAAeAAAHgAAA8AAAPwAAB/AAAPwAAP4AADwAAB4AAAeAAAHAAABwAAAcAAAHAAABwAA"
+"AcAAAPAAAfwAAH4AAB8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAA"
+"AH/BwD//8A8/+AIA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcAAAPgAAD4AAA+AAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAw"
+"AeAcADwPAAeHgADzwAAf4AAD8AAAeAAAPwAAH+AADzwAB4eAA8DwAeAeADADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD////////////8A"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////////////wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAA4AAAPAAAD8AAA/wAAP+AAD/4AA//AAP/8AD//wA//+AP//4D//4A/"
+"/8AP/8AD/8AA/+AAP+AAD/AAA/AAAPAAADgAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAD///gf//wH//8A//+AP//gB//wAf/8AD/+AA//gAH/wAB/8AAP+AAD/gAAfwAAH8AAA+AAAPgAABwAAAcAAACAAAAgAAAAAAAAA"
+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAf//wH//8B///AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"AAAAAAAA";
+static uint8_t fontBits[2][FONT_NG][FONT_CH][FONT_CW]; /* [0]=regular [1]=bold */
+static void fontDecode(const char*b64,uint8_t(*dst)[FONT_CH][FONT_CW]){
+  static const char*al="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";int map[256];for(int i=0;i<256;i++)map[i]=-1;for(int i=0;i<64;i++)map[(unsigned char)al[i]]=i;
+  const size_t n=strlen(b64),total=(size_t)FONT_NG*FONT_CH*FONT_CW;size_t bit=0;
+  for(size_t i=0;i<n;i+=4){uint32_t v=0;for(int j=0;j<4;j++){int c=i+j<n?map[(unsigned char)b64[i+j]]:0;if(c<0)c=0;v=v<<6|(uint32_t)c;}
+    for(int b=23;b>=0;b--,bit++)if(bit<total){const size_t g=bit/(FONT_CH*FONT_CW),r=(bit/FONT_CW)%FONT_CH,c=bit%FONT_CW;dst[g][r][c]=(v>>b)&1;}}
+}
+static void fontInit(void){fontDecode(FONT_REG_B64,fontBits[0]);fontDecode(FONT_BOLD_B64,fontBits[1]);}
+typedef struct{int key,gw,gh;double sc;uint8_t*a;}GlyphSet; /* key = half-pixel size*2 + weight */
+#define NGS 40
+static GlyphSet gsets[NGS];static int gsNext=0;
+static GlyphSet*glyphSet(double size,int bold){
+  const int key=(int)jsround(size*2)*2+(bold?1:0);
+  for(int i=0;i<NGS;i++)if(gsets[i].a&&gsets[i].key==key)return &gsets[i];
+  GlyphSet*g=&gsets[gsNext];gsNext=(gsNext+1)%NGS;free(g->a);
+  const double sz=(key>>1)/2.0,sc=sz/FONT_PX;const int wt=key&1;g->key=key;g->sc=sc;g->gw=(int)ceil(FONT_CW*sc)+1;g->gh=(int)ceil(FONT_CH*sc)+1;
+  g->a=calloc((size_t)FONT_NG*g->gw*g->gh,1);
+  for(int gi=0;gi<FONT_NG;gi++){uint8_t*o=g->a+(size_t)gi*g->gw*g->gh;
+    for(int y=0;y<g->gh;y++)for(int x=0;x<g->gw;x++){int cnt=0;
+      for(int sy=0;sy<4;sy++)for(int sx=0;sx<4;sx++){const int fx=(int)floor((x+(sx+0.5)/4)/sc),fy=(int)floor((y+(sy+0.5)/4)/sc);
+        if(fx>=0&&fy>=0&&fx<FONT_CW&&fy<FONT_CH)cnt+=fontBits[wt][gi][fy][fx];}
+      o[y*g->gw+x]=(uint8_t)(cnt*16>255?255:cnt*16);}}
+  return g;
+}
+static int glyphIndex(uint32_t cp){
+  if(cp>=32&&cp<=126)return (int)cp-32;
+  switch(cp){case 0xB7:return 95;case 0xD7:return 96;case 0x2014:return 97;case 0x2013:return 98;case 0x25B6:return 99;case 0x25BC:return 100;case 0x2212:return 101;}
+  return '?'-32;
+}
+static int utf8Next(const char**s,uint32_t*cp){const unsigned char*p=(const unsigned char*)*s;if(!*p)return 0;
+  if(p[0]<0x80){*cp=p[0];*s+=1;}else if((p[0]&0xE0)==0xC0&&p[1]){*cp=(uint32_t)(p[0]&0x1F)<<6|(p[1]&0x3F);*s+=2;}
+  else if((p[0]&0xF0)==0xE0&&p[1]&&p[2]){*cp=(uint32_t)(p[0]&0x0F)<<12|(uint32_t)(p[1]&0x3F)<<6|(p[2]&0x3F);*s+=3;}
+  else{*cp='?';*s+=1;}return 1;}
+static int u8len(const char*s){int n=0;uint32_t cp;while(utf8Next(&s,&cp))n++;return n;}
+#define ADV 0.6 /* Courier advance, in em */
+static double textW(const char*s,double size,double ls){return u8len(s)*(size*ADV+ls);}
+static int textBold=1; /* canvas HUD text is all bold; the HTML card mixes weights */
+static void drawText(const char*s,double x,double y,uint32_t c,double size,double ls){
+  GlyphSet*g=glyphSet(size,textBold);const int ca=alphaOf(c);if(ca<=0)return;const double adv=size*ADV+ls;
+  const int top=(int)jsround(y-FONT_BASE*g->sc);uint32_t cp;int i=0;
+  while(utf8Next(&s,&cp)){const int gi=glyphIndex(cp);const int gx=(int)jsround(x+i*adv-1*g->sc);i++;if(cp==' ')continue;
+    const uint8_t*a=g->a+(size_t)gi*g->gw*g->gh;
+    for(int yy=0;yy<g->gh;yy++){const int py=top+yy;if(py<0||py>=CH)continue;uint32_t*row=fb+(size_t)py*CW;
+      for(int xx=0;xx<g->gw;xx++){const int px=gx+xx;if(px<0||px>=CW)continue;const int av=a[yy*g->gw+xx];if(av)blendPx(row+px,c,(av*ca)>>8);}}}
+}
+enum{AL_LEFT,AL_CENTER,AL_RIGHT};
+static void txt(const char*s,double x,double y,uint32_t col,double size,int align){
+  const double w=textW(s,size,0);if(align==AL_CENTER)x-=w/2;else if(align==AL_RIGHT)x-=w;
+  const double o=maxd(1,size/12);drawText(s,x+o,y+o,RGBA(0,0,0,.8),size,0);drawText(s,x,y,col,size,0);
+}
+
+/* ---------------- HUD ---------------- */
+static void bar(double x,double y,double w,double h,double f,uint32_t col){fillRect(x-2,y-2,w+4,h+4,RGBA(0,0,0,.55));fillRect(x,y,w*clampd(f,0,1),h,col);strokeRect(x-2.5,y-2.5,w+5,h+5,1,RGBA(255,255,255,.35));}
+static void bracket(double x,double y,double r,uint32_t col){const double l=r*0.5,lw=maxd(1.5,2*UI);
+  thickLine(x-r,y-r+l,x-r,y-r,lw,col);thickLine(x-r+lw/2,y-r,x-r+l,y-r,lw,col);thickLine(x+r-l,y-r,x+r-lw/2,y-r,lw,col);thickLine(x+r,y-r,x+r,y-r+l,lw,col);
+  thickLine(x+r,y+r-l,x+r,y+r,lw,col);thickLine(x+r-lw/2,y+r,x+r-l,y+r,lw,col);thickLine(x-r+l,y+r,x-r+lw/2,y+r,lw,col);thickLine(x-r,y+r,x-r,y+r-l,lw,col);}
+static void tri2(double x,double y,double s,double a,uint32_t col){const double c=cos(a),sn=sin(a),P[3][2]={{0,-s},{s*0.8,s*0.7},{-s*0.8,s*0.7}};double q[6];
+  for(int i=0;i<3;i++){q[i*2]=x+P[i][0]*c-P[i][1]*sn;q[i*2+1]=y+P[i][0]*sn+P[i][1]*c;}fillPoly(q,3,col);}
+static int projectPt(double x,double y,double z,double*o){const double dx=x-CX,dy=y-CY,dz=z-CZ,px=dx*M00+dz*M02,py=dx*M10+dy*M11+dz*M12,pz=dx*M20+dy*M21+dz*M22;
+  if(pz<0.3)return 0;
+  o[0]=HW+px*FOC/pz;o[1]=HH-py*FOC/pz;o[2]=pz;return 1;}
+static void drawHUD(void){
+  const double s=UI,w=CW,h=CH;char b[160];
+  if(gstate==GS_MENU){snprintf(b,sizeof b,"%s \xc2\xb7 %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-12*s,RGBA(230,226,200,.6),12*s,AL_CENTER);return;}
+  const double hv=PL.hurt+(PL.alive&&PL.hp<30?0.25+0.15*sin(gameT*7):0);
+  if(hv>0.02){const int A=(int)(mind(0.75,hv*0.7)*256);
+    for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const int t=vigMap[i];if(t)blendPx(fb+i,(uint32_t)(150+t*10/255)<<16,(A*t)/255);}}
+  if(flashT>0.01)fillRect(0,0,w,h,RGBA(255,238,205,mind(0.8,flashT)));
+  if(gstate==GS_DEAD){fillRect(0,0,w,h,RGBA(0,0,0,mind(0.5,PL.deathT*0.4)));return;}
+  /* drone detector brackets */
+  for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead||d->state==DS_FALL)continue;const double dist=hyp3(d->x-CX,d->y-CY,d->z-CZ);if(dist>80)continue;double pp[3];if(!projectPt(d->x,d->y,d->z,pp))continue;
+    const double X=pp[0]/W*w,Y=pp[1]/H*h;if(X<0||X>w||Y<0||Y>h)continue;const double r=maxd(9*s,d->cfg->rad*d->cfg->scale*1.6*FOC/pp[2]*(w/W));
+    const uint32_t col=d->type==DT_FPV?HEX(0xff9a1f):d->type==DT_HEAVY?HEX(0xff2d55):HEX(0xff3b30);bracket(X,Y,r,col);snprintf(b,sizeof b,"%s%dm",d->type==DT_FPV?"FPV ":"",(int)jsround(dist));txt(b,X,Y+r+13*s,col,11*s,AL_CENTER);}
+  /* crosshair */
+  const double cx=w/2,cy=h/2,a=6*s,bb=maxd(1.5,2*s),gp=5*s;const uint32_t wc=RGBA(255,255,255,.85);
+  fillRect(cx-gp-a,cy-bb/2,a,bb,wc);fillRect(cx+gp,cy-bb/2,a,bb,wc);fillRect(cx-bb/2,cy-gp-a,bb,a,wc);fillRect(cx-bb/2,cy+gp,bb,a,wc);
+  if(PL.hitT>0){const uint32_t hc=RGBA(255,90,60,mind(1,PL.hitT*4));const double q=7*s,o=13*s,lw=2.5*s;
+    thickLine(cx-o,cy-o,cx-o+q,cy-o+q,lw,hc);thickLine(cx+o,cy-o,cx+o-q,cy-o+q,lw,hc);thickLine(cx-o,cy+o,cx-o+q,cy+o-q,lw,hc);thickLine(cx+o,cy+o,cx+o-q,cy+o-q,lw,hc);}
+  /* compass */
+  const int narrow=CW/UI<760;const double cw=mind(w*(narrow?0.9:0.52),560*s),c0=w/2,y0=(narrow?104:28)*s,span=M_PI*0.75;
+  fillRect(c0-cw/2,y0-14*s,cw,26*s,RGBA(0,0,0,.38));
+  static const char*CP[8]={"N","NE","E","SE","S","SW","W","NW"};
+  for(int deg=0;deg<360;deg+=15){const double an=wrapA(deg*M_PI/180-PL.yaw);if(fabs(an)>span/2)continue;const double x=c0+an/(span/2)*cw/2;const int maj=deg%45==0;
+    fillRect(x-s,y0-(maj?12:6)*s,2*s,(maj?10:5)*s,maj?HEX(0xffffff):RGBA(255,255,255,.45));if(maj)txt(CP[deg/45],x,y0+10*s,deg==0?HEX(0xffd400):HEX(0xdddddd),11*s,AL_CENTER);}
+  for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead)continue;const double dist=hyp2(d->x-PL.x,d->z-PL.z);if(dist>95)continue;
+    const double an=wrapA(atan2(d->x-PL.x,d->z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0+20*s,5*s,0,d->type==DT_FPV?HEX(0xff9a1f):HEX(0xff3b30));}
+  if(OBJ.on){const double an=wrapA(atan2(OBJ.x-PL.x,OBJ.z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
+    snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",OBJ.n,(int)jsround(hyp2(OBJ.x-PL.x,OBJ.z-PL.z)));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}
+  /* stats */
+  snprintf(b,sizeof b,"SCORE %d",(int)floor(score));txt(b,16*s,30*s,HEX(0xffd400),20*s,AL_LEFT);
+  {char t[16];fmtTime(t,sizeof t,gameT);snprintf(b,sizeof b,"WAVE %d   %s",wave,t);txt(b,16*s,52*s,HEX(0xe8e4d2),14*s,AL_LEFT);}
+  snprintf(b,sizeof b,"DRONES DOWN %d \xc2\xb7 CHECKPOINTS %d",kills,cps);txt(b,16*s,70*s,HEX(0xb9b39a),12*s,AL_LEFT);
+  /* status + bars */
+  int tracked=0;for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(!d->dead&&d->track&&d->state!=DS_FALL&&d->state!=DS_LEAVE)tracked=1;}
+  const char*stt=PL.hidden?"HIDDEN":tracked?"SPOTTED":"UNSEEN";const uint32_t stc=PL.hidden?HEX(0x7dff8a):tracked?HEX(0xff3b30):HEX(0xb9b39a);
+  b[0]=0;if(PL.inTrench)strcat(b,"TRENCH");if(PL.crouch){if(b[0])strcat(b," \xc2\xb7 ");strcat(b,"CROUCH");}if(PL.exhausted){if(b[0])strcat(b," \xc2\xb7 ");strcat(b,"WINDED");}
+  txt(stt,16*s,h-78*s,stc,16*s,AL_LEFT);txt(b,110*s,h-78*s,HEX(0xcfc8a8),12*s,AL_LEFT);
+  bar(16*s,h-62*s,220*s,14*s,PL.hp/100,PL.hp>35?HEX(0x5fd35f):HEX(0xff4433));snprintf(b,sizeof b,"%d",(int)ceil(PL.hp));txt(b,246*s,h-50*s,HEX(0xe8e4d2),14*s,AL_LEFT);
+  bar(16*s,h-38*s,220*s,8*s,PL.stam/100,PL.exhausted?HEX(0x9a7d22):HEX(0xffd400));
+  /* ammo */
+  const double ax=w-20*s,ay=h-24*s;
+  for(int i=0;i<6;i++){const double x=ax-(6-i)*16*s;fillRect(x,ay-24*s,11*s,24*s,i<PL.ammo?HEX(0xd8382a):RGBA(255,255,255,.15));if(i<PL.ammo)fillRect(x,ay-6*s,11*s,6*s,HEX(0xd9b45a));}
+  snprintf(b,sizeof b,"+%d",PL.reserve);txt(b,ax,ay-32*s,HEX(0xe8e4d2),16*s,AL_RIGHT);if(PL.reload>0)txt("RELOADING",ax,ay-54*s,HEX(0xffd400),14*s,AL_RIGHT);
+  /* warnings */
+  int over=0,inc=0;const Drone*fpv=NULL;double fd=1e9;
+  for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead||d->state==DS_FALL)continue;if(d->type!=DT_FPV&&d->aimT>0.12&&hyp2(d->x-PL.x,d->z-PL.z)<5)over=1;
+    if(d->type==DT_FPV&&d->state==DS_ATTACK){const double dd=hyp3(d->x-PL.x,d->y-PL.y,d->z-PL.z);if(dd<fd&&dd<70){fd=dd;fpv=d;}}}
+  for(int i=0;i<nMunis;i++){const Muni*m=&munis[i];if(m->hasPred&&hyp2(m->pred[0]-PL.x,m->pred[2]-PL.z)<EXP[m->kind].r)inc=1;}
+  const int blink=((int)(gameT*6))%2;
+  if(inc)txt("\xe2\x96\xbc INCOMING \xe2\x80\x94 MOVE! \xe2\x96\xbc",w/2,h*0.3,blink?HEX(0xff3b30):HEX(0xffffff),26*s,AL_CENTER);else if(over)txt("DRONE OVERHEAD",w/2,h*0.3,HEX(0xff9a1f),22*s,AL_CENTER);
+  if(fpv){snprintf(b,sizeof b,"FPV INBOUND %dm",(int)jsround(fd));txt(b,w/2,h*0.3+30*s,blink?HEX(0xff9a1f):HEX(0xffd400),20*s,AL_CENTER);
+    const double an=wrapA(atan2(fpv->x-PL.x,fpv->z-PL.z)-PL.yaw);tri2(cx+sin(an)*80*s,cy-cos(an)*80*s,12*s,an,HEX(0xff9a1f));}
+  /* toasts */
+  for(int i=0;i<nToasts;i++){gAlpha=mind(1,toasts[i].t/0.4);txt(toasts[i].s,w/2,h*0.64+i*24*s,toasts[i].c,17*s,AL_CENTER);gAlpha=1;}
+  if(gameT<14&&PL.inTrench)txt("In a trench: SPACE against the wall to climb out",w/2,h*0.78,HEX(0xe8e4d2),14*s,AL_CENTER);
+  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-4] renderer  [ ] res  V cam  M mute",MODES[MODE],W,H,fps,triCount);
+  txt(b,w/2,h-8*s,RGBA(230,226,200,.5),11*s,AL_CENTER);
+}
+
+/* ---------------- menu / pause / death card (the HTML overlay) ---------------- */
+enum{OV_MENU,OV_PAUSE,OV_DEAD};
+static int ovVisible=1,ovKind=OV_MENU;
+enum{B_MODE0,B_MODE1,B_MODE2,B_MODE3,B_RESM,B_RESP,B_GO,B_COUNT};
+static struct{double x,y,w,h;int on;}btn[B_COUNT];
+static int mouseX=-1,mouseY=-1;
+static int btnHover(int i){return btn[i].on&&mouseX>=btn[i].x&&mouseX<btn[i].x+btn[i].w&&mouseY>=btn[i].y&&mouseY<btn[i].y+btn[i].h;}
+/* rich text: '*' toggles the highlight colour; wraps on spaces at maxW and centres each line */
+static double richText(const char*src,double cx,double y,double size,double lh,double maxW,uint32_t col,uint32_t hi,int draw){
+  char words[64][48];int wcol[64],nw=0;int on=0;const char*p=src;
+  while(*p&&nw<64){while(*p==' ')p++;if(!*p)break;int n=0,c=on;while(*p&&*p!=' '){if(*p=='*'){on=!on;if(!n)c=on;p++;continue;}if(n<47)words[nw][n++]=*p;p++;}
+    words[nw][n]=0;wcol[nw]=c;if(n)nw++;}
+  const double adv=size*ADV;int i=0;double yy=y;
+  while(i<nw){int j=i;double lw=u8len(words[i])*adv;while(j+1<nw&&lw+(1+u8len(words[j+1]))*adv<=maxW){lw+=(1+u8len(words[j+1]))*adv;j++;}
+    if(draw){double x=cx-lw/2;for(int k=i;k<=j;k++){textBold=wcol[k];drawText(words[k],x,yy+lh/2+size*0.32,wcol[k]?hi:col,size,0);x+=(u8len(words[k])+1)*adv;}textBold=1;}
+    yy+=lh;i=j+1;}
+  return yy-y;
+}
+static double buttonW(const char*s,double fs,double padx,double m){return textW(s,fs,0)+padx*2*m+4*m;}
+static void drawButton(int id,double x,double y,double w,double h,const char*label,double fs,int sel,double m){
+  btn[id].x=x;btn[id].y=y;btn[id].w=w;btn[id].h=h;btn[id].on=1;const int hv=btnHover(id);
+  uint32_t bg=HEX(0x232821),fg=HEX(0xe8e4d2),bd=HEX(0x4a523c);
+  if(sel){bg=HEX(0xffd400);fg=HEX(0x111111);bd=HEX(0xffd400);}else if(hv){bd=HEX(0xffd400);fg=HEX(0xffd400);}
+  if(id==B_GO){bg=hv?HEX(0xffd400):HEX(0x0057b7);bd=HEX(0xffd400);fg=hv?HEX(0x0b0d0e):HEX(0xffffff);}
+  fillRect(x,y,w,h,bg);strokeRect(x+m,y+m,w-2*m,h-2*m,2*m,bd);
+  drawText(label,x+(w-textW(label,fs,0))/2,y+h/2+fs*0.32,fg,fs,0);
+}
+static double menuLayout(double m,int draw){
+  const double boxW=mind(660*m,CW-24*m),innerW=boxW-48*m,bx=(CW-boxW)/2;double y=0;char b[160];
+  static double boxH=0;const double by=(CH-boxH)/2;const double cx=CW/2.0;
+  if(draw){
+    /* box-shadow: 0 0 0 2px #000, 8px 8px 0 rgba(0,0,0,.5) -- both only outside the card */
+    fillRect(bx+boxW,by+8*m,8*m,boxH,RGBA(0,0,0,.5));fillRect(bx+8*m,by+boxH,boxW-8*m,8*m,RGBA(0,0,0,.5));
+    fillRect(bx-2*m,by-2*m,boxW+4*m,2*m,HEX(0x000000));fillRect(bx-2*m,by+boxH,boxW+4*m,2*m,HEX(0x000000));
+    fillRect(bx-2*m,by,2*m,boxH,HEX(0x000000));fillRect(bx+boxW,by,2*m,boxH,HEX(0x000000));
+    fillRect(bx,by,boxW,boxH,RGBA(12,15,14,.88));strokeRect(bx+m,by+m,boxW-2*m,boxH-2*m,2*m,HEX(0x3a3f2e));
+  }
+  y+=20*m;
+  {const double hs=clampd(CW/m*0.1,40,78)*m,ls=4*m,tw=textW("BADABOOM",hs,ls),x=cx-tw/2+ls/2,base=by+y+hs*0.78;
+    if(draw){drawText("BADABOOM",x+8*m,base+8*m,HEX(0x000000),hs,ls);drawText("BADABOOM",x+4*m,base+4*m,HEX(0x0057b7),hs,ls);drawText("BADABOOM",x,base,HEX(0xffd400),hs,ls);}
+    y+=hs;}
+  y+=12*m;
+  {const double fs=14*m,ls=1*m;const char*sub="STEPPE RUN \xc2\xb7 a software-rendered drone dodger";const double tw=textW(sub,fs,ls);
+    if(draw){textBold=0;drawText(sub,cx-tw/2+ls/2,by+y+fs*0.95,HEX(0xcfc8a8),fs,ls);textBold=1;}y+=fs*1.15;}
+  if(ovKind==OV_MENU)y+=14*m;
+  else{
+    y+=14*m;const double big=clampd(CW/m*0.07,32,46)*m,lh=big*1.7,ls=3*m;const char*t=ovKind==OV_PAUSE?"PAUSED":"DRONED.";const uint32_t c=ovKind==OV_PAUSE?HEX(0xffd400):HEX(0xff5a3c);
+    if(draw){const double tw=textW(t,big,ls),x=cx-tw/2+ls/2,base=by+y+lh/2+big*0.32;drawText(t,x+3*m,base+3*m,HEX(0x000000),big,ls);drawText(t,x,base,c,big,ls);}
+    y+=lh;
+    if(ovKind==OV_DEAD){const double fs=16*m,lh2=fs*1.7;char t1[16];fmtTime(t1,sizeof t1,gameT);
+      snprintf(b,sizeof b,"Survived *%s* \xc2\xb7 Checkpoints *%d* \xc2\xb7 Drones downed *%d*",t1,cps,kills);y+=richText(b,cx,by+y,fs,lh2,innerW,HEX(0xf2efe4),HEX(0xffd400),draw);
+      snprintf(b,sizeof b,"Score *%d* \xc2\xb7 Best *%d*",(int)floor(score),best);y+=richText(b,cx,by+y,fs,lh2,innerW,HEX(0xf2efe4),HEX(0xffd400),draw);}
+    y+=8*m;
+  }
+  /* renderer row */
+  {const double fs=13*m,bh=40*m,gap=6*m;const char*lab[4]={"1 VIRTUA","2 QUAKE","3 PSX","4 VECTOR"};double tw=textW("Renderer",fs,0)+6*m;
+    for(int i=0;i<4;i++)tw+=gap+buttonW(lab[i],fs,11,m);
+    double x=cx-tw/2;
+    if(draw){textBold=0;drawText("Renderer",x,by+y+bh/2+fs*0.32,HEX(0x8f9a7a),fs,0);textBold=1;}x+=textW("Renderer",fs,0)+6*m;
+    for(int i=0;i<4;i++){x+=gap;const double bw=buttonW(lab[i],fs,11,m);if(draw)drawButton(B_MODE0+i,x,by+y,bw,bh,lab[i],fs,MODE==i,m);else{btn[B_MODE0+i].on=0;}x+=bw;}
+    y+=bh+8*m;}
+  /* resolution row */
+  {const double fs=13*m,bh=40*m,gap=6*m,mb=buttonW("\xe2\x88\x92",fs,11,m),spanW=96*m;snprintf(b,sizeof b,"%d\xc3\x97%d",W,H);
+    const double tw=textW("Resolution",fs,0)+6*m+gap+mb+gap+maxd(spanW,textW(b,fs,0))+gap+mb;double x=cx-tw/2;
+    if(draw){textBold=0;drawText("Resolution",x,by+y+bh/2+fs*0.32,HEX(0x8f9a7a),fs,0);textBold=1;}x+=textW("Resolution",fs,0)+6*m+gap;
+    if(draw)drawButton(B_RESM,x,by+y,mb,bh,"\xe2\x88\x92",fs,0,m);
+    x+=mb+gap;
+    const double sw=maxd(spanW,textW(b,fs,0));if(draw){textBold=0;drawText(b,x+(sw-textW(b,fs,0))/2,by+y+bh/2+fs*0.32,HEX(0xf2efe4),fs,0);textBold=1;}x+=sw+gap;
+    if(draw)drawButton(B_RESP,x,by+y,mb,bh,"+",fs,0,m);
+    y+=bh;}
+  y+=14*m;
+  {const double fs=22*m;const char*t=ovKind==OV_MENU?"\xe2\x96\xb6 DEPLOY":ovKind==OV_PAUSE?"\xe2\x96\xb6 RESUME":"\xe2\x96\xb6 REDEPLOY";const double bw=buttonW(t,fs,34,m),bh=fs*1.15+28*m;
+    if(draw)drawButton(B_GO,cx-bw/2,by+y,bw,bh,t,fs,0,m);
+    y+=bh+6*m;}
+  y+=10*m;
+  {const double fs=12.5*m,lh=fs*1.75;
+    y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "4* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
+  y+=10*m;
+  {const double fs=13*m,lh=fs*1.6;
+    y+=richText("Listen for the buzz. When a drone parks overhead and a red ring hits the dirt, *change direction* \xe2\x80\x94 it leads your run.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);
+    y+=richText("Tree lines and dugouts hide you. Trenches stop shrapnel. Reach the green smoke.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);}
+  y+=20*m;
+  boxH=y;return y;
+}
+static void drawOverlay(void){
+  /* radial-gradient(ellipse at center, rgba(0,0,0,.1), rgba(0,0,0,.62)) */
+  for(size_t i=0,n=(size_t)CW*CH;i<n;i++)blendPx(fb+i,0,ovMap[i]);
+  double m=maxd(0.6,UI);
+  for(int it=0;it<3;it++){const double hgt_=menuLayout(m,0);if(hgt_<=CH*0.96)break;m*=CH*0.96/hgt_;}
+  menuLayout(m,0);menuLayout(m,1);
+}
+
+/* =====================================================================
+ *  X11 (xcb): window, MIT-SHM / PutImage blit, keyboard, mouse look
+ * ===================================================================== */
+static xcb_connection_t*xc=NULL;static xcb_screen_t*scr=NULL;static xcb_window_t win;static xcb_gcontext_t gc;
+static xcb_atom_t A_PROTOCOLS,A_DELETE,A_STATE,A_FULLSCREEN,A_NETNAME,A_UTF8;
+static xcb_cursor_t blankCursor=0,crossCursor=0;
+static int useShm=0,shmPending=0,shmOK=0;static uint8_t shmEvBase=0;static xcb_shm_seg_t shmSeg=0;static uint32_t*shmPtr=NULL;
+static int swapRB=0,swapBytes=0;static uint32_t maxReqBytes=0;
+static xcb_keysym_t*keysyms=NULL;static int kmMin=8,kmPer=1,kmCount=0;
+static int grabbed=0,warpPending=0;static uint16_t warpSeq=0;static int lastMX=0,lastMY=0;
+static int running=1,wantFullscreen=0,isFullscreen=0;
+static double fpsCap=60;
+#define SENS 0.0022
+
+static xcb_atom_t atom(const char*n){xcb_intern_atom_reply_t*r=xcb_intern_atom_reply(xc,xcb_intern_atom(xc,0,(uint16_t)strlen(n),n),NULL);xcb_atom_t a=r?r->atom:XCB_ATOM_NONE;free(r);return a;}
+static void loadKeymap(void){
+  const xcb_setup_t*su=xcb_get_setup(xc);kmMin=su->min_keycode;const int cnt=su->max_keycode-su->min_keycode+1;
+  xcb_get_keyboard_mapping_reply_t*r=xcb_get_keyboard_mapping_reply(xc,xcb_get_keyboard_mapping(xc,su->min_keycode,(uint8_t)cnt),NULL);
+  if(!r)return;
+  free(keysyms);kmPer=r->keysyms_per_keycode;kmCount=cnt;const int n=xcb_get_keyboard_mapping_keysyms_length(r);
+  keysyms=malloc(sizeof(xcb_keysym_t)*(n>0?n:1));memcpy(keysyms,xcb_get_keyboard_mapping_keysyms(r),sizeof(xcb_keysym_t)*n);free(r);
+}
+static xcb_keysym_t keysymOf(xcb_keycode_t kc){if(!keysyms||kc<kmMin||kc-kmMin>=kmCount)return 0;xcb_keysym_t s=keysyms[(kc-kmMin)*kmPer];if(s>='A'&&s<='Z')s+=32;return s;}
+#define XK_Return 0xff0d
+#define XK_KP_Enter 0xff8d
+#define XK_Escape 0xff1b
+#define XK_Left 0xff51
+#define XK_Up 0xff52
+#define XK_Right 0xff53
+#define XK_Down 0xff54
+#define XK_Shift_L 0xffe1
+#define XK_Shift_R 0xffe2
+#define XK_Control_L 0xffe3
+#define XK_Control_R 0xffe4
+#define XK_F11 0xffc8
+
+/* ---- frame buffer ---- */
+static void shmFree(void){if(shmOK){xcb_shm_detach(xc,shmSeg);shmdt(shmPtr);shmOK=0;shmPtr=NULL;}}
+static int shmAlloc(size_t bytes){
+  const int id=shmget(IPC_PRIVATE,bytes,IPC_CREAT|0600);if(id<0)return 0;
+  void*p=shmat(id,NULL,0);if(p==(void*)-1){shmctl(id,IPC_RMID,NULL);return 0;}
+  shmSeg=xcb_generate_id(xc);xcb_generic_error_t*e=xcb_request_check(xc,xcb_shm_attach_checked(xc,shmSeg,(uint32_t)id,0));
+  shmctl(id,IPC_RMID,NULL);
+  if(e){free(e);shmdt(p);return 0;}
+  shmPtr=p;shmOK=1;return 1;
+}
+static void waitShm(void);
+static void resizeBuffers(int w,int h){
+  if(w<2)w=2;
+  if(h<2)h=2;
+  waitShm();
+  CW=w;CH=h;UI=maxd(0.78,mind(CW/1280.0,CH/720.0));
+  if(useShm){shmFree();if(!shmAlloc((size_t)CW*CH*4)){useShm=0;fprintf(stderr,"badaboom: MIT-SHM unavailable, using PutImage\n");}}
+  if(useShm)fb=shmPtr;else{static uint32_t*heap=NULL;free(heap);heap=malloc((size_t)CW*CH*4);fb=heap;}
+  setRes();buildMaps();
+  free(upX);free(upY);upX=malloc(sizeof(int)*CW);upY=malloc(sizeof(int)*CH);
+  for(int x=0;x<CW;x++)upX[x]=(int)((int64_t)x*W/CW);
+  for(int y=0;y<CH;y++)upY[y]=(int)((int64_t)y*H/CH);
+}
+static void rebuildUpscale(void){free(upX);free(upY);upX=malloc(sizeof(int)*CW);upY=malloc(sizeof(int)*CH);
+  for(int x=0;x<CW;x++)upX[x]=(int)((int64_t)x*W/CW);
+  for(int y=0;y<CH;y++)upY[y]=(int)((int64_t)y*H/CH);}
+static void present(void){
+  if(swapRB||swapBytes){for(size_t i=0,n=(size_t)CW*CH;i<n;i++){uint32_t p=fb[i];if(swapRB)p=(p&0xff00)|((p>>16)&0xff)|((p&0xff)<<16);if(swapBytes)p=__builtin_bswap32(p);fb[i]=p;}}
+  if(useShm){xcb_shm_put_image(xc,win,gc,(uint16_t)CW,(uint16_t)CH,0,0,(uint16_t)CW,(uint16_t)CH,0,0,scr->root_depth,XCB_IMAGE_FORMAT_Z_PIXMAP,1,shmSeg,0);shmPending=1;}
+  else{const uint32_t rowB=(uint32_t)CW*4;int rows=(int)((maxReqBytes-64)/rowB);if(rows<1)rows=1;
+    for(int y=0;y<CH;y+=rows){const int n=y+rows>CH?CH-y:rows;xcb_put_image(xc,XCB_IMAGE_FORMAT_Z_PIXMAP,win,gc,(uint16_t)CW,(uint16_t)n,0,(int16_t)y,0,scr->root_depth,rowB*n,(const uint8_t*)(fb+(size_t)y*CW));}}
+  xcb_flush(xc);
+}
+
+/* ---- mouse grab ("pointer lock") ---- */
+static void warpCenter(void){xcb_void_cookie_t c=xcb_warp_pointer(xc,XCB_NONE,win,0,0,0,0,(int16_t)(CW/2),(int16_t)(CH/2));warpSeq=(uint16_t)c.sequence;warpPending=1;}
+static void grabMouse(void){
+  if(grabbed)return;
+  xcb_grab_pointer_reply_t*r=xcb_grab_pointer_reply(xc,xcb_grab_pointer(xc,1,win,XCB_EVENT_MASK_POINTER_MOTION|XCB_EVENT_MASK_BUTTON_PRESS|XCB_EVENT_MASK_BUTTON_RELEASE,
+    XCB_GRAB_MODE_ASYNC,XCB_GRAB_MODE_ASYNC,win,blankCursor,XCB_CURRENT_TIME),NULL);
+  if(r&&r->status==XCB_GRAB_STATUS_SUCCESS){grabbed=1;lastMX=CW/2;lastMY=CH/2;warpCenter();}
+  free(r);xcb_flush(xc);
+}
+static void releaseMouse(void){if(!grabbed)return;xcb_ungrab_pointer(xc,XCB_CURRENT_TIME);grabbed=0;warpPending=0;xcb_flush(xc);}
+static void toggleFullscreen(void){
+  xcb_client_message_event_t ev;memset(&ev,0,sizeof ev);ev.response_type=XCB_CLIENT_MESSAGE;ev.format=32;ev.window=win;ev.type=A_STATE;
+  ev.data.data32[0]=2;ev.data.data32[1]=A_FULLSCREEN;ev.data.data32[3]=1;
+  xcb_send_event(xc,0,scr->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char*)&ev);xcb_flush(xc);isFullscreen=!isFullscreen;
+}
+
+/* ---- game-side UI actions ---- */
+static void setMode(int m){MODE=m;char b[48];snprintf(b,sizeof b,"%s RENDERER",MODES[m]);toast(b,0xff9fd8ff,1.4);}
+static void changeRes(int d){resIdx=clampi(resIdx+d,0,(int)(sizeof RES/sizeof RES[0])-1);setRes();rebuildUpscale();char b[48];snprintf(b,sizeof b,"RESOLUTION %d\xc3\x97%d",W,H);toast(b,0xff9fd8ff,1.2);}
+static void showOverlay(int kind){ovKind=kind;ovVisible=1;}
+static void hideOverlay(void){ovVisible=0;for(int i=0;i<B_COUNT;i++)btn[i].on=0;}
+static void pauseGame(void){if(gstate!=GS_PLAY)return;gstate=GS_PAUSE;showOverlay(OV_PAUSE);mouseHeld=0;audioSuspend(1);releaseMouse();}
+static void goAction(void){
+  audioInit();
+  if(ovKind==OV_PAUSE){gstate=GS_PLAY;audioSuspend(0);}
+  else{resetGame();gstate=GS_PLAY;char b[96];snprintf(b,sizeof b,"OBJECTIVE: %s \xe2\x80\x94 follow the green smoke",OBJ.n);toast(b,0xff7dff8a,4);}
+  hideOverlay();grabMouse();
+}
+static void clickMenu(int x,int y){
+  mouseX=x;mouseY=y;
+  for(int i=0;i<B_COUNT;i++)if(btnHover(i)){
+    if(i<=B_MODE3)setMode(i-B_MODE0);else if(i==B_RESM)changeRes(-1);else if(i==B_RESP)changeRes(1);else if(i==B_GO)goAction();
+    return;}
+}
+static int ctrlDown=0;
+static void keyEvent(xcb_keysym_t ks,int down,int rep){
+  int k=-1;
+  switch(ks){case 'w':k=KC_W;break;case 'a':k=KC_A;break;case 's':k=KC_S;break;case 'd':k=KC_D;break;case 'q':k=KC_Q;break;case 'e':k=KC_E;break;case 'f':k=KC_F;break;
+    case XK_Up:k=KC_UP;break;case XK_Down:k=KC_DOWN;break;case XK_Left:k=KC_LEFT;break;case XK_Right:k=KC_RIGHT;break;case XK_Shift_L:k=KC_LSHIFT;break;case XK_Shift_R:k=KC_RSHIFT;break;}
+  if(ks==XK_Control_L||ks==XK_Control_R)ctrlDown=down;
+  if(k>=0)K[k]=down;
+  if(!down)return;
+  if(ctrlDown&&ks=='q'){running=0;return;}
+  switch(ks){
+    case '1':case '2':case '3':case '4':setMode((int)(ks-'1'));break;
+    case '[':changeRes(-1);break;case ']':changeRes(1);break;
+    case 'v':if(!rep)thirdPerson=!thirdPerson;break;
+    case 'm':if(!rep)toggleMute();break;
+    case 'c':if(!rep&&gstate==GS_PLAY)PL.crouch=!PL.crouch;break;
+    case 'r':if(gstate==GS_PLAY)startReload();break;
+    case ' ':if(!rep)PL.jumpBuf=0.18;break;
+    case XK_Return:case XK_KP_Enter:if(gstate!=GS_PLAY&&ovVisible)goAction();break;
+    case 'p':case XK_Escape:if(gstate==GS_PLAY)pauseGame();break;
+    case XK_F11:if(!rep)toggleFullscreen();break;
+  }
+}
+static void mouseMotion(int x,int y,uint16_t seq){
+  if(gstate!=GS_PLAY||!grabbed){mouseX=x;mouseY=y;return;}
+  if(warpPending){/* events generated after the server ran our warp carry its sequence number or later */
+    if((int16_t)(uint16_t)(seq-warpSeq)>=0){warpPending=0;lastMX=CW/2;lastMY=CH/2;}}
+  const int dx=x-lastMX,dy=y-lastMY;lastMX=x;lastMY=y;
+  PL.yaw+=dx*SENS;PL.pitch-=dy*SENS;PL.pitch=clampd(PL.pitch,-1.45,1.45);
+  if(!warpPending&&(abs(x-CW/2)>CW/4||abs(y-CH/2)>CH/4))warpCenter();
+}
+
+/* ---- event queue (lookahead lets us drop X key auto-repeat release/press pairs) ---- */
+#define MAXEV 1024
+static xcb_generic_event_t*evq[MAXEV];static int nev=0;
+static void queueEvent(xcb_generic_event_t*e){
+  if(useShm&&(e->response_type&0x7f)==shmEvBase+XCB_SHM_COMPLETION){shmPending=0;free(e);return;}
+  if(nev<MAXEV)evq[nev++]=e;else free(e);
+}
+static void pollEvents(void){xcb_generic_event_t*e;while((e=xcb_poll_for_event(xc)))queueEvent(e);if(xcb_connection_has_error(xc))running=0;}
+static void waitShm(void){while(shmPending){xcb_generic_event_t*e=xcb_wait_for_event(xc);if(!e){shmPending=0;running=0;break;}queueEvent(e);}}
+static xcb_generic_event_t*deferredEv=NULL;
+static void processEvents(void){
+  for(int i=0;i<nev;i++){
+    xcb_generic_event_t*e=evq[i];const int type=e->response_type&0x7f;
+    switch(type){
+      case XCB_KEY_PRESS:{xcb_key_press_event_t*k=(void*)e;keyEvent(keysymOf(k->detail),1,0);break;}
+      case XCB_KEY_RELEASE:{xcb_key_release_event_t*k=(void*)e;
+        if(i+1<nev){xcb_generic_event_t*n=evq[i+1];if((n->response_type&0x7f)==XCB_KEY_PRESS){xcb_key_press_event_t*p=(void*)n;
+          if(p->detail==k->detail&&p->time==k->time){keyEvent(keysymOf(p->detail),1,1);free(e);free(n);i++;continue;}}}
+        else if(e!=deferredEv){deferredEv=e;evq[0]=e;nev=1;return;} /* last one: wait a frame for an auto-repeat press */
+        keyEvent(keysymOf(k->detail),0,0);break;}
+      case XCB_BUTTON_PRESS:{xcb_button_press_event_t*b=(void*)e;
+        if(gstate==GS_PLAY){if(!grabbed){grabMouse();break;}if(b->detail==1){fireReq=1;mouseHeld=1;}}
+        else if(ovVisible&&b->detail==1)clickMenu(b->event_x,b->event_y);
+        break;}
+      case XCB_BUTTON_RELEASE:{xcb_button_release_event_t*b=(void*)e;if(b->detail==1)mouseHeld=0;break;}
+      case XCB_MOTION_NOTIFY:{xcb_motion_notify_event_t*m=(void*)e;mouseMotion(m->event_x,m->event_y,m->sequence);break;}
+      case XCB_CONFIGURE_NOTIFY:{xcb_configure_notify_event_t*c=(void*)e;if(c->window==win&&(c->width!=CW||c->height!=CH))resizeBuffers(c->width,c->height);break;}
+      case XCB_FOCUS_OUT:{xcb_focus_out_event_t*f=(void*)e;if(f->mode==XCB_NOTIFY_MODE_GRAB||f->mode==XCB_NOTIFY_MODE_UNGRAB)break;
+        memset(K,0,sizeof K);mouseHeld=0;ctrlDown=0;if(gstate==GS_PLAY)pauseGame();break;}
+      case XCB_CLIENT_MESSAGE:{xcb_client_message_event_t*c=(void*)e;if(c->type==A_PROTOCOLS&&c->data.data32[0]==A_DELETE)running=0;break;}
+      case XCB_MAPPING_NOTIFY:loadKeymap();break;
+      case 0:{xcb_generic_error_t*er=(void*)e;fprintf(stderr,"badaboom: X error %d (request %d)\n",er->error_code,er->major_code);break;}
+      default:break;
+    }
+    free(e);
+  }
+  nev=0;deferredEv=NULL;
+}
+
+static int initX(void){
+  int sn=0;xc=xcb_connect(NULL,&sn);
+  if(!xc||xcb_connection_has_error(xc)){fprintf(stderr,"badaboom: cannot open the X display (is DISPLAY set?)\n");return 0;}
+  const xcb_setup_t*su=xcb_get_setup(xc);xcb_screen_iterator_t it=xcb_setup_roots_iterator(su);for(int i=0;i<sn;i++)xcb_screen_next(&it);scr=it.data;
+  /* pixel format: we draw 0x00RRGGBB words, so need 32 bits per pixel at the root depth */
+  int bpp=0;for(xcb_format_iterator_t f=xcb_setup_pixmap_formats_iterator(su);f.rem;xcb_format_next(&f))if(f.data->depth==scr->root_depth)bpp=f.data->bits_per_pixel;
+  if(bpp!=32){fprintf(stderr,"badaboom: needs a 24/32-bit TrueColor X display (root depth %d, %d bpp)\n",scr->root_depth,bpp);return 0;}
+  for(xcb_depth_iterator_t d=xcb_screen_allowed_depths_iterator(scr);d.rem;xcb_depth_next(&d))
+    for(xcb_visualtype_iterator_t v=xcb_depth_visuals_iterator(d.data);v.rem;xcb_visualtype_next(&v))
+      if(v.data->visual_id==scr->root_visual&&v.data->red_mask==0xff)swapRB=1;
+  swapBytes=(su->image_byte_order==XCB_IMAGE_ORDER_MSB_FIRST)!=(__BYTE_ORDER__==__ORDER_BIG_ENDIAN__);
+  maxReqBytes=xcb_get_maximum_request_length(xc)*4;if(maxReqBytes>16u*1024*1024)maxReqBytes=16u*1024*1024;
+  const xcb_query_extension_reply_t*ext=xcb_get_extension_data(xc,&xcb_shm_id);
+  if(ext&&ext->present){xcb_shm_query_version_reply_t*r=xcb_shm_query_version_reply(xc,xcb_shm_query_version(xc),NULL);if(r){useShm=1;shmEvBase=ext->first_event;free(r);}}
+  win=xcb_generate_id(xc);
+  const uint32_t vals[2]={scr->black_pixel,XCB_EVENT_MASK_EXPOSURE|XCB_EVENT_MASK_KEY_PRESS|XCB_EVENT_MASK_KEY_RELEASE|XCB_EVENT_MASK_BUTTON_PRESS|XCB_EVENT_MASK_BUTTON_RELEASE|
+    XCB_EVENT_MASK_POINTER_MOTION|XCB_EVENT_MASK_STRUCTURE_NOTIFY|XCB_EVENT_MASK_FOCUS_CHANGE};
+  xcb_create_window(xc,XCB_COPY_FROM_PARENT,win,scr->root,0,0,(uint16_t)CW,(uint16_t)CH,0,XCB_WINDOW_CLASS_INPUT_OUTPUT,scr->root_visual,XCB_CW_BACK_PIXEL|XCB_CW_EVENT_MASK,vals);
+  A_PROTOCOLS=atom("WM_PROTOCOLS");A_DELETE=atom("WM_DELETE_WINDOW");A_STATE=atom("_NET_WM_STATE");A_FULLSCREEN=atom("_NET_WM_STATE_FULLSCREEN");A_NETNAME=atom("_NET_WM_NAME");A_UTF8=atom("UTF8_STRING");
+  const char*title="BADABOOM \xc2\xb7 Steppe Run";
+  xcb_change_property(xc,XCB_PROP_MODE_REPLACE,win,XCB_ATOM_WM_NAME,XCB_ATOM_STRING,8,(uint32_t)strlen("BADABOOM - Steppe Run"),"BADABOOM - Steppe Run");
+  xcb_change_property(xc,XCB_PROP_MODE_REPLACE,win,A_NETNAME,A_UTF8,8,(uint32_t)strlen(title),title);
+  xcb_change_property(xc,XCB_PROP_MODE_REPLACE,win,XCB_ATOM_WM_CLASS,XCB_ATOM_STRING,8,18,"badaboom\0Badaboom\0");
+  xcb_change_property(xc,XCB_PROP_MODE_REPLACE,win,A_PROTOCOLS,XCB_ATOM_ATOM,32,1,&A_DELETE);
+  if(wantFullscreen){xcb_change_property(xc,XCB_PROP_MODE_REPLACE,win,A_STATE,XCB_ATOM_ATOM,32,1,&A_FULLSCREEN);isFullscreen=1;}
+  gc=xcb_generate_id(xc);xcb_create_gc(xc,gc,win,0,NULL);
+  { /* invisible cursor while the mouse is grabbed, crosshair otherwise */
+    xcb_pixmap_t pm=xcb_generate_id(xc);xcb_create_pixmap(xc,1,pm,win,1,1);blankCursor=xcb_generate_id(xc);xcb_create_cursor(xc,blankCursor,pm,pm,0,0,0,0,0,0,0,0);xcb_free_pixmap(xc,pm);
+    xcb_font_t cf=xcb_generate_id(xc);xcb_open_font(xc,cf,6,"cursor");crossCursor=xcb_generate_id(xc);
+    xcb_create_glyph_cursor(xc,crossCursor,cf,cf,34,35,0,0,0,65535,65535,65535);xcb_close_font(xc,cf);
+    xcb_change_window_attributes(xc,win,XCB_CW_CURSOR,&crossCursor);}
+  loadKeymap();
+  resizeBuffers(CW,CH);
+  xcb_map_window(xc,win);xcb_flush(xc);
+  return 1;
+}
+
+/* =====================================================================
+ *  LOOP
+ * ===================================================================== */
+static void bestPath(char*o,size_t n,int alt){
+  const char*home=getenv("HOME");if(!home)home=".";const char*xdg=getenv("XDG_DATA_HOME");
+  if(alt)snprintf(o,n,"%s/.badaboom_best",home);
+  else if(xdg&&*xdg)snprintf(o,n,"%s/badaboom_best",xdg);else snprintf(o,n,"%s/.local/share/badaboom_best",home);
+}
+static void loadBest(void){for(int alt=0;alt<2;alt++){char p[512];bestPath(p,sizeof p,alt);FILE*f=fopen(p,"r");if(f){int v=0;if(fscanf(f,"%d",&v)==1&&v>best)best=v;fclose(f);}}}
+static void saveBest(void){for(int alt=0;alt<2;alt++){char p[512];bestPath(p,sizeof p,alt);FILE*f=fopen(p,"w");if(f){fprintf(f,"%d\n",best);fclose(f);return;}}}
+
+static void update(double dt){
+  if(gstate==GS_PAUSE)return;
+  if(gstate==GS_PLAY){
+    gameT+=dt;updateConceal();updatePlayer(dt);weapon(dt);director(dt);
+    if(PL.alive)score+=dt*wave;
+    if(PL.alive&&PL.hp<30){hbT-=dt;if(hbT<=0){hbT=0.85;sndTone(0,0.12,OSC_SINE,60,45,0.2,0,0);sndTone(0.18,0.12,OSC_SINE,55,40,0.14,0,0);}}
+    ambT-=dt;if(ambT<=0){ambT=rnd(5,13);sndExplosion(rnd(300,900),rnd(-1,1),rnd(0.8,1.6));}
+  }else if(gstate==GS_DEAD){PL.deathT+=dt;if(PL.deathT>1.2)releaseMouse();if(PL.deathT>1.7&&!deadShown){deadShown=1;showOverlay(OV_DEAD);}}
+  else if(gstate==GS_MENU){menuT+=dt;menuDemo(dt);}
+  updateDrones(dt);updateMunis(dt);updateParts(dt);updateObjective(dt);
+  shake=maxd(0,shake-dt*2.2);flashT=maxd(0,flashT-dt*2.5);PL.hurt=maxd(0,PL.hurt-dt*0.9);PL.hitT=maxd(0,PL.hitT-dt);PL.landDip=maxd(0,PL.landDip-dt*1.5);
+  int j=0;for(int i=0;i<nToasts;i++){toasts[i].t-=dt;if(toasts[i].t>0)toasts[j++]=toasts[i];}nToasts=j;
+  updateVoices();
+}
+static double nowS(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec*1e-9;}
+static void usage(void){
+  puts("usage: badaboom [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800] [--renderer 1-4] [--fps N (0 = uncapped)]");
+}
+int main(int argc,char**argv){
+  for(int i=1;i<argc;i++){
+    if(!strcmp(argv[i],"--fullscreen")||!strcmp(argv[i],"-f"))wantFullscreen=1;
+    else if(!strcmp(argv[i],"--size")&&i+1<argc){int w,h;if(sscanf(argv[++i],"%dx%d",&w,&h)==2&&w>=160&&h>=120){CW=w;CH=h;}}
+    else if(!strcmp(argv[i],"--res")&&i+1<argc){const int v=atoi(argv[++i]);for(int k=0;k<(int)(sizeof RES/sizeof RES[0]);k++)if(RES[k]==v)resIdx=k;}
+    else if(!strcmp(argv[i],"--renderer")&&i+1<argc){MODE=clampi(atoi(argv[++i])-1,0,3);}
+    else if(!strcmp(argv[i],"--fps")&&i+1<argc){fpsCap=atof(argv[++i]);}
+    else{usage();return strcmp(argv[i],"--help")&&strcmp(argv[i],"-h")?2:0;}
+  }
+  {struct timespec t;clock_gettime(CLOCK_REALTIME,&t);rndState^=(uint64_t)t.tv_nsec*0x9E3779B97F4A7C15ull^(uint64_t)t.tv_sec;if(!rndState)rndState=1;for(int i=0;i<8;i++)frand();}
+  genTextures();fontInit();
+  if(!initX())return 1;
+  genSky();buildMeshes();genWorld();memcpy(hgt0,hgt,sizeof hgt);memcpy(ctype0,ctype,sizeof ctype);resetGame();gstate=GS_MENU;showOverlay(OV_MENU);
+  loadBest();
+  double last=nowS(),fpsAcc=0,next=last;int fpsN=0;
+  while(running){
+    pollEvents();processEvents();if(!running)break;
+    const double t=nowS();double dt=t-last;last=t;if(!(dt>0))dt=0.016;if(dt>0.05)dt=0.05;lastDt=dt;
+    fpsAcc+=dt;fpsN++;if(fpsAcc>0.5){fps=(int)jsround(fpsN/fpsAcc);fpsAcc=0;fpsN=0;}
+    update(dt);
+    render3D();
+    waitShm();
+    for(int y=0;y<CH;y++){const uint32_t*src=pix+(size_t)upY[y]*W;uint32_t*dst=fb+(size_t)y*CW;for(int x=0;x<CW;x++)dst[x]=src[upX[x]];}
+    drawHUD();
+    if(ovVisible)drawOverlay();
+    present();
+    if(fpsCap>0){next+=1.0/fpsCap;const double now=nowS();if(next<now-0.1)next=now;
+      if(next>now){struct timespec ts;double d=next-now;ts.tv_sec=(time_t)d;ts.tv_nsec=(long)((d-ts.tv_sec)*1e9);nanosleep(&ts,NULL);}}
+  }
+  releaseMouse();waitShm();shmFree();audioShutdown();
+  xcb_disconnect(xc);
+  return 0;
+}

@@ -8,3 +8,4 @@ Frontline Rush: open flr.html in a browser
 Frontline Rush 3D: open flr3d.html in a browser (software-rendered 3D, C switches 1st/3rd person)
 Frontline Rush Next: open flr3d_next.html in a browser (offshoot of the 3D one on voxel mud terrain, vehicles bounce on sprung wheels)
 Badaboom: open badaboom.html in a browser (Steppe Run: on-foot drone dodger, software-rendered 3D with 4 renderer styles)
+Badaboom (native): badaboom.c is a C port of badaboom.html for Linux (libxcb window, PipeWire sound); build: cc -O2 -o badaboom badaboom.c $(pkg-config --cflags --libs xcb xcb-shm libpipewire-0.3) -lm -lpthread
