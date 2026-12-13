@@ -2,7 +2,7 @@
  * BADABOOM · Steppe Run — native Linux port of badaboom.html
  *
  * A pure software 3D renderer (scanline rasterizer, z-buffer, near clipping,
- * 5 render styles) blitted to an X11 window with libxcb (MIT-SHM when the
+ * 6 render styles, one of them a path tracer) blitted to an X11 window with libxcb (MIT-SHM when the
  * server has it, plain PutImage otherwise), with all sound synthesized and
  * played through PipeWire. One file, no other assets.
  *
@@ -12,11 +12,11 @@
  *           Fedora         libxcb-devel pipewire-devel
  *           Arch           libxcb pipewire
  * Run:
- *   ./badaboom [--fullscreen] [--size WxH] [--res 160..800] [--renderer 1-5] [--fps N, 0 = uncapped]
+ *   ./badaboom [--fullscreen] [--size WxH] [--res 160..800] [--renderer 1-6] [--fps N, 0 = uncapped]
  *
  * Controls are the browser version's: WASD move, mouse look, Shift sprint,
  * Space jump / climb out, C crouch, click or F shotgun, R reload, V 1st/3rd
- * person, 1-5 renderer (5 = LUSH), [ ] resolution, M mute, Esc or P pause. Native extras:
+ * person, 1-6 renderer (5 = LUSH, 6 = RAYTRACE), [ ] resolution, M mute, Esc or P pause. Native extras:
  * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
  *
  * The world, textures, sky, drones and rules follow badaboom.html line for
@@ -218,7 +218,12 @@ static int W=320,H=180;             /* internal render resolution */
 static double HW=160,HH=90,FOC=120,KX=1,KY=1,KXN=1,KYN=1;
 static uint32_t*pix=NULL;static float*zb=NULL;static int*skyCol=NULL,*skyColL=NULL;
 static const int RES[]={160,240,320,400,480,640,800};static int resIdx=2;
-static int MODE=0;static const char*MODES[]={"VIRTUA","QUAKE","PSX","VECTOR","LUSH"};
+static int MODE=0;static const char*MODES[]={"VIRTUA","QUAKE","PSX","VECTOR","LUSH","RAYTRACE"};
+#define NMODES 6
+#define RTM 5  /* hybrid path tracer: raster G-buffer + BVH-traced sun shadows and bounce light */
+/* RAYTRACE G-buffer: albedo, world normal, flags (1 lit, 2 self-lit, |4 viewmodel), additive emission */
+static uint32_t*gAlb=NULL,*gEmi=NULL;static float*gNrm=NULL;static uint8_t*gFlg=NULL;
+static void rtResize(void);
 static void setRes(void){
   int L=RES[resIdx];double k=(double)L/(CW>CH?CW:CH);
   W=(int)jsround(CW*k);if(W<80)W=80;H=(int)jsround(CH*k);if(H<60)H=60;
@@ -228,6 +233,7 @@ static void setRes(void){
   KX=HW/FOC*1.03;KY=HH/FOC*1.03;KXN=sqrt(1+KX*KX);KYN=sqrt(1+KY*KY);
   for(int x=0;x<W;x++)skyCol[x]=(int)jsround(atan((x+0.5-HW)/FOC)/TAU*SKW);
   for(int x=0;x<W;x++)skyColL[x]=(int)jsround(atan((x+0.5-HW)/FOC)/TAU*LSKW);
+  rtResize();
 }
 
 /* =====================================================================
@@ -250,6 +256,7 @@ static double PV[24],CVv[15];
 static const uint32_t*MT=TEXD[0];
 static double MLR=1,MLG=1,MLB=1,MCR=0,MCG=0,MCB=0,MA=1,ZS=1;
 static int MBL=0,MTWO=0,NOFOG=0,SNAP=0,AFF=0;
+static double MTR=1,MTG=1,MTB=1,RNX=0,RNY=1,RNZ=0;static int RT_SELF=0; /* RAYTRACE: unlit tint, world normal, self-lit */
 static double WR=60,WG=240,WB=90,FR=196,FG=204,FB=207;static int triCount=0;
 /* LUSH base colour per texture id (TX order) */
 static const double LUSHC[TX_COUNT][3]={{92,172,60},{232,192,84},{104,152,50},{140,96,60},{198,172,126},{78,66,58},{156,114,70},{166,122,76},{216,192,134},{124,86,58},
@@ -267,6 +274,7 @@ static void setLush(double r,double g,double b,double L){
 /* blend: 0 opaque, 1 darken (shadows/rotor blur), 2 additive (glow), 3 alpha MA (lush water); j = per-face shade (lush only) */
 static void setMatJ(int tex,double tr,double tg,double tb,double L,int blend,int two,double j){
   if(MODE==1)L=jsround(L*10)/10;
+  MTR=tr;MTG=tg;MTB=tb;
   MT=TEXD[tex];MLR=tr*L;MLG=tg*L;MLB=tb*L;
   if(MODE==4){const double*A=LUSHC[tex];setLush(A[0]*tr*j,A[1]*tg*j,A[2]*tb*j,L);}
   else{const double*A=TEXA[tex];MCR=mind(255,A[0]*MLR);MCG=mind(255,A[1]*MLG);MCB=mind(255,A[2]*MLB);}
@@ -286,7 +294,7 @@ static void rasterTri(int a,int b,int c,int mask){
   const double f0=PV[a+5],fd1=PV[b+5]-f0,fd2=PV[c+5]-f0,dfx=(fd1*e2y-fd2*e1y)*ia,dfy=(fd2*e1x-fd1*e2x)*ia;
   const int mode=MODE,blend=MBL;
   double u0=0,dux=0,duy=0,v0=0,dvx=0,dvy=0;
-  if((mode==1||mode==2)&&blend==0){u0=PV[a+3];double ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=(ud1*e2y-ud2*e1y)*ia;duy=(ud2*e1x-ud1*e2x)*ia;
+  if((mode==1||mode==2||mode==RTM)&&blend==0){u0=PV[a+3];double ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=(ud1*e2y-ud2*e1y)*ia;duy=(ud2*e1x-ud1*e2x)*ia;
     v0=PV[a+4];double vd1=PV[b+4]-v0,vd2=PV[c+4]-v0;dvx=(vd1*e2y-vd2*e1y)*ia;dvy=(vd2*e1x-vd1*e2x)*ia;}
   double tx=x0,ty=y0,mx=x1,my=y1,bx=x2,by=y2,t;
   if(my<ty){t=mx;mx=tx;tx=t;t=my;my=ty;ty=t;}
@@ -311,6 +319,13 @@ static void rasterTri(int a,int b,int c,int mask){
     if(xs>=xe)continue;
     const double ddx=xs+0.5-x0,ddy=yc-y0;
     double iz=z0+ddx*dzx+ddy*dzy;int i=y*Wd+xs;const int end=y*Wd+xe;
+    if(mode==RTM&&(blend==1||blend==2)){for(;i<end;i++){if(iz>zbuf[i]){
+        if(blend==1){if(gFlg[i])gAlb[i]=(gAlb[i]>>1)&0x7f7f7f;else px[i]=(px[i]>>1)&0x7f7f7f;}
+        else{const uint32_t q=gEmi[i];int r=(int)((q>>16)&255)+(int)cr,g=(int)((q>>8)&255)+(int)cg,bb=(int)(q&255)+(int)cb;
+          if(r>255)r=255;
+          if(g>255)g=255;
+          if(bb>255)bb=255;
+          gEmi[i]=PACK(r,g,bb);}}iz+=dzx;}continue;}
     if(blend==1){for(;i<end;i++){if(iz>zbuf[i])px[i]=(px[i]>>1)&0x7f7f7f;iz+=dzx;}continue;}
     if(blend==2){for(;i<end;i++){if(iz>zbuf[i]){const uint32_t p=px[i];int r=(int)((p>>16)&255)+(int)cr,g=(int)((p>>8)&255)+(int)cg,bb=(int)(p&255)+(int)cb;
       if(r>255)r=255;
@@ -325,6 +340,13 @@ static void rasterTri(int a,int b,int c,int mask){
     }else if(mode==3){
       double q1=ddx*b1x+ddy*b1y,q2=ddx*b2x+ddy*b2y;
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;if((1-q1-q2)<t0||q1<t1||q2<t2){const double f=1-(ff<0?0:ff>1?1:ff);px[i]=PACK(wr*f,wg*f,wb*f);}else px[i]=0x070a07;}iz+=dzx;ff+=dfx;q1+=b1x;q2+=b2x;}
+    }else if(mode==RTM){
+      double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;
+      const double ar=RT_SELF?lr:MTR,ag=RT_SELF?lg:MTG,ab=RT_SELF?lb:MTB;const uint8_t fl=(uint8_t)((RT_SELF?2:1)|(NOFOG?4:0));
+      const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
+      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double w=1/iz;const uint32_t p=tex[(tex5(vv*w)<<5)|tex5(uu*w)];
+        double r=((p>>16)&255)*ar,g=((p>>8)&255)*ag,bb=(p&255)*ab;if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
+        gAlb[i]=PACK(r,g,bb);gFlg[i]=fl;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;}iz+=dzx;uu+=dux;vv+=dvx;}
     }else if(mode==1){
       double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double w=1/iz;const uint32_t p=tex[(tex5(vv*w)<<5)|tex5(uu*w)];
@@ -360,6 +382,10 @@ static void tri3(int mask){
   const double y0=CV[1],y1=CV[6],y2=CV[11];
   if(y0>z0*KY&&y1>z1*KY&&y2>z2*KY)return;
   if(-y0>z0*KY&&-y1>z1*KY&&-y2>z2*KY)return;
+  if(MODE==RTM){ /* face normal in camera space, facing the eye, rotated back to world */
+    const double ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nzz=ux*vy-uy*vx;
+    if(nx*x0+ny*y0+nzz*z0>0){nx=-nx;ny=-ny;nzz=-nzz;}double l=hyp3(nx,ny,nzz);if(l==0)l=1;nx/=l;ny/=l;nzz/=l;
+    RNX=M00*nx+M10*ny+M20*nzz;RNY=M11*ny+M21*nzz;RNZ=M02*nx+M12*ny+M22*nzz;}
   const int i0=z0>=NEAR,i1=z1>=NEAR,i2=z2>=NEAR;
   if(i0&&i1&&i2){proj(0,0);proj(6,5);proj(12,10);rasterTri(0,6,12,mask);return;}
   const int n=i0+i1+i2;
@@ -377,6 +403,7 @@ static double triLight(double ax,double ay,double az,double bx,double by,double 
   double l=hyp3(nx,ny,nzz);if(l==0)l=1;const double d=(nx*LX+ny*LY+nzz*LZ)/l;return AMB+DIF*(d>0?d:0);}
 
 static void drawSky(void){
+  if(MODE==RTM){memset(gFlg,0,(size_t)W*H);memset(gEmi,0,sizeof(uint32_t)*(size_t)W*H);}
   if(MODE==4){
     const int base=(int)jsround(CYAW/TAU*LSKW);
     for(int y=0;y<H;y++){
@@ -489,9 +516,11 @@ static void drawMeshO(const Mesh*m,M34 Mwm,DOpt o){
     double L=1;
     if(!lit){const double nx=Nn[t*3],ny=Nn[t*3+1],nzz=Nn[t*3+2],wx=Mw[0]*nx+Mw[1]*ny+Mw[2]*nzz,wy=Mw[4]*nx+Mw[5]*ny+Mw[6]*nzz,wz=Mw[8]*nx+Mw[9]*ny+Mw[10]*nzz;
       double l=hyp3(wx,wy,wz);if(l==0)l=1;const double d=(wx*lx+wy*ly+wz*lz)/l;L=AMB+DIF*(d>0?d:0);}
+    RT_SELF=lit;
     setMatJ(tex>=0?tex:m->T[t],tr*m->C[t*3],tg*m->C[t*3+1],tb*m->C[t*3+2],L,blend,two||m->D[t],0.95+0.1*hash2(t,m->n,78));
     tri3(m->E[t]);
   }
+  RT_SELF=0;
 }
 static void drawMesh(const Mesh*m,M34 Mw){drawMeshO(m,Mw,DO());}
 
@@ -579,11 +608,13 @@ static void addStaticTo(MB*mb,M34 Mm,Static**list,int*nList,int*capList){
 }
 static void addStatic(MB*mb,M34 Mm){addStaticTo(mb,Mm,&statics,&nStatics,&capStatics);}
 
+static int rtTerrainDirty=1;
 static void craterAt(double x,double z,double r,double depth,int pre){
   if(pre&&nPreCraters<64)preCraters[nPreCraters++]=(PreCrater){x,z,r,depth};
   const int vx0=(int)maxd(0,floor((x-r)/CELL)),vx1=(int)mind(N,ceil((x+r)/CELL)),vz0=(int)maxd(0,floor((z-r)/CELL)),vz1=(int)mind(N,ceil((z+r)/CELL));
   for(int vz=vz0;vz<=vz1;vz++)for(int vx=vx0;vx<=vx1;vx++){const double dx=vx*CELL-x,dz=vz*CELL-z,d2=(dx*dx+dz*dz)/(r*r);
     if(d2<1){const int i=vz*NV+vx;const double k=1-d2;double nh=hgt[i]-depth*k*k;if(!pre&&nh<hgt0[i]-2.2)nh=hgt0[i]-2.2;hgt[i]=(float)nh;}}
+  rtTerrainDirty=1;
   const double cr=r*0.9;const int cx0=(int)maxd(0,floor((x-cr)/CELL)),cx1=(int)mind(N-1,floor((x+cr)/CELL)),cz0=(int)maxd(0,floor((z-cr)/CELL)),cz1=(int)mind(N-1,floor((z+cr)/CELL));
   for(int cz=cz0;cz<=cz1;cz++)for(int cx=cx0;cx<=cx1;cx++){const double dx=(cx+.5)*CELL-x,dz=(cz+.5)*CELL-z;
     if(dx*dx+dz*dz<cr*cr){const int c=cz*N+cx,t=ctype[c];if(t==T_TRENCH)continue;if(pre){if(t!=T_ROAD)ctype[c]=T_MUD;}else ctype[c]=T_SCORCH;}}
@@ -1249,7 +1280,7 @@ static void menuDemo(double dt){
   if(nDrones<3)spawnDrone(DT_DROP,1,rnd(50,140),rnd(50,140));
 }
 static void resetGame(void){
-  memcpy(hgt,hgt0,sizeof hgt);memcpy(ctype,ctype0,sizeof ctype);
+  memcpy(hgt,hgt0,sizeof hgt);memcpy(ctype,ctype0,sizeof ctype);rtTerrainDirty=1;
   for(int i=0;i<nDrones;i++)if(drones[i].voice>=0)stopVoice(drones[i].voice);
   nDrones=0;nMunis=0;nParts=0;nToasts=0;
   memset(&PL,0,sizeof PL);
@@ -1526,12 +1557,12 @@ static void drawBlended(void){
   for(int i=0;i<nDrones;i++){
     const Drone*d=&drones[i];
     for(int k=0;k<nROT[d->type];k++){const double*r=ROT[d->type][k];drawMeshO(&M_DISC,mMul(d->M,mRaw(r[3],0,0,r[0],0,1,0,r[1],0,0,r[3],r[2])),DO(.blend=1,.two=1,.lit=1));}
-    setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(d->x,d->z,0.35*d->cfg->scale+(d->type==DT_HEAVY?0.5:0.2),8,0.08);
+    if(MODE!=RTM){setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(d->x,d->z,0.35*d->cfg->scale+(d->type==DT_HEAVY?0.5:0.2),8,0.08);}
   }
   for(int i=0;i<nMunis;i++){const Muni*m=&munis[i];if(!m->hasPred)continue;const double*p=m->pred;setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(p[0],p[2],0.45+0.6*(1-clampd(p[3]/2.5,0,1)),8,0.1);
     const double er=EXP[m->kind].r,pulse=0.55+0.45*sin(gameT*18);setMat(TX_FLAT,0.9*pulse,0.1*pulse,0.06,1,2,1);groundRing(p[0],p[2],er-0.22,er,24,0.12);}
   for(int i=0;i<nParts;i++){const Part*p=&parts[i];if(p->k==5){const double age=1-p->life/p->max;setMat(TX_FLAT,1,1,1,1,1,1);const double r=p->size*(0.3+age*0.9);groundRing(p->x,p->z,r*0.7,r,16,0.1);}}
-  if(thirdPerson&&gstate!=GS_MENU){setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(PL.x,PL.z,0.45,8,0.06);}
+  if(thirdPerson&&gstate!=GS_MENU&&MODE!=RTM){setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(PL.x,PL.z,0.45,8,0.06);}
 }
 /* =====================================================================
  *  LUSH renderer: untextured flat-shaded polygons at full frame rate,
@@ -1864,6 +1895,247 @@ static void drawFlare(void){
   }
 }
 
+/* =====================================================================
+ *  RAYTRACE renderer (mode 6): hybrid path tracer.
+ *  Primary visibility comes from the rasterizer, which in this mode fills a
+ *  G-buffer (albedo, world normal, depth, flags) instead of shaded pixels.
+ *  Every lit pixel then traces, against a BVH of the whole static world
+ *  (terrain, trenches, every static object) plus spheres for drones and
+ *  the player: one soft sun shadow ray, and one cosine-weighted bounce ray
+ *  whose hit is itself lit by the sun through another shadow ray (sky on a
+ *  miss). The noisy light is accumulated over frames with reprojection,
+ *  smoothed by an edge-aware 3x3 filter, multiplied back onto the textures,
+ *  tone mapped and fogged. Work is spread over all CPU cores.
+ * ===================================================================== */
+typedef struct{float a[3],e1[3],e2[3],n[3],c[3];}RTri;   /* vertex a, edges, unit normal, albedo 0..1 */
+typedef struct{float lo[3],hi[3];int l,cnt;}BNode;      /* cnt>0: leaf of tris l..l+cnt-1; else children l,l+1 */
+typedef struct{RTri*t;int nt,cap;BNode*nd;int nn;int*idx;float*cen;}BVH;
+static BVH bvS,bvT;                                      /* statics, terrain (refitted when craters dig) */
+static int rtStaticsBuilt=-1;
+static void bvClear(BVH*b){b->nt=0;}
+static RTri*bvAdd(BVH*b){if(b->nt==b->cap){b->cap=b->cap?b->cap*2:4096;b->t=realloc(b->t,sizeof(RTri)*b->cap);}return &b->t[b->nt++];}
+static void rtTriSet(RTri*r,double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double cr,double cg,double cb){
+  r->a[0]=(float)ax;r->a[1]=(float)ay;r->a[2]=(float)az;r->e1[0]=(float)(bx-ax);r->e1[1]=(float)(by-ay);r->e1[2]=(float)(bz-az);r->e2[0]=(float)(cx-ax);r->e2[1]=(float)(cy-ay);r->e2[2]=(float)(cz-az);
+  const double nx=(double)r->e1[1]*r->e2[2]-(double)r->e1[2]*r->e2[1],ny=(double)r->e1[2]*r->e2[0]-(double)r->e1[0]*r->e2[2],nz=(double)r->e1[0]*r->e2[1]-(double)r->e1[1]*r->e2[0];
+  double l=hyp3(nx,ny,nz);if(l==0)l=1;r->n[0]=(float)(nx/l);r->n[1]=(float)(ny/l);r->n[2]=(float)(nz/l);r->c[0]=(float)cr;r->c[1]=(float)cg;r->c[2]=(float)cb;}
+static void triBox(const RTri*t,float*lo,float*hi){for(int k=0;k<3;k++){const float a=t->a[k],b=a+t->e1[k],c=a+t->e2[k];lo[k]=fminf(a,fminf(b,c));hi[k]=fmaxf(a,fmaxf(b,c));}}
+static void nodeBounds(BVH*b,BNode*n,int s,int e){for(int k=0;k<3;k++){n->lo[k]=1e30f;n->hi[k]=-1e30f;}
+  for(int i=s;i<e;i++){float lo[3],hi[3];triBox(&b->t[b->idx[i]],lo,hi);for(int k=0;k<3;k++){if(lo[k]<n->lo[k])n->lo[k]=lo[k];if(hi[k]>n->hi[k])n->hi[k]=hi[k];}}}
+static const float*sortCen;static int sortAx;
+static int cenCmp(const void*A,const void*B){const float a=sortCen[*(const int*)A*3+sortAx],b=sortCen[*(const int*)B*3+sortAx];return a<b?-1:a>b;}
+static void bvSplit(BVH*b,int ni,int s,int e){
+  BNode*n=&b->nd[ni];nodeBounds(b,n,s,e);
+  if(e-s<=4){n->l=s;n->cnt=e-s;return;}
+  float clo[3]={1e30f,1e30f,1e30f},chi[3]={-1e30f,-1e30f,-1e30f};
+  for(int i=s;i<e;i++)for(int k=0;k<3;k++){const float c=b->cen[b->idx[i]*3+k];if(c<clo[k])clo[k]=c;if(c>chi[k])chi[k]=c;}
+  int ax=0;for(int k=1;k<3;k++)if(chi[k]-clo[k]>chi[ax]-clo[ax])ax=k;
+  sortCen=b->cen;sortAx=ax;qsort(b->idx+s,(size_t)(e-s),sizeof(int),cenCmp);
+  const int m=(s+e)/2,c=b->nn;b->nn+=2;n->l=c;n->cnt=0;
+  bvSplit(b,c,s,m);bvSplit(b,c+1,m,e);
+}
+static void bvBuild(BVH*b){
+  const int n=b->nt;free(b->nd);free(b->idx);free(b->cen);
+  b->nd=malloc(sizeof(BNode)*(size_t)(2*n+2));b->idx=malloc(sizeof(int)*(size_t)(n+1));b->cen=malloc(sizeof(float)*3*(size_t)(n+1));
+  for(int i=0;i<n;i++){const RTri*t=&b->t[i];b->idx[i]=i;for(int k=0;k<3;k++)b->cen[i*3+k]=t->a[k]+(t->e1[k]+t->e2[k])/3;}
+  b->nn=1;if(n<=0){b->nd[0]=(BNode){{0,0,0},{0,0,0},0,0};return;}
+  bvSplit(b,0,0,n);
+  RTri*o=malloc(sizeof(RTri)*(size_t)n);for(int i=0;i<n;i++)o[i]=b->t[b->idx[i]];free(b->t);b->t=o;b->cap=n; /* leaves now index tris directly */
+}
+static void bvRefit(BVH*b){ /* children always sit after their parent: walk backwards */
+  for(int i=b->nn-1;i>=0;i--){BNode*n=&b->nd[i];
+    if(n->cnt){for(int k=0;k<3;k++){n->lo[k]=1e30f;n->hi[k]=-1e30f;}for(int j=n->l;j<n->l+n->cnt;j++){float lo[3],hi[3];triBox(&b->t[j],lo,hi);for(int k=0;k<3;k++){if(lo[k]<n->lo[k])n->lo[k]=lo[k];if(hi[k]>n->hi[k])n->hi[k]=hi[k];}}}
+    else{const BNode*a=&b->nd[n->l],*c=&b->nd[n->l+1];for(int k=0;k<3;k++){n->lo[k]=fminf(a->lo[k],c->lo[k]);n->hi[k]=fmaxf(a->hi[k],c->hi[k]);}}}
+}
+/* terrain + trench triangles, always the same count and order so craters only refit */
+static void rtWallTris(BVH*b,int nx,int nzc,double ax,double az,double bx,double bz,double ta,double tb,double f,const double*col){
+  if(nx>=0&&nzc>=0&&nx<N&&nzc<N){const int n=nzc*N+nx;if(ctype[n]==T_TRENCH){ta=tb=floorH[n];}}
+  if(ta<f)ta=f;
+  if(tb<f)tb=f;
+  rtTriSet(bvAdd(b),ax,f,az,ax,ta,az,bx,f,bz,col[0],col[1],col[2]);rtTriSet(bvAdd(b),ax,ta,az,bx,tb,bz,bx,f,bz,col[0],col[1],col[2]);
+}
+static void rtTerrainTris(BVH*b){
+  bvClear(b);double pl[3],du[3];for(int k=0;k<3;k++){pl[k]=TEXA[TX_PLANK][k]/255;du[k]=TEXA[TX_DUCK][k]/255;}
+  for(int cz=0;cz<N;cz++)for(int cx=0;cx<N;cx++){
+    const int c=cz*N+cx,i=cz*NV+cx;const double X0=cx*CELL,X1=X0+CELL,Z0=cz*CELL,Z1=Z0+CELL;
+    if(ctype[c]==T_TRENCH){const double f=floorH[c];
+      rtTriSet(bvAdd(b),X0,f,Z0,X0,f,Z1,X1,f,Z1,du[0],du[1],du[2]);rtTriSet(bvAdd(b),X0,f,Z0,X1,f,Z1,X1,f,Z0,du[0],du[1],du[2]);
+      rtWallTris(b,cx-1,cz,X0,Z0,X0,Z1,hgt[i],hgt[i+NV],f,pl);rtWallTris(b,cx+1,cz,X1,Z0,X1,Z1,hgt[i+1],hgt[i+NV+1],f,pl);
+      rtWallTris(b,cx,cz-1,X0,Z0,X1,Z0,hgt[i],hgt[i+1],f,pl);rtWallTris(b,cx,cz+1,X0,Z1,X1,Z1,hgt[i+NV],hgt[i+NV+1],f,pl);continue;}
+    const double h00=hgt[i],h10=hgt[i+1],h01=hgt[i+NV],h11=hgt[i+NV+1];const double*A=TEXA[CTEX[ctype[c]]];const double tn=ctint[c]/255.0,r=A[0]*tn,g=A[1]*tn,bl=A[2]*tn;
+    if(((cx+cz)&1)==0){rtTriSet(bvAdd(b),X0,h00,Z0,X1,h11,Z1,X1,h10,Z0,r,g,bl);rtTriSet(bvAdd(b),X0,h00,Z0,X0,h01,Z1,X1,h11,Z1,r,g,bl);}
+    else{rtTriSet(bvAdd(b),X0,h00,Z0,X0,h01,Z1,X1,h10,Z0,r,g,bl);rtTriSet(bvAdd(b),X1,h10,Z0,X0,h01,Z1,X1,h11,Z1,r,g,bl);}
+  }
+}
+static void rtStaticTris(BVH*b){
+  bvClear(b);
+  for(int s=0;s<nStatics;s++){const Static*o=&statics[s];for(int t=0;t<o->n;t++){const float*P=o->P+t*9;const double*A=TEXA[o->T[t]];
+    rtTriSet(bvAdd(b),P[0],P[1],P[2],P[3],P[4],P[5],P[6],P[7],P[8],A[0]*o->C[t*3]/255,A[1]*o->C[t*3+1]/255,A[2]*o->C[t*3+2]/255);}}
+}
+static void rtPrepareScene(void){
+  if(rtStaticsBuilt!=nStatics){rtStaticTris(&bvS);bvBuild(&bvS);rtStaticsBuilt=nStatics;}
+  if(rtTerrainDirty){const int had=bvT.nd!=NULL,old=bvT.nt;
+    if(had){ /* regenerate in build order: the build permuted tris, so rebuild into a scratch list and scatter */
+      BVH tmp={0};rtTerrainTris(&tmp);
+      if(tmp.nt==old){for(int i=0;i<old;i++)bvT.t[i]=tmp.t[bvT.idx[i]];bvRefit(&bvT);}
+      else{free(bvT.t);bvT.t=tmp.t;bvT.nt=tmp.nt;bvT.cap=tmp.cap;tmp.t=NULL;bvBuild(&bvT);}
+      free(tmp.t);
+    }else{rtTerrainTris(&bvT);bvBuild(&bvT);}
+    rtTerrainDirty=0;}
+}
+/* ---- rays ---- */
+typedef struct{float o[3],d[3],id[3];float t;int hit;const BVH*hb;}Ray;
+static inline int boxHit(const BNode*n,const Ray*r,float tmax){
+  float t0=0,t1=tmax;
+  for(int k=0;k<3;k++){float a=(n->lo[k]-r->o[k])*r->id[k],b=(n->hi[k]-r->o[k])*r->id[k];if(a>b){float t=a;a=b;b=t;}if(a>t0)t0=a;if(b<t1)t1=b;if(t0>t1)return 0;}
+  return 1;
+}
+static inline float triHit(const RTri*t,const Ray*r){ /* Moller-Trumbore, two-sided */
+  const float*d=r->d,*e1=t->e1,*e2=t->e2;
+  const float px=d[1]*e2[2]-d[2]*e2[1],py=d[2]*e2[0]-d[0]*e2[2],pz=d[0]*e2[1]-d[1]*e2[0],det=e1[0]*px+e1[1]*py+e1[2]*pz;
+  if(det>-1e-9f&&det<1e-9f)return -1;
+  const float inv=1/det,sx=r->o[0]-t->a[0],sy=r->o[1]-t->a[1],sz=r->o[2]-t->a[2],u=(sx*px+sy*py+sz*pz)*inv;if(u<0||u>1)return -1;
+  const float qx=sy*e1[2]-sz*e1[1],qy=sz*e1[0]-sx*e1[2],qz=sx*e1[1]-sy*e1[0],v=(d[0]*qx+d[1]*qy+d[2]*qz)*inv;if(v<0||u+v>1)return -1;
+  return (e2[0]*qx+e2[1]*qy+e2[2]*qz)*inv;
+}
+static int bvTrace(const BVH*b,Ray*r,int any){
+  if(!b->nd||b->nt==0)return 0;
+  int st[64],sp=0,found=0;st[sp++]=0;
+  while(sp){const BNode*n=&b->nd[st[--sp]];if(!boxHit(n,r,r->t))continue;
+    if(n->cnt){for(int j=n->l;j<n->l+n->cnt;j++){const float t=triHit(&b->t[j],r);if(t>1e-4f&&t<r->t){r->t=t;r->hit=j;r->hb=b;found=1;if(any)return 1;}}}
+    else if(sp<62){ /* nearer child last so it pops first */
+      const int a=n->l,c=n->l+1;const int ax=fabsf(r->d[0])>fabsf(r->d[1])?(fabsf(r->d[0])>fabsf(r->d[2])?0:2):(fabsf(r->d[1])>fabsf(r->d[2])?1:2);
+      const float ca=b->nd[a].lo[ax]+b->nd[a].hi[ax],cc=b->nd[c].lo[ax]+b->nd[c].hi[ax];
+      if((ca<cc)==(r->d[ax]>0)){st[sp++]=c;st[sp++]=a;}else{st[sp++]=a;st[sp++]=c;}}}
+  return found;
+}
+static void rayInit(Ray*r,const float*o,const float*d,float tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=1/(fabsf(d[k])>1e-12f?d[k]:1e-12f);}r->t=tmax;r->hit=-1;r->hb=NULL;}
+/* dynamic occluders (drones, player), refreshed every frame, shadow rays only */
+#define RT_MAXOCC 96
+static float occ[RT_MAXOCC][4];static int nOcc=0;
+static int occHit(const float*o,const float*d,float tmax){
+  for(int i=0;i<nOcc;i++){const float lx=occ[i][0]-o[0],ly=occ[i][1]-o[1],lz=occ[i][2]-o[2],tc=lx*d[0]+ly*d[1]+lz*d[2];if(tc<0||tc>tmax+occ[i][3])continue;
+    const float d2=lx*lx+ly*ly+lz*lz-tc*tc;if(d2<occ[i][3]*occ[i][3])return 1;}
+  return 0;
+}
+static int shadowed(const float*o,const float*d,float tmax,int dyn){
+  if(dyn&&occHit(o,d,tmax))return 1;
+  Ray r;rayInit(&r,o,d,tmax);if(bvTrace(&bvT,&r,1))return 1;rayInit(&r,o,d,tmax);return bvTrace(&bvS,&r,1);
+}
+static int closest(const float*o,const float*d,float tmax,Ray*r){rayInit(r,o,d,tmax);bvTrace(&bvT,r,0);bvTrace(&bvS,r,0);return r->hit>=0;}
+static void skyRad(const float*d,float*o){
+  const double e=asin(clampd(d[1],-1,1)),a=atan2(d[0],d[2]);
+  const int u=(int)floor(a/TAU*SKW)&(SKW-1),r=clampi((int)floor((SKE1-e)/(SKE1-SKE0)*SKH),0,SKH-1);const uint32_t p=SKY[r*SKW+u];
+  double k=1.0/255;if(d[0]*LX+d[1]*LY+d[2]*LZ>0.965)k*=0.55; /* the sun disc is lit explicitly: keep it out of the bounce */
+  o[0]=(float)(((p>>16)&255)*k);o[1]=(float)(((p>>8)&255)*k);o[2]=(float)((p&255)*k);
+}
+static inline uint32_t rtRand(uint32_t*s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}
+static inline float rtF(uint32_t*s){return (rtRand(s)>>8)*(1.0f/16777216.0f);}
+static void onb(const float*n,float*t,float*b){ /* branchless orthonormal basis (Duff et al.) */
+  const float s=n[2]>=0?1.0f:-1.0f,a=-1/(s+n[2]),bb=n[0]*n[1]*a;
+  t[0]=1+s*n[0]*n[0]*a;t[1]=s*bb;t[2]=-s*n[0];b[0]=bb;b[1]=s+n[1]*n[1]*a;b[2]=-n[1];}
+/* lighting model, in units where 1.0 shows the texture at full brightness */
+static const float SUNC[3]={1.08f,1.0f,0.88f};
+#define RT_SKYK 0.62f
+#define RT_SUNR 0.035f   /* sun disc radius for soft shadow jitter */
+#define RT_AMBQ 0.22f    /* stands in for light beyond the first bounce */
+/* per-pixel buffers */
+static float*rtL=NULL,*rtLp=NULL,*rtZ=NULL,*rtZp=NULL,*rtNp=NULL,*rtOut=NULL;static uint8_t*rtCnt=NULL,*rtCntp=NULL,*rtFp=NULL;
+static int rtHistOK=0;static uint32_t rtFrame=0;
+static double PCX,PCY,PCZ,PM[9],PHW,PHH,PFOC;
+static void rtResize(void){
+  const size_t n=(size_t)W*H;
+  gAlb=realloc(gAlb,4*n);gEmi=realloc(gEmi,4*n);gNrm=realloc(gNrm,sizeof(float)*3*n);gFlg=realloc(gFlg,n);
+  rtL=realloc(rtL,sizeof(float)*3*n);rtLp=realloc(rtLp,sizeof(float)*3*n);rtOut=realloc(rtOut,sizeof(float)*3*n);rtZ=realloc(rtZ,sizeof(float)*n);rtZp=realloc(rtZp,sizeof(float)*n);
+  rtNp=realloc(rtNp,sizeof(float)*3*n);rtCnt=realloc(rtCnt,n);rtCntp=realloc(rtCntp,n);rtFp=realloc(rtFp,n);
+  memset(gFlg,0,n);memset(gEmi,0,4*n);rtHistOK=0;
+}
+static void rtTracePixel(int x,int y){
+  const int i=y*W+x;const uint8_t fl=gFlg[i];
+  float*Lo=rtL+i*3;
+  if(!(fl&1)){Lo[0]=Lo[1]=Lo[2]=1;rtZ[i]=0;rtCnt[i]=0;return;}
+  const double z=(fl&4?60.0:1.0)/zb[i];rtZ[i]=(float)z;
+  const double xc=(x+0.5-HW)*z/FOC,yc=(HH-(y+0.5))*z/FOC;
+  const double px=M00*xc+M10*yc+M20*z+CX,py=M11*yc+M21*z+CY,pz=M02*xc+M12*yc+M22*z+CZ;
+  const float*nr=gNrm+i*3;const float eps=(float)(0.02+z*0.0015);
+  const float o[3]={(float)px+nr[0]*eps,(float)py+nr[1]*eps,(float)pz+nr[2]*eps};
+  uint32_t rs=(uint32_t)i*2654435761u^(rtFrame*0x9E3779B9u)^0x68bc21ebu;if(!rs)rs=1;rtRand(&rs);
+  float t1[3],b1[3];
+  /* direct sun, jittered over the disc */
+  float L[3]={0,0,0};
+  {float st[3],sb[3];const float ld[3]={(float)LX,(float)LY,(float)LZ};onb(ld,st,sb);
+    const float r=RT_SUNR*sqrtf(rtF(&rs)),a=(float)TAU*rtF(&rs),cu=r*cosf(a),cv=r*sinf(a);
+    float d[3]={ld[0]+st[0]*cu+sb[0]*cv,ld[1]+st[1]*cu+sb[1]*cv,ld[2]+st[2]*cu+sb[2]*cv};const float dl=1/sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);d[0]*=dl;d[1]*=dl;d[2]*=dl;
+    const float ndl=nr[0]*d[0]+nr[1]*d[1]+nr[2]*d[2];
+    if(ndl>0&&!shadowed(o,d,90,!(fl&4)))for(int k=0;k<3;k++)L[k]+=SUNC[k]*ndl;}
+  /* one diffuse bounce: cosine-weighted, so the estimator is just the incoming radiance */
+  {onb(nr,t1,b1);const float r1=rtF(&rs),r2=rtF(&rs),rr_=sqrtf(r1),a=(float)TAU*r2,u=rr_*cosf(a),v=rr_*sinf(a),w=sqrtf(fmaxf(0,1-r1));
+    const float d[3]={t1[0]*u+b1[0]*v+nr[0]*w,t1[1]*u+b1[1]*v+nr[1]*w,t1[2]*u+b1[2]*v+nr[2]*w};
+    Ray r;
+    if(!closest(o,d,36,&r)){float s[3];skyRad(d,s);for(int k=0;k<3;k++)L[k]+=s[k]*RT_SKYK;}
+    else{const RTri*h=&r.hb->t[r.hit];float hn[3]={h->n[0],h->n[1],h->n[2]};if(hn[0]*d[0]+hn[1]*d[1]+hn[2]*d[2]>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
+      const float q[3]={o[0]+d[0]*r.t+hn[0]*0.02f,o[1]+d[1]*r.t+hn[1]*0.02f,o[2]+d[2]*r.t+hn[2]*0.02f},ld[3]={(float)LX,(float)LY,(float)LZ};
+      const float ndl=hn[0]*ld[0]+hn[1]*ld[1]+hn[2]*ld[2];const float vis=(ndl>0&&!shadowed(q,ld,60,0))?ndl:0;
+      for(int k=0;k<3;k++)L[k]+=h->c[k]*(SUNC[k]*vis+RT_AMBQ);}
+  }
+  /* temporal accumulation: reproject into last frame and blend with its history */
+  int cnt=0;
+  if(rtHistOK){int j=-1;double pzc=z;
+    if(fl&4)j=i; /* the viewmodel rides with the camera */
+    else{const double dx=px-PCX,dy=py-PCY,dz=pz-PCZ,qx=PM[0]*dx+PM[2]*dz,qy=PM[3]*dx+PM[4]*dy+PM[5]*dz,qz=PM[6]*dx+PM[7]*dy+PM[8]*dz;
+      if(qz>NEAR){const int sx=(int)floor(PHW+qx*PFOC/qz),sy=(int)floor(PHH-qy*PFOC/qz);if(sx>=0&&sy>=0&&sx<W&&sy<H){j=sy*W+sx;pzc=qz;}}}
+    if(j>=0&&(rtFp[j]&5)==(fl&5)&&fabs(rtZp[j]-pzc)<0.04*pzc+0.05&&rtNp[j*3]*nr[0]+rtNp[j*3+1]*nr[1]+rtNp[j*3+2]*nr[2]>0.85){
+      cnt=rtCntp[j];const float a=1.0f/(cnt+1);const float*h=rtLp+j*3;for(int k=0;k<3;k++)L[k]=h[k]+(L[k]-h[k])*a;}}
+  rtCnt[i]=(uint8_t)(cnt<15?cnt+1:15);
+  Lo[0]=L[0];Lo[1]=L[1];Lo[2]=L[2];
+}
+static inline int tone(float x){ /* extended Reinhard, white at 2.2 */
+  x*=1.18f;x=x*(1+x/4.84f)/(1+x);return x>=1?255:x<=0?0:(int)(x*255+0.5f);}
+static void rtShadePixel(int x,int y){
+  const int i=y*W+x;const uint8_t fl=gFlg[i];uint32_t c;
+  if(!fl)c=pix[i];
+  else{const uint32_t a=gAlb[i];double r=(a>>16)&255,g=(a>>8)&255,b=a&255;
+    if(fl&1){ /* edge-aware 3x3 over the accumulated light: less blur where history is long */
+      const float*n0=gNrm+i*3;const float z0=rtZ[i];float sw=1+rtCnt[i]*0.5f,s[3];for(int k=0;k<3;k++)s[k]=rtL[i*3+k]*sw;
+      for(int oy=-1;oy<=1;oy++)for(int ox=-1;ox<=1;ox++){if(!ox&&!oy)continue;const int X=x+ox,Y=y+oy;if(X<0||Y<0||X>=W||Y>=H)continue;const int j=Y*W+X;
+        if((gFlg[j]&5)!=(fl&5)||fabsf(rtZ[j]-z0)>0.03f*z0+0.03f)continue;
+        const float*nj=gNrm+j*3;const float nd=n0[0]*nj[0]+n0[1]*nj[1]+n0[2]*nj[2];if(nd<0.9f)continue;
+        const float w=(ox&&oy)?0.5f:1;for(int k=0;k<3;k++)s[k]+=rtL[j*3+k]*w;sw+=w;}
+      r=tone((float)(r/255*s[0]/sw));g=tone((float)(g/255*s[1]/sw));b=tone((float)(b/255*s[2]/sw));}
+    if(!(fl&4)){const double z=(fl&1)?rtZ[i]:1.0/zb[i],f=clampd((z-FOG0)*FOGK,0,1);r+=(FOGC[0]-r)*f;g+=(FOGC[1]-g)*f;b+=(FOGC[2]-b)*f;}
+    c=PACK(r,g,b);}
+  const uint32_t e=gEmi[i];
+  if(e){int r=(int)((c>>16)&255)+(int)((e>>16)&255),g=(int)((c>>8)&255)+(int)((e>>8)&255),b=(int)(c&255)+(int)(e&255);
+    if(r>255)r=255;
+    if(g>255)g=255;
+    if(b>255)b=255;
+    c=PACK(r,g,b);}
+  pix[i]=c;
+}
+/* ---- threads: rows interleaved across workers ---- */
+static int rtNT=1;
+typedef struct{int k,pass;}RtJob;
+static void*rtWorker(void*p){const RtJob*j=p;for(int y=j->k;y<H;y+=rtNT)for(int x=0;x<W;x++){if(j->pass==0)rtTracePixel(x,y);else rtShadePixel(x,y);}return NULL;}
+static void rtRun(int pass){
+  pthread_t th[32];RtJob jb[32];
+  for(int k=1;k<rtNT;k++){jb[k]=(RtJob){k,pass};if(pthread_create(&th[k],NULL,rtWorker,&jb[k])){jb[k].k=-1;}}
+  jb[0]=(RtJob){0,pass};rtWorker(&jb[0]);
+  for(int k=1;k<rtNT;k++){if(jb[k].k<0){RtJob q={k,pass};rtWorker(&q);}else pthread_join(th[k],NULL);}
+}
+static void rtResolve(void){
+  if(rtNT<=1){const long n=sysconf(_SC_NPROCESSORS_ONLN);rtNT=(int)clampd(n>0?(double)n:1,1,32);}
+  rtPrepareScene();
+  nOcc=0;
+  for(int i=0;i<nDrones&&nOcc<RT_MAXOCC;i++){const Drone*d=&drones[i];occ[nOcc][0]=(float)d->x;occ[nOcc][1]=(float)d->y;occ[nOcc][2]=(float)d->z;occ[nOcc][3]=(float)(d->cfg->rad*d->cfg->scale*0.55);nOcc++;}
+  if(gstate!=GS_MENU){const double bh[3]={0.45,0.95,1.38},br[3]={0.2,0.24,0.17},k=PL.alive?1-PL.ch*0.35:0.3;
+    for(int s=0;s<3&&nOcc<RT_MAXOCC;s++){occ[nOcc][0]=(float)PL.x;occ[nOcc][1]=(float)(PL.y+bh[s]*k);occ[nOcc][2]=(float)PL.z;occ[nOcc][3]=(float)br[s];nOcc++;}}
+  rtFrame++;
+  rtRun(0);rtRun(1);
+  /* this frame becomes the history */
+  float*t=rtLp;rtLp=rtL;rtL=t;t=rtZp;rtZp=rtZ;rtZ=t;uint8_t*u=rtCntp;rtCntp=rtCnt;rtCnt=u;
+  memcpy(rtFp,gFlg,(size_t)W*H);memcpy(rtNp,gNrm,sizeof(float)*3*(size_t)W*H);
+  PCX=CX;PCY=CY;PCZ=CZ;PM[0]=M00;PM[1]=0;PM[2]=M02;PM[3]=M10;PM[4]=M11;PM[5]=M12;PM[6]=M20;PM[7]=M21;PM[8]=M22;PHW=HW;PHH=HH;PFOC=FOC;rtHistOK=1;
+}
+
 static void render3D(void){
   double cx,cy,cz,yaw,pit;
   if(gstate==GS_MENU){const double a=menuT*0.045;cx=96+sin(a)*46;cz=96+cos(a)*46;cy=terrainH(cx,cz)+17;yaw=atan2(96-cx,96-cz);pit=-0.26;}
@@ -1892,6 +2164,7 @@ static void render3D(void){
   }
   if(gstate!=GS_MENU&&!thirdPerson&&PL.alive)drawViewModel();
   if(MODE==4)drawFlare();
+  if(MODE==RTM)rtResolve();
 }
 
 /* =====================================================================
@@ -2406,14 +2679,14 @@ static void drawHUD(void){
   /* toasts */
   for(int i=0;i<nToasts;i++){gAlpha=mind(1,toasts[i].t/0.4);txt(toasts[i].s,w/2,h*0.64+i*24*s,toasts[i].c,17*s,AL_CENTER);gAlpha=1;}
   if(gameT<14&&PL.inTrench)txt("In a trench: SPACE against the wall to climb out",w/2,h*0.78,HEX(0xe8e4d2),14*s,AL_CENTER);
-  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-5] renderer  [ ] res  V cam  M mute",MODES[MODE],W,H,fps,triCount);
+  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-6] renderer  [ ] res  V cam  M mute",MODES[MODE],W,H,fps,triCount);
   txt(b,w/2,h-8*s,RGBA(230,226,200,.5),11*s,AL_CENTER);
 }
 
 /* ---------------- menu / pause / death card (the HTML overlay) ---------------- */
 enum{OV_MENU,OV_PAUSE,OV_DEAD};
 static int ovVisible=1,ovKind=OV_MENU;
-enum{B_MODE0,B_MODE1,B_MODE2,B_MODE3,B_MODE4,B_RESM,B_RESP,B_GO,B_COUNT};
+enum{B_MODE0,B_MODE1,B_MODE2,B_MODE3,B_MODE4,B_MODE5,B_RESM,B_RESP,B_GO,B_COUNT};
 static struct{double x,y,w,h;int on;}btn[B_COUNT];
 static int mouseX=-1,mouseY=-1;
 static int btnHover(int i){return btn[i].on&&mouseX>=btn[i].x&&mouseX<btn[i].x+btn[i].w&&mouseY>=btn[i].y&&mouseY<btn[i].y+btn[i].h;}
@@ -2465,11 +2738,11 @@ static double menuLayout(double m,int draw){
     y+=8*m;
   }
   /* renderer row */
-  {const double fs=13*m,bh=40*m,gap=6*m;const char*lab[5]={"1 VIRTUA","2 QUAKE","3 PSX","4 VECTOR","5 LUSH"};double tw=textW("Renderer",fs,0)+6*m;
-    for(int i=0;i<5;i++)tw+=gap+buttonW(lab[i],fs,11,m);
+  {const double fs=13*m,bh=40*m,gap=6*m;const char*lab[NMODES]={"1 VIRTUA","2 QUAKE","3 PSX","4 VECTOR","5 LUSH","6 RAYTRACE"};double tw=textW("Renderer",fs,0)+6*m;
+    for(int i=0;i<NMODES;i++)tw+=gap+buttonW(lab[i],fs,11,m);
     double x=cx-tw/2;
     if(draw){textBold=0;drawText("Renderer",x,by+y+bh/2+fs*0.32,HEX(0x8f9a7a),fs,0);textBold=1;}x+=textW("Renderer",fs,0)+6*m;
-    for(int i=0;i<5;i++){x+=gap;const double bw=buttonW(lab[i],fs,11,m);if(draw)drawButton(B_MODE0+i,x,by+y,bw,bh,lab[i],fs,MODE==i,m);else{btn[B_MODE0+i].on=0;}x+=bw;}
+    for(int i=0;i<NMODES;i++){x+=gap;const double bw=buttonW(lab[i],fs,11,m);if(draw)drawButton(B_MODE0+i,x,by+y,bw,bh,lab[i],fs,MODE==i,m);else{btn[B_MODE0+i].on=0;}x+=bw;}
     y+=bh+8*m;}
   /* resolution row */
   {const double fs=13*m,bh=40*m,gap=6*m,mb=buttonW("\xe2\x88\x92",fs,11,m),spanW=96*m;snprintf(b,sizeof b,"%d\xc3\x97%d",W,H);
@@ -2487,7 +2760,7 @@ static double menuLayout(double m,int draw){
   y+=10*m;
   {const double fs=12.5*m,lh=fs*1.75;
     y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
-    y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "5* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "6* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
   y+=10*m;
   {const double fs=13*m,lh=fs*1.6;
@@ -2591,7 +2864,7 @@ static void toggleFullscreen(void){
 }
 
 /* ---- game-side UI actions ---- */
-static void setMode(int m){MODE=m;char b[48];snprintf(b,sizeof b,"%s RENDERER",MODES[m]);toast(b,0xff9fd8ff,1.4);}
+static void setMode(int m){MODE=m;rtHistOK=0;char b[48];snprintf(b,sizeof b,"%s RENDERER",MODES[m]);toast(b,0xff9fd8ff,1.4);}
 static void changeRes(int d){resIdx=clampi(resIdx+d,0,(int)(sizeof RES/sizeof RES[0])-1);setRes();rebuildUpscale();char b[48];snprintf(b,sizeof b,"RESOLUTION %d\xc3\x97%d",W,H);toast(b,0xff9fd8ff,1.2);}
 static void showOverlay(int kind){ovKind=kind;ovVisible=1;}
 static void hideOverlay(void){ovVisible=0;for(int i=0;i<B_COUNT;i++)btn[i].on=0;}
@@ -2605,7 +2878,7 @@ static void goAction(void){
 static void clickMenu(int x,int y){
   mouseX=x;mouseY=y;
   for(int i=0;i<B_COUNT;i++)if(btnHover(i)){
-    if(i<=B_MODE4)setMode(i-B_MODE0);else if(i==B_RESM)changeRes(-1);else if(i==B_RESP)changeRes(1);else if(i==B_GO)goAction();
+    if(i<=B_MODE5)setMode(i-B_MODE0);else if(i==B_RESM)changeRes(-1);else if(i==B_RESP)changeRes(1);else if(i==B_GO)goAction();
     return;}
 }
 static int ctrlDown=0;
@@ -2618,7 +2891,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
   if(!down)return;
   if(ctrlDown&&ks=='q'){running=0;return;}
   switch(ks){
-    case '1':case '2':case '3':case '4':case '5':setMode((int)(ks-'1'));break;
+    case '1':case '2':case '3':case '4':case '5':case '6':setMode((int)(ks-'1'));break;
     case '[':changeRes(-1);break;case ']':changeRes(1);break;
     case 'v':if(!rep)thirdPerson=!thirdPerson;break;
     case 'm':if(!rep)toggleMute();break;
@@ -2742,14 +3015,14 @@ static void update(double dt){
 }
 static double nowS(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec*1e-9;}
 static void usage(void){
-  puts("usage: badaboom [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800] [--renderer 1-5] [--fps N (0 = uncapped)]");
+  puts("usage: badaboom [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800] [--renderer 1-6] [--fps N (0 = uncapped)]");
 }
 int main(int argc,char**argv){
   for(int i=1;i<argc;i++){
     if(!strcmp(argv[i],"--fullscreen")||!strcmp(argv[i],"-f"))wantFullscreen=1;
     else if(!strcmp(argv[i],"--size")&&i+1<argc){int w,h;if(sscanf(argv[++i],"%dx%d",&w,&h)==2&&w>=160&&h>=120){CW=w;CH=h;}}
     else if(!strcmp(argv[i],"--res")&&i+1<argc){const int v=atoi(argv[++i]);for(int k=0;k<(int)(sizeof RES/sizeof RES[0]);k++)if(RES[k]==v)resIdx=k;}
-    else if(!strcmp(argv[i],"--renderer")&&i+1<argc){MODE=clampi(atoi(argv[++i])-1,0,4);}
+    else if(!strcmp(argv[i],"--renderer")&&i+1<argc){MODE=clampi(atoi(argv[++i])-1,0,NMODES-1);}
     else if(!strcmp(argv[i],"--fps")&&i+1<argc){fpsCap=atof(argv[++i]);}
     else{usage();return strcmp(argv[i],"--help")&&strcmp(argv[i],"-h")?2:0;}
   }
