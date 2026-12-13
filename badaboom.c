@@ -16,8 +16,13 @@
  *
  * Controls are the browser version's: WASD move, mouse look, Shift sprint,
  * Space jump / climb out, C crouch, click or F shotgun, R reload, V 1st/3rd
- * person, 1-6 renderer (5 = LUSH, 6 = RAYTRACE), [ ] resolution, M mute, Esc or P pause. Native extras:
+ * person, 1-6 renderer (5 = LUSH, 6 = RAYTRACE), [ ] resolution, M mute, Esc pause. Native extras:
  * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
+ *
+ * P switches to PEACE: the drones fly home and overgrown dachas appear across the
+ * steppe, with fruit trees, berry bushes, vegetable beds, bees, hens, a cat, wells
+ * and samovars, and off-duty soldiers gardening. F or click picks, waters, talks,
+ * sits; R eats from your basket; gardeners trade honey for what they ask for.
  *
  * Getting droned is not the end: you wake up as a racer deep inside Ceres and have
  * 66 seconds to fly the lava tubes out before the core blows (A/D or arrows steer,
@@ -546,6 +551,8 @@ static float hgt[NV*NV],hgt0[NV*NV],ctint[N*N],floorH[N*N],roofH[N*N];
 static uint8_t ctype[N*N],ctype0[N*N],covered[N*N];
 typedef struct{float*P,*UV,*C,*Lt,*J;uint8_t*T,*E,*D;int n,tree;double cx,cy,cz,r;}Static;
 static Static*statics=NULL;static int nStatics=0,capStatics=0;
+static Static*PSTv=NULL;static int nPST=0,capPST=0;   /* PEACE mode: dachas and gardens */
+static int peace=0,pSit=0;
 typedef struct{double x,z,r,y0,y1;}Canopy;
 static Canopy canopies[1024];static int nCanopies=0;
 typedef struct{char n[40];double x,z;}Poi;
@@ -574,7 +581,7 @@ static double surfaceH(double x,double z){const int c=cellAt(x,z);if(c>=0&&ctype
 /* ---- colliders (circles + oriented boxes, extruded from ground to 'top') ---- */
 #define CG 8
 #define CGN (WORLD/CG+1)
-typedef struct{int k;double x,z,hx,hz,c,s,r,top;}Coll;
+typedef struct{int k,pc;double x,z,hx,hz,c,s,r,top;}Coll;   /* pc: only solid in PEACE mode */
 static Coll*cols=NULL;static int nCols=0,capCols=0;
 typedef struct{int*v;int n,cap;}IList;
 static IList cgrid[CGN*CGN];
@@ -589,7 +596,7 @@ static const IList EMPTYL={0};
 static const IList*colsNear(double x,double z){const int gx=(int)floor(x/CG),gz=(int)floor(z/CG);if(gx<0||gz<0||gx>=CGN||gz>=CGN)return &EMPTYL;return &cgrid[gz*CGN+gx];}
 static void addBoxCol(double x,double z,double hx,double hz,double yaw,double top){addCol((Coll){.k=1,.x=x,.z=z,.hx=hx,.hz=hz,.c=cos(yaw),.s=sin(yaw),.top=top});}
 static void addCircCol(double x,double z,double r,double top){addCol((Coll){.k=0,.x=x,.z=z,.r=r,.top=top});}
-static int insideCol(const Coll*k,double x,double z,double pad){const double dx=x-k->x,dz=z-k->z;if(k->k==0)return dx*dx+dz*dz<(k->r+pad)*(k->r+pad);
+static int insideCol(const Coll*k,double x,double z,double pad){if(k->pc&&!peace)return 0;const double dx=x-k->x,dz=z-k->z;if(k->k==0)return dx*dx+dz*dz<(k->r+pad)*(k->r+pad);
   const double lx=k->c*dx-k->s*dz,lz=k->s*dx+k->c*dz;return fabs(lx)<k->hx+pad&&fabs(lz)<k->hz+pad;}
 static int solidAt(double x,double y,double z){
   const int c=cellAt(x,z);
@@ -897,6 +904,7 @@ static void groundRing(double x,double z,double r0,double r1,int seg,double lift
 
 /* ---------------- dynamic meshes ---------------- */
 static void buildEscapeMeshes(void);
+static void peaceMeshes(void);
 static Mesh M_UNIT,M_ICO,M_OCTA,M_DISC,M_DROP,M_HEAVY,M_FPV,M_VOG,M_BOMB,M_GUN,M_PUMP,M_FLASH,M_GUN3,M_CRATE;
 static double ROT[3][6][4];static int nROT[3];
 static void buildMeshes(void){
@@ -951,7 +959,7 @@ static void buildMeshes(void){
   mbInit(&b,32);mbQuad(&b,V(-.07,-.07,0),V(.07,-.07,0),V(.07,.07,0),V(-.07,.07,0),TX_FLAT,W1,NULL,1);mbQuad(&b,V(0,-.06,-.02),V(0,-.06,.16),V(0,.06,.16),V(0,.06,-.02),TX_FLAT,W1,NULL,1);
   mbQuad(&b,V(-.06,0,-.02),V(.06,0,-.02),V(.06,0,.16),V(-.06,0,.16),TX_FLAT,W1,NULL,1);M_FLASH=mbMesh(&b);
   mbInit(&b,64);mbBox(&b,-.024,-.04,-.14,.024,.022,.09,TX_DRONE,CL(.75,.75,.78),NULL);mbBox(&b,-.013,0,.09,.013,.024,.56,TX_DRONE,CL(.55,.55,.6),NULL);
-  mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);M_GUN3=mbMesh(&b);buildEscapeMeshes();
+  mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);M_GUN3=mbMesh(&b);peaceMeshes();buildEscapeMeshes();
 }
 
 /* =====================================================================
@@ -971,6 +979,13 @@ static void sndCheckpoint(void);
 static void stopVoice(int v);
 static void saveBest(void);
 static void releaseMouse(void);
+static void peaceUse(void);
+static int peaceCanRepeat(void);
+static void peaceEat(void);
+static void togglePeace(void);
+static void updatePeace(double dt);
+static void drawPeace(void);
+static void peaceReset(void);
 
 enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_SPACE,KC_COUNT};
 static int K[KC_COUNT];
@@ -1056,6 +1071,8 @@ static void updateConceal(void){
 }
 static void updatePlayer(double dt){
   if(!PL.alive)return;
+  if(pSit){if(K[KC_W]||K[KC_A]||K[KC_S]||K[KC_D]||K[KC_UP]||K[KC_DOWN]||PL.jumpBuf>0){pSit=0;PL.crouch=0;PL.jumpBuf=0;}
+    else{PL.vx=PL.vz=0;PL.ch+=(1-PL.ch)*mind(1,dt*10);PL.bobAmt=0;return;}}
   PL.yaw+=(((K[KC_RIGHT]||K[KC_E])?1:0)-((K[KC_LEFT]||K[KC_Q])?1:0))*2.2*dt;
   double fw=((K[KC_W]||K[KC_UP])?1:0)-((K[KC_S]||K[KC_DOWN])?1:0),st=(K[KC_D]?1:0)-(K[KC_A]?1:0);
   double il=hyp2(fw,st);if(il>1){fw/=il;st/=il;il=1;}
@@ -1119,6 +1136,8 @@ static void weapon(double dt){
   PL.fireCD=maxd(0,PL.fireCD-dt);PL.kick=maxd(0,PL.kick-dt*5);PL.flash=maxd(0,PL.flash-dt);PL.shotT+=dt;
   if(PL.reload>0){PL.reload-=dt;if(PL.reload<=0){if(PL.reserve>0&&PL.ammo<6){PL.ammo++;PL.reserve--;sndNoise(0,0.05,FT_BP,2300,4,0.12,0.2,0);}PL.reload=(PL.ammo<6&&PL.reserve>0)?0.5:0;}}
   const int want=fireReq||mouseHeld||K[KC_F];fireReq=0;
+  if(peace){static int held=0;static double again=0;again-=dt;  /* holding F keeps picking */
+    if(want&&PL.alive&&(!held||(again<=0&&peaceCanRepeat()))){peaceUse();again=0.28;}held=want;return;}
   if(want&&PL.alive)tryFire();
   if(PL.ammo==0&&PL.reserve>0&&PL.reload<=0&&PL.fireCD<=0)startReload();
 }
@@ -1146,7 +1165,7 @@ static Drone*spawnDrone(int type,int given,double x,double z){
   d->yaw=rnd(0,TAU);d->searchA=rnd(0,TAU);d->voice=-1;d->battery=28;d->M=I3;
   newErr(d);return d;
 }
-static int canSee(const Drone*d){if(gstate!=GS_PLAY||!PL.alive||PL.hidden)return 0;const double dx=d->x-PL.x,dz=d->z-PL.z;return dx*dx+dz*dz<PL.detect*PL.detect;}
+static int canSee(const Drone*d){if(peace||gstate!=GS_PLAY||!PL.alive||PL.hidden)return 0;const double dx=d->x-PL.x,dz=d->z-PL.z;return dx*dx+dz*dz<PL.detect*PL.detect;}
 static void steer(Drone*d,double tx,double ty,double tz,double max,double acc,double dt){
   const double dx=tx-d->x,dy=ty-d->y,dz=tz-d->z,dist=hyp3(dx,dy,dz);double vx=0,vy=0,vz=0;
   if(dist>0.01){const double s=mind(max,dist*1.2)/dist;vx=dx*s;vy=dy*s;vz=dz*s;}
@@ -1207,7 +1226,10 @@ static void fallUpdate(Drone*d,double dt){
 static void updateDrones(double dt){
   for(int i=0;i<nDrones;i++){
     Drone*d=&drones[i];if(d->dead)continue;
-    if(d->state==DS_FALL)fallUpdate(d,dt);else if(d->type==DT_FPV)updFPV(d,dt);else updDropper(d,dt);
+    if(d->state==DS_FALL)fallUpdate(d,dt);
+    else if(peace){const double ax=d->x-PL.x,az=d->z-PL.z;double l=hyp2(ax,az);if(l<0.01)l=1;d->state=d->type==DT_FPV?DS_APPROACH:DS_LEAVE;d->aimT=0;
+      steer(d,d->x+ax/l*40,terrainH(d->x,d->z)+d->alt+18,d->z+az/l*40,d->type==DT_FPV?20:14,12,dt);if(l>140)d->dead=1;}
+    else if(d->type==DT_FPV)updFPV(d,dt);else updDropper(d,dt);
     if(d->dead)continue;
     d->x+=d->vx*dt;d->y+=d->vy*dt;d->z+=d->vz*dt;
     const double hs=hyp2(d->vx,d->vz);
@@ -1297,6 +1319,7 @@ static void resetGame(void){
   PL.x=spawnX;PL.z=spawnZ;PL.hp=100;PL.stam=100;PL.grounded=1;PL.alive=1;PL.ammo=6;PL.reserve=24;PL.shotT=9;PL.ledgeTop=-1e9;PL.ledgeT=-9;PL.ledgeDir[1]=1;PL.ccT=-9;PL.detect=64;
   PL.y=groundAt(PL.x,PL.z,-1e9);PL.ecam=PL.y+1.62;
   gameT=0;score=0;wave=1;kills=0;cps=0;spawnT=5;fpvT=16;lastPoi=-1;shake=0;flashT=0;
+  peaceReset();
   nextObjective();
 }
 
@@ -1523,7 +1546,7 @@ static void drawSoldier(void){
     if(side<0)part3(sh,0,-0.08,0,0.13,0.06,0.13,TX_FLAT,T5);
     const M34 el=mMul(sh,mC(2,mT(0,-0.3,0),mRX(-0.5)));part3(el,0,-0.13,0,0.1,0.27,0.1,TX_CAMO,Wt);
   }
-  drawMesh(&M_GUN3,mMul(torso,mC(2,mT(0.08,0.42,0.32),mRX(-PL.pitch*0.7))));
+  if(!peace)drawMesh(&M_GUN3,mMul(torso,mC(2,mT(0.08,0.42,0.32),mRX(-PL.pitch*0.7))));
 }
 static void drawViewModel(void){
   const double bx=sin(PL.bob)*0.012*PL.bobAmt,by=-fabs(cos(PL.bob))*0.012*PL.bobAmt,rl=PL.reload>0?1:0;
@@ -1560,6 +1583,7 @@ static void drawDynamic(void){
       case 7:{static const double t[3]={0.85,0.12,0.08};drawMeshO(&M_UNIT,mC(4,mT(p->x,p->y,p->z),mRY(p->rot),mRX(p->rot*0.6),mS(0.035,0.035,0.07)),DO(.tint=t));break;}
     }
   }
+  if(peace)drawPeace();
   if(thirdPerson&&gstate!=GS_MENU)drawSoldier();
 }
 static void drawBlended(void){
@@ -2015,9 +2039,10 @@ static void rtStaticList(BVH*b,const Static*list,int nList){
     for(int t=0;t<o->n;t++){const float*P=o->P+t*9;const double*A=LUSHC[o->T[t]],j=o->J[t]/255.0;
     rtTriSet(bvAdd(b),P[0],P[1],P[2],P[3],P[4],P[5],P[6],P[7],P[8],A[0]*o->C[t*3]*j,A[1]*o->C[t*3+1]*j,A[2]*o->C[t*3+2]*j);}}
 }
-static void rtStaticTris(BVH*b){bvClear(b);rtStaticList(b,statics,nStatics);rtStaticList(b,LSTv,nLST);}
+static void rtStaticTris(BVH*b){bvClear(b);rtStaticList(b,statics,nStatics);rtStaticList(b,LSTv,nLST);if(peace)rtStaticList(b,PSTv,nPST);}
 static void rtPrepareScene(void){
-  if(rtStaticsBuilt!=nStatics*4096+nLST){rtStaticTris(&bvS);bvBuild(&bvS);rtStaticsBuilt=nStatics*4096+nLST;}
+  const int key=nStatics*4096+nLST+(peace?(nPST+1)*7919:0);
+  if(rtStaticsBuilt!=key){rtStaticTris(&bvS);bvBuild(&bvS);rtStaticsBuilt=key;}
   if(rtTerrainDirty){const int had=bvT.nd!=NULL,old=bvT.nt;
     if(had){ /* regenerate in build order: the build permuted tris, so rebuild into a scratch list and scatter */
       BVH tmp={0};rtTerrainTris(&tmp);
@@ -2595,6 +2620,641 @@ static void buildEscapeMeshes(void){
   M_CERES=mbMesh(&b);mbFree(&b);
 }
 
+/* =====================================================================
+ *  PEACE mode (P). The drones fly home and the dachas come back:
+ *  overgrown summer gardens with fruit trees, berry bushes and vegetable
+ *  beds, off-duty guys from the brigade gardening, bees, hens, a cat, a
+ *  crane well and a samovar. Click or F uses things, R eats from the
+ *  basket. All of it is native-only and kept in its own lists (built on
+ *  first use with its own seed), so the war world is untouched.
+ * ===================================================================== */
+enum{IT_APPLE,IT_PEAR,IT_CHERRY,IT_PLUM,IT_APRICOT,IT_RASPB,IT_CURRANT,IT_GOOSEB,IT_STRAWB,IT_TOMATO,IT_CUKE,IT_CABBAGE,IT_CARROT,IT_BEET,
+  IT_POTATO,IT_PUMPKIN,IT_PEPPER,IT_CORN,IT_MELON,IT_SEEDS,IT_HONEY,IT_EGG,IT_COUNT};
+typedef struct{const char*one,*many,*dish;double c[3],g[3],sz,ay;int food;}ItemDef;
+static const ItemDef ITM[IT_COUNT]={
+  {"APPLE","APPLES","a charlotka",{0.86,0.16,0.10},{0.55,0.75,0.25},0.085,1,8},
+  {"PEAR","PEARS","compote",{0.88,0.82,0.30},{0.50,0.70,0.25},0.08,1.3,8},
+  {"CHERRY","CHERRIES","varenyky",{0.62,0.04,0.08},{0.60,0.75,0.30},0.04,1,3},
+  {"PLUM","PLUMS","povydlo",{0.38,0.14,0.48},{0.50,0.65,0.30},0.06,1.15,5},
+  {"APRICOT","APRICOTS","apricot jam",{0.98,0.58,0.16},{0.60,0.75,0.30},0.06,1,5},
+  {"RASPBERRY","RASPBERRIES","raspberry jam",{0.88,0.16,0.30},{0.70,0.80,0.50},0.04,1.2,2},
+  {"CURRANT","CURRANTS","kysil",{0.16,0.08,0.22},{0.50,0.70,0.30},0.035,1,2},
+  {"GOOSEBERRY","GOOSEBERRIES","gooseberry jam",{0.66,0.82,0.32},{0.50,0.70,0.30},0.04,1.1,2},
+  {"STRAWBERRY","STRAWBERRIES","varenyky",{0.95,0.12,0.14},{0.85,0.90,0.70},0.05,1.2,3},
+  {"TOMATO","TOMATOES","a summer salad",{0.92,0.18,0.10},{0.40,0.70,0.25},0.08,0.9,6},
+  {"CUCUMBER","CUCUMBERS","pickles",{0.22,0.52,0.16},{0.50,0.80,0.30},0.05,2.6,5},
+  {"CABBAGE","CABBAGES","holubtsi",{0.72,0.90,0.54},{0.45,0.70,0.35},0.22,0.9,10},
+  {"CARROT","CARROTS","borshch",{0.98,0.48,0.08},{0.55,0.60,0.20},0.05,1,5},
+  {"BEET","BEETS","borshch",{0.52,0.06,0.20},{0.50,0.30,0.30},0.07,1,6},
+  {"POTATO","POTATOES","deruny",{0.80,0.64,0.42},{0.60,0.55,0.40},0.07,0.8,8},
+  {"PUMPKIN","PUMPKINS","pumpkin porridge",{0.98,0.52,0.08},{0.35,0.60,0.20},0.3,0.72,14},
+  {"PEPPER","PEPPERS","stuffed peppers",{0.96,0.80,0.10},{0.30,0.60,0.20},0.06,1.4,5},
+  {"CORN COB","CORN COBS","grilled corn",{0.98,0.86,0.32},{0.55,0.75,0.35},0.05,3,8},
+  {"WATERMELON","WATERMELONS","a picnic",{0.18,0.50,0.16},{0.30,0.60,0.20},0.26,0.85,14},
+  {"SUNFLOWER","SUNFLOWERS","seeds for the winter",{0.98,0.78,0.10},{0.50,0.70,0.20},0.3,1,4},
+  {"HONEY JAR","HONEY JARS","medivnyk",{0.95,0.66,0.12},{0.95,0.66,0.12},0.08,1,12},
+  {"EGG","EGGS","syrnyky",{0.96,0.92,0.82},{0.96,0.92,0.82},0.04,1.3,6},
+};
+enum{PK_TREE,PK_BUSH,PK_BED,PK_HIVE,PK_COOP,PK_WELL,PK_TABLE,PK_BENCH,PK_CAT,PK_SWING};
+#define PSLOT 18
+typedef struct{int k,it,plot,ns;double x,y,z,r,wet,cd,aux,ph;float sp[PSLOT][3];float gr[PSLOT];}PThing;
+#define PMAXT 640
+static PThing pth[PMAXT];static int nPth=0;
+typedef struct{double x,z,yaw,tx,tz,t,lineT,walk,talkYaw;int st,plot,target,shirt,hat,tool,want,wantN,gifts,name,met;char line[168];}Gard;
+#define PMAXG 24
+static Gard gard[PMAXG];static int nGard=0;
+typedef struct{double x,z,yaw,tx,tz,t,peck,walk,flee;int plot,col;}Hen;
+static Hen hens[80];static int nHens=0;
+typedef struct{double x,z,yaw,hx,hz;char n[40];int visited;}Plot;
+#define PMAXP 12
+static Plot plots[PMAXP];static int nPlots=0;
+static int peaceBuilt=0,pWater=0,pHarv=0,pGifts=0,basket[IT_COUNT],pTgt=-1,pTgtG=-1;
+static double birdT=1,peaceT=0,swingT=0;
+static char pPrompt[120];
+static Mesh M_PSUN,M_PCONE,M_PJAR,M_PCAN,M_PHOE;
+static const char*PLOTN[PMAXP]={"VYSHNYA","YABLUNKA","SONIASHNYK","KALYNA","BARVINOK","MALVA","CHORNOBRYVTSI","LYPA","HRUSHKA","VERBA","MAK","RUTA"};
+static const char*GNAME[16]={"KAVUN","SHAMAN","BORSCH","DIDO","TOPOL","VARENYK","OSA","HRIB","BOTSMAN","KUM","LIS","BAMBUK","DOC","ZHUK","FERMER","SOVA"};
+static const double SHIRTS[8][3]={{0.30,0.36,0.22},{0.86,0.86,0.82},{0.20,0.34,0.62},{0.62,0.18,0.16},{0.92,0.80,0.30},{0.26,0.26,0.28},{0.40,0.52,0.30},{0.60,0.66,0.72}};
+static const char*GLINES[]={
+  "Tomatoes this year? Like fists. Big fists.","My grandmother planted this cherry. It still knows me.",
+  "Quiet, eh? You can hear the bees again.","Water in the evening, never at noon. Rule one.",
+  "Dill grows anywhere. Dill is unstoppable.","Take a pear. Take two. They fall on my head anyway.",
+  "Sit, have some tea. The samovar is still warm.","First summer in years I count bees, not drones.",
+  "Potatoes are the real army. Underground, patient.","Mind the hives. The bees are still on duty.",
+  "The nettles took the whole east side. We let them.","I dug a trench once. Now I dig for carrots. Better.",
+  "Fill the can at the well, the crane does the work.","The cat runs this dacha. We only live here.",
+  "Hear that? Orioles. They came back too.","Pick what's red. Leave what's green. Simple."};
+#define NGL ((int)(sizeof GLINES/sizeof GLINES[0]))
+static void pSay(Gard*g,const char*s){snprintf(g->line,sizeof g->line,"%s",s);g->lineT=4.5;}
+
+/* ---- building helpers: a plot frame (origin + yaw) maps local metres to the world ---- */
+static double pcX,pcZ,pcC,pcS,pcYaw;static int pcPlot;
+static void plotFrame(int i){const Plot*p=&plots[i];pcX=p->x;pcZ=p->z;pcC=cos(p->yaw);pcS=sin(p->yaw);pcYaw=p->yaw;pcPlot=i;}
+static void lw(double lx,double lz,double*wx,double*wz){*wx=pcX+pcC*lx+pcS*lz;*wz=pcZ-pcS*lx+pcC*lz;}
+static void pStaticW(MB*mb,double wx,double wz,double yaw,double dy){const double g=terrainH(wx,wz);addStaticTo(mb,mC(2,mT(wx,g+dy,wz),mRY(yaw)),&PSTv,&nPST,&capPST);}
+static void pStatic(MB*mb,double lx,double lz,double yaw,double dy){double wx,wz;lw(lx,lz,&wx,&wz);pStaticW(mb,wx,wz,pcYaw+yaw,dy);}
+static void pBox(double lx,double lz,double hx,double hz,double yaw,double h){double wx,wz;lw(lx,lz,&wx,&wz);
+  addCol((Coll){.k=1,.pc=1,.x=wx,.z=wz,.hx=hx,.hz=hz,.c=cos(pcYaw+yaw),.s=sin(pcYaw+yaw),.top=terrainH(wx,wz)+h});}
+static void pCirc(double wx,double wz,double r,double h){addCol((Coll){.k=0,.pc=1,.x=wx,.z=wz,.r=r,.top=terrainH(wx,wz)+h});}
+static PThing*pThing(int k,int it,double wx,double wz,double r){if(nPth>=PMAXT)return NULL;PThing*t=&pth[nPth++];memset(t,0,sizeof*t);
+  t->k=k;t->it=it;t->plot=pcPlot;t->x=wx;t->z=wz;t->y=terrainH(wx,wz);t->r=r;t->ph=RNG()*TAU;return t;}
+static void pSlot(PThing*t,double x,double y,double z){if(t->ns>=PSLOT)return;t->sp[t->ns][0]=(float)x;t->sp[t->ns][1]=(float)y;t->sp[t->ns][2]=(float)z;
+  t->gr[t->ns]=(float)clampd(rr(0.55,1.6),0,1.2);t->ns++;}
+static Col3 cjit(double r,double g,double b,double j){const double k=1+rr(-j,j);return CL(r*k,g*k,b*k);}
+/* a clump of weeds / tall grass: thin two-sided blades */
+static void weeds(MB*mb,double x,double z,double h,int n,Col3 c){
+  for(int i=0;i<n;i++){const double a=RNG()*TAU,l=h*rr(0.6,1.2),bx=x+rr(-0.15,0.15),bz=z+rr(-0.15,0.15),lean=rr(0.1,0.45);
+    const double tx=bx+sin(a)*lean*l,tz=bz+cos(a)*lean*l,wx=cos(a)*0.05,wz=-sin(a)*0.05;
+    mbTri(mb,V(bx-wx,0,bz-wz),V(bx+wx,0,bz+wz),V(tx,l,tz),TX_FLAT,cjit(c.r,c.g,c.b,0.15),7,1,NULL,NULL);}}
+static void flowerDots(MB*mb,double x,double y,double z,double r,int n,Col3 c){for(int i=0;i<n;i++){const int st=mb->n;mbOcta(mb,r,TX_FLAT,c);
+  mbXf(mb,st,mT(x+rr(-0.2,0.2),y+rr(-0.15,0.2),z+rr(-0.2,0.2)));}}
+
+/* ---- the buildings and plants ---- */
+static void pHouse(double lx,double lz,const double*paint,int roofKind){
+  MB mb;mbInit(&mb,32);const double hl=2.4,hw=1.9,wh=2.5;const Col3 pc=CL(paint[0],paint[1],paint[2]),wc=CL(0.95,0.95,0.92),gl=CL(0.16,0.2,0.24);
+  const Col3 rc=roofKind==0?CL(0.42,0.62,0.48):roofKind==1?W1:CL(0.62,0.66,0.7);const int rt=roofKind==1?TX_ROOF:TX_FLAT;
+  mbBox(&mb,-hl-0.1,-0.7,-hw-0.1,hl+0.1,0.4,hw+0.1,TX_CONC,CL(0.8,0.78,0.74),"b");
+  mbBox(&mb,-hl,0.4,-hw,hl,wh,hw,TX_PLANK,pc,"b");
+  /* front: door in the middle, a window each side; windows on the gables and the back */
+  mbBox(&mb,-0.45,0.4,-hw-0.06,0.45,2.15,-hw+0.02,TX_PLANK,CL(0.5,0.36,0.26),"b");
+  for(int s=-1;s<=1;s+=2){const double x=s*1.45;
+    mbBox(&mb,x-0.55,1.05,-hw-0.08,x+0.55,2.0,-hw+0.02,TX_FLAT,wc,"b");mbBox(&mb,x-0.45,1.15,-hw-0.1,x+0.45,1.9,-hw,TX_FLAT,gl,NULL);
+    mbBox(&mb,x-0.03,1.15,-hw-0.12,x+0.03,1.9,-hw-0.08,TX_FLAT,wc,NULL);
+    mbBox(&mb,x-0.9,1.0,-hw-0.1,x-0.56,2.05,-hw-0.04,TX_FLAT,CL(0.18,0.36,0.66),NULL);mbBox(&mb,x+0.56,1.0,-hw-0.1,x+0.9,2.05,-hw-0.04,TX_FLAT,CL(0.18,0.36,0.66),NULL);
+    mbBox(&mb,s*hl-0.05,1.05,-0.5,s*hl+0.05,1.95,0.5,TX_FLAT,wc,NULL);mbBox(&mb,fmin(s*hl+s*0.04,s*hl+s*0.07),1.15,-0.4,fmax(s*hl+s*0.04,s*hl+s*0.07),1.85,0.4,TX_FLAT,gl,NULL);}
+  mbBox(&mb,-1.0,1.1,hw-0.02,0.0,1.9,hw+0.08,TX_FLAT,wc,NULL);mbBox(&mb,-0.92,1.18,hw+0.02,-0.08,1.82,hw+0.1,TX_FLAT,gl,NULL);
+  /* gable roof */
+  const double ry=wh+1.4,ex=hl+0.4,ez=hw+0.55;
+  mbQuadN(&mb,V(-ex,wh-0.15,-ez),V(ex,wh-0.15,-ez),V(ex,ry,0),V(-ex,ry,0),rt,rc,V(0,0.8,-0.6),1);
+  mbQuadN(&mb,V(-ex,wh-0.15,ez),V(ex,wh-0.15,ez),V(ex,ry,0),V(-ex,ry,0),rt,rc,V(0,0.8,0.6),1);
+  for(int s=-1;s<=1;s+=2){V3 n=V(s,0,0);mbTri(&mb,V(s*hl,wh,-hw),V(s*hl,wh,hw),V(s*hl,ry-0.05,0),TX_PLANK,pc,7,0,&n,NULL);
+    mbBox(&mb,s*hl-0.06,ry-0.9,-0.18,s*hl+0.06,ry-0.45,0.18,TX_FLAT,wc,NULL);}
+  mbBox(&mb,1.1,wh,0.5,1.55,ry+0.6,0.95,TX_BRICK,W1,"b");
+  /* porch: deck, posts, little roof, steps */
+  mbBox(&mb,-1.6,0,-hw-1.5,1.6,0.38,-hw,TX_PLANK,CL(0.86,0.78,0.66),"b");
+  mbBox(&mb,-0.6,0,-hw-1.9,0.6,0.19,-hw-1.5,TX_PLANK,CL(0.8,0.72,0.6),"b");
+  for(int s=-1;s<=1;s+=2)mbBox(&mb,s*1.5-0.07,0.38,-hw-1.45,s*1.5+0.07,2.3,-hw-1.31,TX_PLANK,wc,NULL);
+  mbQuadN(&mb,V(-1.8,2.3,-hw-1.7),V(1.8,2.3,-hw-1.7),V(1.8,2.55,-hw),V(-1.8,2.55,-hw),rt,rc,V(0,1,-0.3),1);
+  mbBox(&mb,-1.55,0.38,-hw-1.48,-1.45,1.0,-hw-0.1,TX_PLANK,wc,NULL);mbBox(&mb,-1.55,0.95,-hw-1.48,-0.7,1.02,-hw-1.38,TX_PLANK,wc,NULL);
+  /* overgrowth: ivy and hops up the walls, a wild grape over the porch roof, nettles and lopukh at the base */
+  const Col3 iv=CL(0.24,0.52,0.2);
+  for(int i=0;i<7;i++){const int side=(int)floor(RNG()*4);double x,z;if(side<2){x=rr(-hl,hl);z=side?hw+0.1:-hw-0.1;}else{x=side==2?hl+0.1:-hl-0.1;z=rr(-hw,hw);}
+    const double y=rr(0.3,2.1),s=rr(0.35,0.7);lushBlob(&mb,x,y,z,s*0.8,s*1.2,s*0.8,cjit(iv.r,iv.g,iv.b,0.2),(int)(RNG()*999));}
+  for(int i=0;i<3;i++)lushBlob(&mb,rr(-1.6,1.6),2.55,-hw-rr(0.3,1.4),rr(0.4,0.7),0.25,rr(0.4,0.7),cjit(0.3,0.58,0.22,0.15),(int)(RNG()*999));
+  lushBlob(&mb,-ex+0.3,wh+0.3,-hw+0.4,0.7,0.5,0.9,cjit(0.26,0.5,0.2,0.1),(int)(RNG()*999));
+  for(int i=0;i<14;i++){const double x=rr(-hl-0.4,hl+0.4),z=RNG()<0.5?rr(-hw-0.4,-hw-0.1):rr(hw+0.1,hw+0.5);if(fabs(x)<1.7&&z<0)continue;weeds(&mb,x,z,rr(0.5,1.2),5,CL(0.3,0.55,0.22));}
+  pStatic(&mb,lx,lz,0,-0.05);
+  pBox(lx,lz,hl+0.1,hw+0.1,0,wh+1.2);
+  {double px=0,pz=-hw-0.75;double wx,wz;lw(lx+px,lz+pz,&wx,&wz);addCol((Coll){.k=1,.pc=1,.x=wx,.z=wz,.hx=1.6,.hz=0.75,.c=cos(pcYaw),.s=sin(pcYaw),.top=terrainH(wx,wz)+0.33});}
+  /* the cat on the porch */
+  {double wx,wz;lw(lx+0.9,lz-hw-0.9,&wx,&wz);PThing*t=pThing(PK_CAT,(int)floor(RNG()*3),wx,wz,0.3);if(t){t->y=terrainH(wx,wz)+0.33;t->aux=0;}}
+}
+static void pFence(double hx,double hz,double gate){
+  const Col3 wood=CL(0.66,0.6,0.5),paintc=RNG()<0.5?CL(0.48,0.62,0.4):CL(0.88,0.86,0.8);
+  for(int side=0;side<4;side++){const int alongX=side<2;const double half=alongX?hx:hz,fix=side==0?-hz:side==1?hz:side==2?-hx:hx;
+    for(double t=-half;t<half-0.01;t+=2.0){const double t1=mind(half,t+2.0);if(side==0&&t1>-gate&&t<gate)continue;
+      if(RNG()<0.08)continue; /* a gap where the fence fell */
+      const double mid=(t+t1)/2,len=t1-t;MB mb;mbInit(&mb,32);const double lean=RNG()<0.15?rr(-0.25,0.25):0;
+      mbBox(&mb,-len/2,0,-0.05,-len/2+0.1,1.15,0.05,TX_PLANK,wood,"b");
+      mbBox(&mb,-len/2,0.35,-0.02,len/2,0.43,0.03,TX_PLANK,wood,NULL);mbBox(&mb,-len/2,0.85,-0.02,len/2,0.93,0.03,TX_PLANK,wood,NULL);
+      for(double p=-len/2+0.25;p<len/2-0.05;p+=0.3)if(RNG()<0.9){const double ph=rr(0.95,1.1);mbBox(&mb,p-0.05,0.05,0.03,p+0.05,ph,0.06,TX_PLANK,paintc,"b");
+        mbQuadN(&mb,V(p-0.05,ph,0.03),V(p+0.05,ph,0.03),V(p,ph+0.1,0.03),V(p,ph+0.1,0.03),TX_PLANK,paintc,V(0,0,1),1);}
+      if(RNG()<0.45)lushBlob(&mb,rr(-len/2,len/2),rr(0.5,1.0),0.1,rr(0.4,0.8),rr(0.4,0.7),0.35,cjit(0.28,0.55,0.22,0.2),(int)(RNG()*999));
+      for(int k=0;k<3;k++)weeds(&mb,rr(-len/2,len/2),rr(-0.3,0.3),rr(0.5,1.1),4,CL(0.32,0.56,0.22));
+      if(lean!=0)mbXf(&mb,0,mRX(lean));
+      double lx,lz,yaw;if(alongX){lx=mid;lz=fix;yaw=0;}else{lx=fix;lz=mid;yaw=M_PI/2;}
+      pStatic(&mb,lx,lz,yaw,0);pBox(lx,lz,alongX?len/2:0.08,alongX?0.08:len/2,0,1.0);}}
+  /* the gate, left swung open */
+  MB mb;mbInit(&mb,32);const double gw=gate*0.95;mbBox(&mb,0,0.1,-0.03,gw,0.18,0.03,TX_PLANK,wood,NULL);mbBox(&mb,0,0.95,-0.03,gw,1.03,0.03,TX_PLANK,wood,NULL);
+  for(double p=0.08;p<gw;p+=0.28)mbBox(&mb,p-0.05,0.05,0.03,p+0.05,1.12,0.06,TX_PLANK,paintc,NULL);
+  mbXf(&mb,0,mRY(-1.9));pStatic(&mb,-gate,-hz,0,0);
+}
+static void pFruitTree(double lx,double lz,int it){
+  double wx,wz;lw(lx,lz,&wx,&wz);MB mb;mbInit(&mb,32);const double h=rr(1.5,2.1),cr=it==IT_CHERRY?rr(1.3,1.7):rr(1.5,2.0);
+  mbCyl(&mb,0,0,-0.3,h+0.4,0.16,0.11,6,TX_BARK,W1,0);
+  for(int k=0;k<3;k++){const int st=mb.n;mbCyl(&mb,0,0,0,1.1,0.07,0.04,5,TX_BARK,W1,0);const double a=k*2.1+rr(-0.4,0.4);mbXf(&mb,st,mC(3,mT(0,h*0.8,0),mRY(a),mRZ(0.8)));}
+  const double lc=it==IT_PEAR?0.9:it==IT_CHERRY?1.05:1;const Col3 leaf=CL(0.26*lc,0.54*lc,0.2);
+  double bx[4],by[4],bz[4],br[4];int nb=it==IT_PEAR?3:4;
+  for(int k=0;k<nb;k++){const double a=k*TAU/nb+rr(-0.5,0.5),d=k?cr*0.55:0;bx[k]=sin(a)*d;bz[k]=cos(a)*d;by[k]=h+cr*(k?rr(0.5,0.8):0.9)*(it==IT_PEAR?1.25:1);br[k]=cr*(k?rr(0.6,0.75):0.85);
+    lushBlob(&mb,bx[k],by[k],bz[k],br[k],br[k]*(it==IT_PEAR?1.15:0.8),br[k],cjit(leaf.r,leaf.g,leaf.b,0.12),(int)(RNG()*999));}
+  if(it==IT_CHERRY||it==IT_APPLE)for(int k=0;k<5;k++){const double a=RNG()*TAU;lushBlob(&mb,sin(a)*cr*0.9,h+cr*rr(0.6,1.1),cos(a)*cr*0.9,0.4,0.3,0.4,cjit(leaf.r*1.1,leaf.g*1.1,leaf.b,0.1),(int)(RNG()*999));}
+  for(int k=0;k<4;k++)weeds(&mb,rr(-0.8,0.8),rr(-0.8,0.8),rr(0.3,0.8),4,CL(0.34,0.58,0.24));
+  pStaticW(&mb,wx,wz,0,0);pCirc(wx,wz,0.25,h+1);
+  PThing*t=pThing(PK_TREE,it,wx,wz,cr*0.8);if(!t)return;
+  const int n=it==IT_CHERRY||it==IT_PLUM?PSLOT:14;
+  for(int i=0;i<n;i++){const int k=(int)floor(RNG()*nb);double dx=rr(-1,1),dy=rr(-0.9,0.3),dz=rr(-1,1);const double l=hyp3(dx,dy,dz);dx/=l;dy/=l;dz/=l;
+    const double ry=it==IT_PEAR?1.15:0.8;pSlot(t,bx[k]+dx*br[k]*0.95,by[k]+dy*br[k]*ry*0.95-0.05,bz[k]+dz*br[k]*0.95);}
+}
+static void pBush(double lx,double lz,int it){
+  double wx,wz;lw(lx,lz,&wx,&wz);MB mb;mbInit(&mb,32);const double r=it==IT_RASPB?0.55:0.6;
+  const Col3 c=it==IT_CURRANT?CL(0.22,0.46,0.2):it==IT_GOOSEB?CL(0.3,0.5,0.24):CL(0.3,0.56,0.24);
+  double bx[3],by[3],bz[3];
+  for(int k=0;k<3;k++){bx[k]=rr(-0.35,0.35);bz[k]=rr(-0.35,0.35);by[k]=it==IT_RASPB?rr(0.6,1.1):rr(0.4,0.65);
+    lushBlob(&mb,bx[k],by[k],bz[k],r,it==IT_RASPB?r*1.3:r*0.85,r,cjit(c.r,c.g,c.b,0.12),(int)(RNG()*999));}
+  if(it==IT_RASPB)for(int k=0;k<6;k++){const int st=mb.n;mbCyl(&mb,0,0,0,1.5,0.02,0.015,4,TX_BARK,CL(0.7,0.5,0.45),0);mbXf(&mb,st,mC(2,mRY(RNG()*TAU),mRZ(rr(0.1,0.4))));}
+  pStaticW(&mb,wx,wz,0,0);
+  PThing*t=pThing(PK_BUSH,it,wx,wz,0.7);if(!t)return;
+  for(int i=0;i<14;i++){const int k=(int)floor(RNG()*3);double dx=rr(-1,1),dy=rr(-0.7,0.6),dz=rr(-1,1);const double l=hyp3(dx,dy,dz);dx/=l;dy/=l;dz/=l;
+    const double ry=it==IT_RASPB?1.3:0.85;pSlot(t,bx[k]+dx*r*0.95,by[k]+dy*r*ry*0.95,bz[k]+dz*r*0.95);}
+}
+/* a raised bed of one crop, 3.2 x 1 m, along the local x axis */
+static void pBed(double lx,double lz,double yaw,int it){
+  MB mb;mbInit(&mb,32);const double L=1.6,Wd=0.5;const Col3 wood=CL(0.62,0.52,0.4);
+  mbBox(&mb,-L,-0.3,-Wd,L,0.18,Wd,TX_PLOW,CL(0.8,0.72,0.66),"b");
+  mbBox(&mb,-L-0.05,-0.3,-Wd-0.05,L+0.05,0.24,-Wd,TX_PLANK,wood,"b");mbBox(&mb,-L-0.05,-0.3,Wd,L+0.05,0.24,Wd+0.05,TX_PLANK,wood,"b");
+  mbBox(&mb,-L-0.05,-0.3,-Wd,-L,0.24,Wd,TX_PLANK,wood,"b");mbBox(&mb,L,-0.3,-Wd,L+0.05,0.24,Wd,TX_PLANK,wood,"b");
+  double sl[PSLOT][3];int ns=0;const Col3 lf=CL(0.3,0.58,0.24);
+  const int rows=(it==IT_PUMPKIN||it==IT_MELON||it==IT_CORN||it==IT_SEEDS)?1:2,per=it==IT_PUMPKIN||it==IT_MELON?3:it==IT_CABBAGE?4:it==IT_SEEDS?5:6;
+  for(int r=0;r<rows;r++)for(int i=0;i<per;i++){const double x=-L+(i+0.5)*(2*L/per)+rr(-0.06,0.06),z=rows==1?rr(-0.05,0.05):(r?0.24:-0.24)+rr(-0.04,0.04),y=0.18;
+    switch(it){
+      case IT_STRAWB:lushBlob(&mb,x,y+0.08,z,0.16,0.08,0.16,cjit(0.26,0.56,0.22,0.1),i*7+r);sl[ns][0]=x+0.08;sl[ns][1]=y+0.05;sl[ns][2]=z-0.1;break;
+      case IT_TOMATO:mbBox(&mb,x-0.015,y,z-0.015,x+0.015,y+1.2,z+0.015,TX_PLANK,wood,NULL);lushBlob(&mb,x,y+0.45,z,0.22,0.3,0.22,cjit(lf.r,lf.g,lf.b,0.1),i*7+r);
+        lushBlob(&mb,x,y+0.9,z,0.18,0.26,0.18,cjit(lf.r,lf.g,lf.b,0.1),i*7+r+3);sl[ns][0]=x+rr(-0.12,0.12);sl[ns][1]=y+rr(0.35,0.85);sl[ns][2]=z-0.2;break;
+      case IT_CUKE:lushBlob(&mb,x,y+0.5,z,0.2,0.45,0.14,cjit(0.28,0.56,0.22,0.1),i*7+r);sl[ns][0]=x+rr(-0.1,0.1);sl[ns][1]=y+rr(0.3,0.7);sl[ns][2]=z+(z<0?-0.16:0.16);break;
+      case IT_CABBAGE:lushBlob(&mb,x,y+0.07,z,0.34,0.1,0.34,cjit(0.4,0.64,0.42,0.1),i*7+r);sl[ns][0]=x;sl[ns][1]=y+0.17;sl[ns][2]=z;break;
+      case IT_CARROT:case IT_BEET:weeds(&mb,x,z,it==IT_CARROT?0.4:0.3,5,it==IT_CARROT?CL(0.34,0.66,0.24):CL(0.3,0.42,0.22));sl[ns][0]=x;sl[ns][1]=y+0.01;sl[ns][2]=z;break;
+      case IT_POTATO:lushBlob(&mb,x,y+0.25,z,0.25,0.25,0.22,cjit(0.3,0.52,0.24,0.1),i*7+r);flowerDots(&mb,x,y+0.48,z,0.03,3,CL(0.9,0.88,0.95));
+        sl[ns][0]=x+0.15;sl[ns][1]=y+0.02;sl[ns][2]=z-0.12;break;
+      case IT_PUMPKIN:case IT_MELON:for(int k=0;k<4;k++)lushBlob(&mb,x+rr(-0.4,0.4),y+0.06,z+rr(-0.4,0.4),0.28,0.1,0.28,cjit(0.28,0.54,0.22,0.12),i*9+k);
+        sl[ns][0]=x;sl[ns][1]=y+0.08;sl[ns][2]=z;break;
+      case IT_PEPPER:lushBlob(&mb,x,y+0.25,z,0.18,0.24,0.18,cjit(0.24,0.5,0.2,0.1),i*7+r);sl[ns][0]=x+rr(-0.1,0.1);sl[ns][1]=y+0.22;sl[ns][2]=z-0.16;break;
+      case IT_CORN:mbBox(&mb,x-0.025,y,z-0.025,x+0.025,y+1.9,z+0.025,TX_FLAT,CL(0.5,0.68,0.3),NULL);
+        for(int k=0;k<5;k++){const double a=RNG()*TAU,hy=y+0.4+k*0.3;mbTri(&mb,V(x,hy,z),V(x,hy+0.08,z),V(x+sin(a)*0.55,hy+0.25,z+cos(a)*0.55),TX_FLAT,CL(0.4,0.64,0.26),7,1,NULL,NULL);}
+        mbTri(&mb,V(x,y+1.9,z),V(x+0.08,y+2.15,z),V(x-0.08,y+2.15,z),TX_FLAT,CL(0.85,0.75,0.45),7,1,NULL,NULL);
+        sl[ns][0]=x+0.06;sl[ns][1]=y+1.0;sl[ns][2]=z;break;
+      default: /* sunflowers */
+        mbCyl(&mb,x,z,y,y+2.1,0.04,0.03,5,TX_FLAT,CL(0.42,0.6,0.26),0);
+        for(int k=0;k<4;k++){const double a=k*1.6+RNG(),hy=y+0.5+k*0.35;mbTri(&mb,V(x,hy,z),V(x+sin(a)*0.35,hy+0.1,z+cos(a)*0.35),V(x+sin(a+0.6)*0.3,hy-0.1,z+cos(a+0.6)*0.3),TX_FLAT,CL(0.34,0.58,0.22),7,1,NULL,NULL);}
+        sl[ns][0]=x;sl[ns][1]=y+2.15;sl[ns][2]=z-0.06;break;}
+    ns++;}
+  if(it!=IT_SEEDS)for(int k=0;k<4;k++)weeds(&mb,rr(-L,L),rr(-Wd,Wd),rr(0.2,0.5),3,CL(0.36,0.6,0.26));
+  double wx,wz;lw(lx,lz,&wx,&wz);const double gy=pcYaw+yaw,c=cos(gy),s=sin(gy);pStaticW(&mb,wx,wz,gy,0);
+  PThing*t=pThing(PK_BED,it,wx,wz,L*0.9);if(!t)return;t->aux=gy;
+  for(int i=0;i<ns;i++)pSlot(t,c*sl[i][0]+s*sl[i][2],sl[i][1],-s*sl[i][0]+c*sl[i][2]);
+  addCol((Coll){.k=1,.pc=1,.x=wx,.z=wz,.hx=L+0.05,.hz=Wd+0.05,.c=c,.s=s,.top=terrainH(wx,wz)+0.22});
+}
+static void pFlowerBed(double lx,double lz){
+  MB mb;mbInit(&mb,32);static const double FC[6][3]={{0.95,0.5,0.7},{0.98,0.6,0.1},{0.92,0.2,0.2},{0.98,0.9,0.95},{0.6,0.4,0.9},{0.98,0.85,0.2}};
+  for(int i=0;i<9;i++){const double x=rr(-1.2,1.2),z=rr(-0.4,0.4);const double*f=FC[(int)floor(RNG()*6)];
+    if(RNG()<0.35){mbCyl(&mb,x,z,0,rr(1.3,1.9),0.025,0.02,4,TX_FLAT,CL(0.36,0.58,0.24),0);for(int k=0;k<5;k++){const int st=mb.n;mbOcta(&mb,0.07,TX_FLAT,CL(f[0],f[1],f[2]));mbXf(&mb,st,mT(x+rr(-0.06,0.06),rr(0.6,1.7),z+rr(-0.06,0.06)));}}
+    else{lushBlob(&mb,x,0.18,z,0.2,0.18,0.2,cjit(0.28,0.56,0.22,0.1),i*13);flowerDots(&mb,x,0.32,z,0.05,5,CL(f[0],f[1],f[2]));}}
+  pStatic(&mb,lx,lz,0,0);
+}
+static void pWell(double lx,double lz){
+  /* a crane well (zhuravel): log box, a forked post, a long sweep with a bucket on one end and a stone on the other */
+  double wx,wz;lw(lx,lz,&wx,&wz);MB mb;mbInit(&mb,32);const Col3 lg=CL(0.8,0.72,0.62);
+  for(int k=0;k<4;k++){const double y=k*0.22;mbBox(&mb,-0.6,y,-0.6,0.6,y+0.2,-0.45,TX_BARK,lg,NULL);mbBox(&mb,-0.6,y,0.45,0.6,y+0.2,0.6,TX_BARK,lg,NULL);
+    mbBox(&mb,-0.6,y+0.1,-0.45,-0.45,y+0.3,0.45,TX_BARK,lg,NULL);mbBox(&mb,0.45,y+0.1,-0.45,0.6,y+0.3,0.45,TX_BARK,lg,NULL);}
+  mbBox(&mb,-0.45,0.4,-0.45,0.45,0.45,0.45,TX_FLAT,CL(0.12,0.16,0.2),NULL);
+  mbCyl(&mb,3.6,0,-0.3,3.6,0.14,0.11,6,TX_BARK,W1,0);
+  {const int st=mb.n;mbCyl(&mb,0,0,-2.2,4.2,0.07,0.05,5,TX_BARK,W1,1);mbXf(&mb,st,mC(2,mT(3.6,3.5,0),mRZ(M_PI/2-0.5)));}
+  {const double ex=3.6-4.2*cos(0.5),ey=3.5+4.2*sin(0.5);mbBox(&mb,ex-0.01,0.95,-0.01,ex+0.01,ey,0.01,TX_FLAT,CL(0.5,0.45,0.35),NULL);
+    mbCyl(&mb,ex,0,0.7,0.98,0.16,0.19,7,TX_FLAT,CL(0.5,0.55,0.6),1);
+    const double sx=3.6+2.2*cos(0.5),sy=3.5-2.2*sin(0.5);const int st=mb.n;mbIco(&mb,0.3,TX_CONC,W1);mbXf(&mb,st,mT(sx,sy-0.2,0));}
+  for(int k=0;k<6;k++)weeds(&mb,rr(-1,1),rr(-1,1),rr(0.4,0.9),4,CL(0.32,0.56,0.22));
+  pStaticW(&mb,wx,wz,pcYaw+M_PI,0);pCirc(wx,wz,0.75,0.9);{double px,pz;lw(lx-3.6,lz,&px,&pz);pCirc(px,pz,0.18,3.6);}
+  pThing(PK_WELL,0,wx,wz,0.8);
+}
+static void pTable(double lx,double lz){
+  double wx,wz;lw(lx,lz,&wx,&wz);MB mb;mbInit(&mb,32);const Col3 wd=CL(0.72,0.6,0.46);
+  mbBox(&mb,-0.8,0.72,-0.45,0.8,0.78,0.45,TX_PLANK,wd,NULL);mbBox(&mb,-0.82,0.78,-0.47,0.82,0.79,0.47,TX_FLAT,CL(0.95,0.93,0.88),NULL);
+  for(double x=-0.7;x<0.75;x+=0.35)mbBox(&mb,x-0.04,0.785,-0.48,x+0.04,0.795,0.48,TX_FLAT,CL(0.82,0.14,0.12),NULL);
+  for(int sx=-1;sx<=1;sx+=2)for(int sz=-1;sz<=1;sz+=2)mbBox(&mb,sx*0.7-0.04,0,sz*0.35-0.04,sx*0.7+0.04,0.72,sz*0.35+0.04,TX_PLANK,wd,"b");
+  for(int sz=-1;sz<=1;sz+=2){mbBox(&mb,-0.8,0.42,sz*0.75-0.14,0.8,0.47,sz*0.75+0.14,TX_PLANK,wd,NULL);mbBox(&mb,-0.7,0,sz*0.75-0.04,-0.62,0.42,sz*0.75+0.04,TX_PLANK,wd,"b");mbBox(&mb,0.62,0,sz*0.75-0.04,0.7,0.42,sz*0.75+0.04,TX_PLANK,wd,"b");}
+  /* samovar, cups, a bowl of apples */
+  const Col3 br=CL(0.86,0.62,0.26);mbCyl(&mb,0.2,0,0.79,0.86,0.1,0.13,8,TX_FLAT,br,1);mbCyl(&mb,0.2,0,0.86,1.12,0.15,0.17,8,TX_FLAT,br,1);mbCyl(&mb,0.2,0,1.12,1.2,0.12,0.06,8,TX_FLAT,br,1);
+  mbBox(&mb,0.03,0.95,-0.015,0.08,0.98,0.015,TX_FLAT,br,NULL);mbCyl(&mb,0.2,0,1.2,1.28,0.05,0.06,6,TX_FLAT,CL(0.95,0.95,0.95),1);
+  for(int k=0;k<3;k++)mbCyl(&mb,-0.2-k*0.2,(k-1)*0.22,0.79,0.86,0.04,0.045,6,TX_FLAT,CL(0.95,0.95,0.98),1);
+  mbCyl(&mb,-0.45,0.25,0.79,0.86,0.12,0.16,8,TX_FLAT,CL(0.4,0.6,0.85),1);flowerDots(&mb,-0.45,0.88,0.25,0.045,5,CL(0.85,0.2,0.12));
+  pStaticW(&mb,wx,wz,pcYaw,0);pBox(lx,lz,0.82,0.47,0,0.79);
+  PThing*t=pThing(PK_TABLE,0,wx,wz,1.0);if(t){t->sp[0][0]=(float)(cos(pcYaw)*0.2);t->sp[0][2]=(float)(-sin(pcYaw)*0.2);}
+}
+static void pBench(double lx,double lz,double yaw,int swing){
+  double wx,wz;lw(lx,lz,&wx,&wz);MB mb;mbInit(&mb,32);const Col3 wd=CL(0.7,0.58,0.44);
+  if(swing){ /* a swing bench under a frame */
+    for(int s=-1;s<=1;s+=2){const int st=mb.n;mbBox(&mb,-0.05,0,-0.05,0.05,2.3,0.05,TX_PLANK,wd,"b");mbXf(&mb,st,mC(2,mT(s*1.0,0,-0.5),mRX(-0.22)));
+      const int s2=mb.n;mbBox(&mb,-0.05,0,-0.05,0.05,2.3,0.05,TX_PLANK,wd,"b");mbXf(&mb,s2,mC(2,mT(s*1.0,0,0.5),mRX(0.22)));}
+    mbBox(&mb,-1.1,2.22,-0.06,1.1,2.32,0.06,TX_PLANK,wd,NULL);
+    mbQuadN(&mb,V(-1.2,2.5,-0.7),V(1.2,2.5,-0.7),V(1.2,2.35,0.7),V(-1.2,2.35,0.7),TX_FLAT,CL(0.86,0.3,0.24),V(0,1,0.1),1);
+  }else{
+    mbBox(&mb,-0.9,0.42,-0.2,0.9,0.47,0.2,TX_PLANK,wd,NULL);mbBox(&mb,-0.9,0.5,0.17,0.9,0.85,0.22,TX_PLANK,wd,NULL);
+    for(int s=-1;s<=1;s+=2)mbBox(&mb,s*0.75-0.05,0,-0.18,s*0.75+0.05,0.42,0.18,TX_PLANK,wd,"b");}
+  pStaticW(&mb,wx,wz,pcYaw+yaw,0);
+  PThing*t=pThing(swing?PK_SWING:PK_BENCH,0,wx,wz,0.8);if(t)t->aux=pcYaw+yaw;
+  if(!swing)pBox(lx,lz,0.9,0.2,yaw,0.47);
+}
+static void pHives(double lx,double lz){
+  static const double HC[4][3]={{0.95,0.82,0.3},{0.4,0.62,0.86},{0.9,0.9,0.86},{0.5,0.74,0.4}};
+  for(int i=0;i<3;i++){double wx,wz;lw(lx+i*1.1,lz+rr(-0.2,0.2),&wx,&wz);MB mb;mbInit(&mb,32);const double*c=HC[(int)floor(RNG()*4)];
+    mbBox(&mb,-0.3,0,-0.25,0.3,0.25,0.25,TX_PLANK,CL(0.6,0.5,0.4),"b");mbBox(&mb,-0.28,0.25,-0.24,0.28,0.85,0.24,TX_FLAT,CL(c[0],c[1],c[2]),NULL);
+    mbBox(&mb,-0.34,0.85,-0.3,0.34,0.92,0.3,TX_FLAT,CL(0.6,0.62,0.66),NULL);mbBox(&mb,-0.12,0.3,-0.26,0.12,0.33,-0.24,TX_FLAT,CL(0.1,0.08,0.06),NULL);
+    pStaticW(&mb,wx,wz,pcYaw+rr(-0.2,0.2),0);pCirc(wx,wz,0.35,0.92);PThing*t=pThing(PK_HIVE,IT_HONEY,wx,wz,0.45);if(t)t->cd=rr(0,10);}
+}
+static void pCoop(double lx,double lz){
+  double wx,wz;lw(lx,lz,&wx,&wz);MB mb;mbInit(&mb,32);const Col3 wd=CL(0.7,0.6,0.48);
+  mbBox(&mb,-0.8,0.3,-0.6,0.8,1.4,0.6,TX_PLANK,wd,NULL);for(int s=-1;s<=1;s+=2)for(int t=-1;t<=1;t+=2)mbBox(&mb,s*0.75-0.05,0,t*0.55-0.05,s*0.75+0.05,0.3,t*0.55+0.05,TX_PLANK,wd,"b");
+  mbQuadN(&mb,V(-0.95,1.3,-0.75),V(0.95,1.3,-0.75),V(0.95,1.8,0),V(-0.95,1.8,0),TX_ROOF,W1,V(0,1,-0.6),1);mbQuadN(&mb,V(-0.95,1.3,0.75),V(0.95,1.3,0.75),V(0.95,1.8,0),V(-0.95,1.8,0),TX_ROOF,W1,V(0,1,0.6),1);
+  for(int s=-1;s<=1;s+=2){V3 n=V(s,0,0);mbTri(&mb,V(s*0.8,1.4,-0.6),V(s*0.8,1.4,0.6),V(s*0.8,1.8,0),TX_PLANK,wd,7,0,&n,NULL);}
+  mbBox(&mb,-0.2,0.6,-0.62,0.2,1.0,-0.6,TX_FLAT,CL(0.1,0.08,0.06),NULL);
+  {const int st=mb.n;mbBox(&mb,-0.15,0,-0.02,0.15,0.9,0.02,TX_PLANK,wd,NULL);mbXf(&mb,st,mC(2,mT(0,0,-0.62),mRX(-1.1)));}
+  mbBox(&mb,-0.8,0,-0.6,0.8,0.02,0.6,TX_HAY,W1,NULL);
+  pStaticW(&mb,wx,wz,pcYaw,0);pBox(lx,lz,0.8,0.6,0,1.6);
+  PThing*t=pThing(PK_COOP,IT_EGG,wx,wz,0.9);if(t)t->aux=2;
+  const int nh=3+(int)floor(RNG()*3);for(int i=0;i<nh&&nHens<80;i++){Hen*h=&hens[nHens++];memset(h,0,sizeof*h);double hx,hz;lw(lx+rr(-2,2),lz-rr(1.2,3),&hx,&hz);
+    h->x=h->tx=hx;h->z=h->tz=hz;h->yaw=RNG()*TAU;h->plot=pcPlot;h->col=(int)floor(RNG()*3);h->t=RNG()*3;}
+}
+static void pGreenhouse(double lx,double lz,int it){
+  /* a film tunnel, ends open, a few panels torn */
+  MB mb;mbInit(&mb,32);const double L=1.8,R=1.3;const Col3 fc=CL(0.86,0.92,0.94),fr=CL(0.75,0.78,0.8);
+  for(int i=0;i<8;i++){const double a0=i*M_PI/8,a1=(i+1)*M_PI/8;
+    for(int s=0;s<2;s++){const double z0=-L+s*L,z1=z0+L;if(RNG()<0.12)continue;
+      mbQuadN(&mb,V(cos(a0)*R,sin(a0)*R*1.4,z0),V(cos(a1)*R,sin(a1)*R*1.4,z0),V(cos(a1)*R,sin(a1)*R*1.4,z1),V(cos(a0)*R,sin(a0)*R*1.4,z1),TX_FLAT,fc,V(cos((a0+a1)/2),sin((a0+a1)/2),0),1);}}
+  for(int k=0;k<3;k++){const double z=-L+k*L;for(int i=0;i<8;i++){const double a0=i*M_PI/8,a1=(i+1)*M_PI/8;mbBox(&mb,fmin(cos(a0),cos(a1))*R-0.03,fmin(sin(a0),sin(a1))*R*1.4-0.03,z-0.03,fmax(cos(a0),cos(a1))*R+0.03,fmax(sin(a0),sin(a1))*R*1.4+0.03,z+0.03,TX_FLAT,fr,NULL);}}
+  lushBlob(&mb,R*0.8,R*0.6,-L*0.5,0.5,0.7,0.6,cjit(0.28,0.54,0.22,0.1),(int)(RNG()*99));
+  pStatic(&mb,lx,lz,0,0);
+  for(int s=-1;s<=1;s+=2){double wx,wz;lw(lx+s*R,lz,&wx,&wz);addCol((Coll){.k=1,.pc=1,.x=wx,.z=wz,.hx=0.06,.hz=L,.c=cos(pcYaw),.s=sin(pcYaw),.top=terrainH(wx,wz)+1.2});}
+  pBed(lx,lz,M_PI/2,it);
+}
+static void pDecor(double lx,double lz,int kind){
+  MB mb;mbInit(&mb,32);const Col3 wd=CL(0.66,0.56,0.44);double r=0.5,h=1;
+  switch(kind){
+    case 0: /* outhouse */
+      mbBox(&mb,-0.5,0,-0.5,0.5,2.0,0.5,TX_PLANK,wd,"b");mbQuadN(&mb,V(-0.6,2.15,-0.65),V(0.6,2.15,-0.65),V(0.6,1.95,0.65),V(-0.6,1.95,0.65),TX_ROOF,CL(0.7,0.7,0.7),V(0,1,-0.1),1);
+      mbBox(&mb,-0.08,1.55,-0.52,0.08,1.7,-0.5,TX_FLAT,CL(0.1,0.08,0.06),NULL);r=0.55;h=2;break;
+    case 1: /* woodpile */
+      for(int k=0;k<14;k++){const int st=mb.n;mbCyl(&mb,0,0,-0.5,0.5,0.1,0.1,6,TX_BARK,CL(0.85,0.75,0.62),1);mbXf(&mb,st,mC(2,mT(-0.6+(k%5)*0.24+(k/5)*0.12,0.1+(k/5)*0.19,0),mRX(M_PI/2)));}
+      mbQuadN(&mb,V(-0.8,1.0,-0.6),V(0.8,1.0,-0.6),V(0.8,0.85,0.6),V(-0.8,0.85,0.6),TX_ROOF,CL(0.6,0.6,0.6),V(0,1,-0.1),1);
+      for(int s=-1;s<=1;s+=2){mbBox(&mb,s*0.78-0.04,0,0.55,s*0.78+0.04,0.95,0.62,TX_PLANK,wd,"b");}r=0.7;h=0.7;break;
+    case 2:{ /* clothesline with washing */
+      for(int s=-1;s<=1;s+=2){mbBox(&mb,s*1.8-0.04,0,-0.04,s*1.8+0.04,1.9,0.04,TX_PLANK,wd,"b");}mbBox(&mb,-1.8,1.8,-0.005,1.8,1.81,0.005,TX_FLAT,CL(0.9,0.9,0.9),NULL);
+      static const double CC[5][3]={{0.95,0.95,0.95},{0.3,0.45,0.75},{0.85,0.25,0.22},{0.95,0.85,0.3},{0.4,0.45,0.3}};
+      for(double x=-1.5;x<1.5;x+=rr(0.6,0.9)){const double*c=CC[(int)floor(RNG()*5)],w=rr(0.3,0.5),hh2=rr(0.4,0.8);mbQuadN(&mb,V(x,1.8,0),V(x+w,1.8,0),V(x+w,1.8-hh2,0.02),V(x,1.8-hh2,0.02),TX_FLAT,CL(c[0],c[1],c[2]),V(0,0,1),1);}
+      r=0;break;}
+    case 3: /* scarecrow */
+      mbBox(&mb,-0.04,0,-0.04,0.04,2.0,0.04,TX_PLANK,wd,"b");mbBox(&mb,-0.7,1.45,-0.03,0.7,1.52,0.03,TX_PLANK,wd,NULL);
+      mbBox(&mb,-0.28,0.9,-0.12,0.28,1.55,0.12,TX_FLAT,CL(0.3,0.42,0.72),NULL);mbBox(&mb,-0.6,1.38,-0.08,0.6,1.55,0.08,TX_FLAT,CL(0.3,0.42,0.72),NULL);
+      {const int st=mb.n;mbIco(&mb,0.17,TX_HAY,W1);mbXf(&mb,st,mT(0,1.75,0));}mbCyl(&mb,0,0,1.86,1.88,0.32,0.32,8,TX_HAY,W1,1);mbCyl(&mb,0,0,1.88,2.02,0.15,0.13,8,TX_HAY,W1,1);
+      r=0;break;
+    case 4: /* rain barrel and a wheelbarrow */
+      mbCyl(&mb,0,0,0,0.9,0.32,0.3,8,TX_FLAT,CL(0.3,0.45,0.72),1);mbCyl(&mb,0,0,0.88,0.9,0.28,0.28,8,TX_FLAT,CL(0.2,0.3,0.4),1);
+      {const int st=mb.n;mbBox(&mb,-0.3,0.3,-0.4,0.3,0.6,0.4,TX_FLAT,CL(0.4,0.5,0.45),NULL);mbCyl(&mb,0,0.55,0.05,0.25,0.2,0.2,6,TX_DRONE,W1,1);
+        for(int s=-1;s<=1;s+=2){mbBox(&mb,s*0.25-0.02,0.45,0.4,s*0.25+0.02,0.5,1.1,TX_PLANK,wd,NULL);}mbXf(&mb,st,mC(2,mT(1.0,0,0.3),mRY(0.7)));}
+      r=0.4;h=0.9;break;
+    default: /* banya: a little log sauna with a stovepipe */
+      for(int k=0;k<9;k++){mbBox(&mb,-1.2,k*0.24,-1.0,1.2,k*0.24+0.24,-0.85,TX_BARK,CL(0.85,0.72,0.58),NULL);mbBox(&mb,-1.2,k*0.24,0.85,1.2,k*0.24+0.24,1.0,TX_BARK,CL(0.85,0.72,0.58),NULL);
+        mbBox(&mb,-1.2,k*0.24+0.12,-0.85,-1.05,k*0.24+0.36,0.85,TX_BARK,CL(0.85,0.72,0.58),NULL);mbBox(&mb,1.05,k*0.24+0.12,-0.85,1.2,k*0.24+0.36,0.85,TX_BARK,CL(0.85,0.72,0.58),NULL);}
+      mbQuadN(&mb,V(-1.4,2.1,-1.2),V(1.4,2.1,-1.2),V(1.4,2.9,0),V(-1.4,2.9,0),TX_ROOF,W1,V(0,1,-0.6),1);mbQuadN(&mb,V(-1.4,2.1,1.2),V(1.4,2.1,1.2),V(1.4,2.9,0),V(-1.4,2.9,0),TX_ROOF,W1,V(0,1,0.6),1);
+      for(int s=-1;s<=1;s+=2){V3 n=V(s,0,0);mbTri(&mb,V(s*1.2,2.15,-1),V(s*1.2,2.15,1),V(s*1.2,2.85,0),TX_BARK,CL(0.85,0.72,0.58),7,0,&n,NULL);}
+      mbBox(&mb,-0.35,0,-1.02,0.35,1.7,-0.98,TX_PLANK,CL(0.5,0.38,0.28),NULL);mbCyl(&mb,0.7,0.4,2.4,3.3,0.08,0.08,6,TX_DRONE,W1,1);
+      r=1.25;h=2.2;
+      pStatic(&mb,lx,lz,0,0);pBox(lx,lz,1.2,1.0,0,h);return;}
+  for(int k=0;k<5;k++)weeds(&mb,rr(-0.8,0.8),rr(-0.8,0.8),rr(0.4,1.0),4,CL(0.32,0.56,0.22));
+  pStatic(&mb,lx,lz,0,0);if(r>0){double wx,wz;lw(lx,lz,&wx,&wz);pCirc(wx,wz,r,h);}
+}
+static void pGardener(double lx,double lz){
+  if(nGard>=PMAXG){return;}Gard*g=&gard[nGard];memset(g,0,sizeof*g);lw(lx,lz,&g->x,&g->z);g->tx=g->x;g->tz=g->z;g->yaw=RNG()*TAU;g->plot=pcPlot;
+  g->shirt=(int)floor(RNG()*8);g->hat=(int)floor(RNG()*4);g->tool=(int)floor(RNG()*3);g->target=-1;g->name=(nGard*7+3)%16;g->want=-1;g->t=RNG()*3;nGard++;}
+
+static int plotOK(double x,double z,double hx,double hz){
+  for(double dz=-hz-1;dz<=hz+1;dz+=1)for(double dx=-hx-1;dx<=hx+1;dx+=1){const double px=x+dx,pz=z+dz;const int c=cellAt(px,pz);
+    if(c<0||ctype[c]==T_TRENCH||ctype[c]==T_ROAD||ctype[c]==T_FOREST)return 0;
+    const IList*l=colsNear(px,pz);for(int i=0;i<l->n;i++)if(insideCol(&cols[l->v[i]],px,pz,1.2))return 0;
+    if(waterLevelAt(px,pz)>terrainH(px,pz)-0.6)return 0;}
+  double lo=1e9,hi=-1e9;for(double dz=-hz;dz<=hz;dz+=2)for(double dx=-hx;dx<=hx;dx+=2){const double h=terrainH(x+dx,z+dz);lo=mind(lo,h);hi=maxd(hi,h);}
+  return hi-lo<1.8;
+}
+static void peaceBuild(void){
+  if(peaceBuilt){return;}peaceBuilt=1;
+  const uint32_t saved=rngState;rngSeed(19910824);
+  /* pick dacha plots: open land, no trenches, roads, tree lines, wrecks or water */
+  nPlots=0;
+  for(int tries=0;tries<4000&&nPlots<PMAXP;tries++){
+    const double x=rr(14,WORLD-14),z=rr(14,WORLD-14),hx=8,hz=7;int ok=1;
+    for(int i=0;i<nPlots;i++)if(hyp2(x-plots[i].x,z-plots[i].z)<26){ok=0;break;}
+    if(!ok||hyp2(x-spawnX,z-spawnZ)<14)continue;
+    if(!plotOK(x,z,maxd(hx,hz),maxd(hx,hz)))continue;
+    Plot*p=&plots[nPlots];p->x=x;p->z=z;p->hx=hx;p->hz=hz;p->yaw=floor(RNG()*4)*M_PI/2+rr(-0.12,0.12);snprintf(p->n,sizeof p->n,"DACHA \"%s\"",PLOTN[nPlots]);nPlots++;}
+  static const double PAINT[6][3]={{0.46,0.64,0.86},{0.5,0.74,0.5},{0.95,0.85,0.5},{0.9,0.66,0.6},{0.9,0.9,0.86},{0.62,0.5,0.4}};
+  static const int TREES[5]={IT_APPLE,IT_PEAR,IT_CHERRY,IT_PLUM,IT_APRICOT},BUSHES[3]={IT_RASPB,IT_CURRANT,IT_GOOSEB};
+  static const int CROPS[11]={IT_STRAWB,IT_TOMATO,IT_CUKE,IT_CABBAGE,IT_CARROT,IT_BEET,IT_POTATO,IT_PUMPKIN,IT_PEPPER,IT_CORN,IT_MELON};
+  for(int pi=0;pi<nPlots;pi++){
+    plotFrame(pi);const Plot*p=&plots[pi];const double hx=p->hx,hz=p->hz;
+    pFence(hx,hz,1.1);
+    pHouse(-hx+3.2,hz-2.6,PAINT[(int)floor(RNG()*6)],(int)floor(RNG()*3));
+    pFlowerBed(-hx+1.6,-0.3);
+    /* beds in rows on the sunny half */
+    const int nb=3+(int)floor(RNG()*3);for(int i=0;i<nb;i++){const int it=CROPS[(int)floor(RNG()*11)];pBed(1.8+(i%2)*3.9,-hz+1.6+(i/2)*1.9,0,it);}
+    /* fruit trees at the back and along the side */
+    const int nt=3+(int)floor(RNG()*2);for(int i=0;i<nt;i++)pFruitTree(-1.0+(i+0.5)*(7.4/nt)+rr(-0.4,0.4),rr(4.0,5.6),TREES[(int)floor(RNG()*5)]);
+    /* berry bushes along the left fence */
+    for(int i=0;i<2;i++)pBush(-hx+0.9,-hz+1.3+i*1.5,BUSHES[(int)floor(RNG()*3)]);
+    pBush(1.2,-hz+0.8,BUSHES[(int)floor(RNG()*3)]);
+    /* sunflowers along the front fence */
+    pBed(-hx+4.6,-hz+0.9,0,IT_SEEDS);
+    pTable(-1.0,0.8);
+    pBench(2.4,1.2,0,(int)(RNG()<0.4));
+    if(pi%2==0)pWell(-3.0,-3.0);else pDecor(-1.6,-2.4,4);
+    if(pi%4==3)pDecor(hx-2.2,0.8,5);else if(pi%3!=1)pHives(hx-3.2,0.2);else pGreenhouse(hx-2.0,0.9,RNG()<0.5?IT_TOMATO:IT_CUKE);
+    if(pi%2==1)pCoop(-hx+2.2,-1.9);else pDecor(-hx+2.2,-1.9,1);
+    pDecor(hx-0.9,hz-0.9,0);
+    if(RNG()<0.6)pDecor(3.75,-hz+5.3,3);
+    if(RNG()<0.5)pDecor(-0.5,2.7,2);
+    /* tall grass and nettles everywhere the gardeners lost the fight */
+    {MB mb;mbInit(&mb,32);for(int k=0;k<40;k++){const double x=rr(-hx,hx),z=rr(-hz,hz);weeds(&mb,x,z,rr(0.3,1.1),4,cjit(0.34,0.58,0.24,0.1));}
+      for(int k=0;k<12;k++){const double x=rr(-hx,hx),z=rr(-hz,hz);lushBlob(&mb,x,0.15,z,0.3,0.25,0.3,cjit(0.3,0.54,0.22,0.12),k);
+        if(RNG()<0.5)flowerDots(&mb,x,0.4,z,0.04,4,RNG()<0.5?CL(0.98,0.98,0.95):CL(0.98,0.85,0.2));}
+      pStatic(&mb,0,0,0,0);} /* peaceSettle() seats these on the ground */
+    const int ng=1+(int)(RNG()<0.6);for(int i=0;i<ng;i++)pGardener(rr(-2,3),rr(-3,2));
+  }
+  rngState=saved;
+}
+/* the plot-wide weed batch is placed at the plot centre's height: re-seat each triangle on the terrain */
+static void peaceSettle(void){
+  for(int s=0;s<nPST;s++){Static*o=&PSTv[s];if(o->r<6)continue;
+    for(int t=0;t<o->n;t++){float*q=o->P+t*9;const double cx=(q[0]+q[3]+q[6])/3,cz=(q[2]+q[5]+q[8])/3,lo=fminf(q[1],fminf(q[4],q[7]));const double d=terrainH(cx,cz)-lo;
+      if(fabs(d)<4)for(int k=0;k<3;k++)q[k*3+1]+=(float)d;}}
+}
+static void peaceMeshes(void){
+  MB b;
+  /* sunflower head: brown disc ringed with petals */
+  mbInit(&b,32);mbCyl(&b,0,0,-0.04,0.04,0.55,0.55,10,TX_FLAT,CL(0.36,0.22,0.12),1);
+  for(int i=0;i<14;i++){const double a=i*TAU/14,a1=a+0.22,a2=a-0.22;mbTri(&b,V(cos(a1)*0.5,0,sin(a1)*0.5),V(cos(a)*1.0,0,sin(a)*1.0),V(cos(a2)*0.5,0,sin(a2)*0.5),TX_FLAT,CL(1,0.82,0.12),7,1,NULL,NULL);}
+  mbXf(&b,0,mRX(M_PI/2-0.35));M_PSUN=mbMesh(&b);
+  mbInit(&b,32);mbCyl(&b,0,0,-1,0.25,0.15,1,6,TX_FLAT,W1,1);M_PCONE=mbMesh(&b);
+  mbInit(&b,32);mbCyl(&b,0,0,0,0.12,0.06,0.06,7,TX_FLAT,CL(0.95,0.66,0.12),1);mbCyl(&b,0,0,0.12,0.15,0.065,0.065,7,TX_FLAT,CL(0.95,0.95,0.9),1);M_PJAR=mbMesh(&b);
+  mbInit(&b,32);mbCyl(&b,0,0,0,0.26,0.12,0.11,7,TX_FLAT,CL(0.3,0.6,0.36),1);{const int st=b.n;mbCyl(&b,0,0,0,0.32,0.02,0.03,4,TX_FLAT,CL(0.3,0.6,0.36),1);mbXf(&b,st,mC(2,mT(0,0.08,0.1),mRX(1.0)));}
+  mbBox(&b,-0.01,0.26,-0.1,0.01,0.34,0.1,TX_FLAT,CL(0.25,0.5,0.3),NULL);M_PCAN=mbMesh(&b);
+  mbInit(&b,32);mbBox(&b,-0.018,0,-0.018,0.018,1.4,0.018,TX_PLANK,W1,NULL);mbBox(&b,-0.09,1.38,-0.02,0.09,1.42,0.14,TX_DRONE,W1,NULL);M_PHOE=mbMesh(&b);
+}
+
+/* ---- simulation ---- */
+static int ripeSlot(const PThing*t){int best=-1;double bg=0.999;for(int i=0;i<t->ns;i++)if(t->gr[i]>bg){bg=t->gr[i];best=i;}return best;}
+static int ripeCount(const PThing*t){int n=0;for(int i=0;i<t->ns;i++)if(t->gr[i]>=1)n++;return n;}
+static int basketTotal(void){int n=0;for(int i=0;i<IT_COUNT;i++)n+=basket[i];return n;}
+static void sndPluck(void){sndNoise(0,0.05,FT_BP,1900,3,0.12,0,0);sndTone(0,0.07,OSC_SINE,820,520,0.07,0,0);}
+static void sndChirp(double pan){const double f=rnd(2600,4200);const int n=2+(int)(frand()*3);for(int i=0;i<n;i++)sndTone(i*0.11,0.07,OSC_SINE,f,f*rnd(1.1,1.4),0.025,pan,0);}
+static void sndPour(void){sndNoise(0,0.7,FT_BP,2200,0.8,0.08,0,3200);}
+static void gWant(Gard*g){
+  /* ask for something this plot or a neighbour grows */
+  int cand[32],nc=0;for(int i=0;i<nPth&&nc<32;i++){const PThing*t=&pth[i];if((t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED||t->k==PK_HIVE||t->k==PK_COOP)&&hyp2(t->x-g->x,t->z-g->z)<45)cand[nc++]=t->k==PK_HIVE?IT_HONEY:t->k==PK_COOP?IT_EGG:t->it;}
+  if(!nc){g->want=-1;return;}
+  g->want=cand[(int)floor(frand()*nc)];const int big=ITM[g->want].sz>0.2||g->want==IT_HONEY;g->wantN=big?1+(int)floor(frand()*2):g->want==IT_EGG?2+(int)floor(frand()*3):3+(int)floor(frand()*5);
+}
+static void peaceUse(void){
+  if(pSit){pSit=0;PL.crouch=0;return;}
+  if(pTgtG>=0){Gard*g=&gard[pTgtG];g->st=3;g->t=0;g->talkYaw=atan2(PL.x-g->x,PL.z-g->z);char b[160];
+    if(!g->met){g->met=1;snprintf(b,sizeof b,"They call me \"%s\". %s",GNAME[g->name],GLINES[(int)floor(frand()*NGL)]);pSay(g,b);if(g->want<0)gWant(g);return;}
+    if(g->want>=0&&basket[g->want]>=g->wantN){basket[g->want]-=g->wantN;const int pts=60+g->wantN*15+(int)(ITM[g->want].sz*200);score+=pts;pGifts++;g->gifts++;
+      snprintf(b,sizeof b,"Dyakuyu! That's %s sorted. Here, have some honey.",ITM[g->want].dish);pSay(g,b);basket[IT_HONEY]++;
+      char t[96];snprintf(t,sizeof t,"GIFT FOR \"%s\" +%d \xc2\xb7 GOT A HONEY JAR",GNAME[g->name],pts);toast(t,0xff7dff8a,2.6);sndCheckpoint();g->want=-1;return;}
+    if(g->want<0)gWant(g);
+    if(g->want>=0&&frand()<0.6){snprintf(b,sizeof b,"Bring me %d %s? I'm making %s.",g->wantN,g->wantN>1?ITM[g->want].many:ITM[g->want].one,ITM[g->want].dish);pSay(g,b);}
+    else pSay(g,GLINES[(int)floor(frand()*NGL)]);
+    return;}
+  if(pTgt<0)return;
+  PThing*t=&pth[pTgt];char b[96];
+  switch(t->k){
+    case PK_TREE:case PK_BUSH:case PK_BED:{const int s=ripeSlot(t);
+      if(s>=0){t->gr[s]=0;basket[t->it]++;pHarv++;score+=10;sndPluck();
+        const float*q=t->sp[s];const double x=t->x+q[0],y=t->y+q[1],z=t->z+q[2];
+        for(int i=0;i<4;i++)addPart((Part){.k=0,.x=x,.y=y,.z=z,.vx=rnd(-1,1),.vy=rnd(0.5,2),.vz=rnd(-1,1),.life=0.5,.max=0.5,.size=0.03,.rot=rnd(0,TAU),.col={0.3,0.6,0.2},.hasCol=1});
+        snprintf(b,sizeof b,"+1 %s  (%d)",ITM[t->it].one,basket[t->it]);toast(b,0xffffe08a,1.2);}
+      else if(pWater>0&&t->wet<=0){pWater--;t->wet=40;score+=5;sndPour();
+        for(int i=0;i<10;i++)addPart((Part){.k=0,.x=t->x+rnd(-t->r,t->r)*0.6,.y=t->y+1.2,.z=t->z+rnd(-t->r,t->r)*0.6,.vx=rnd(-.3,.3),.vy=rnd(-1,0),.vz=rnd(-.3,.3),.life=0.6,.max=0.6,.size=0.04,.col={0.4,0.65,1},.hasCol=1});
+        toast("WATERED \xc2\xb7 IT GROWS FASTER NOW",0xff9fd8ff,1.6);}
+      break;}
+    case PK_HIVE:if(t->cd<=0){basket[IT_HONEY]++;pHarv++;score+=20;t->cd=45;sndNoise(0,0.9,FT_BP,240,6,0.12,0,260);
+        if(frand()<0.3){PL.hurt=mind(1,PL.hurt+0.35);shake+=0.25;toast("+1 HONEY JAR \xc2\xb7 A BEE GOT YOU. WORTH IT.",0xffffc040,2);}else toast("+1 HONEY JAR",0xffffc040,1.4);}break;
+    case PK_COOP:if(t->aux>=1){const int n=(int)t->aux;basket[IT_EGG]+=n;pHarv+=n;score+=8*n;t->aux=0;snprintf(b,sizeof b,"+%d EGG%s",n,n>1?"S":"");toast(b,0xfff4ecd2,1.4);sndPluck();}break;
+    case PK_WELL:if(pWater<8){pWater=8;sndNoise(0,0.5,FT_BP,600,1,0.1,0,1400);sndPour();toast("WATERING CAN FULL \xc2\xb7 8 WATERINGS",0xff9fd8ff,1.8);}
+      else{PL.hp=mind(100,PL.hp+10);PL.stam=100;sndPour();toast("COLD WELL WATER",0xff9fd8ff,1.4);}break;
+    case PK_TABLE:if(t->cd<=0){PL.hp=mind(100,PL.hp+25);PL.stam=100;t->cd=20;score+=5;sndPour();toast("A GLASS OF TEA FROM THE SAMOVAR",0xffffd27a,1.8);}break;
+    case PK_BENCH:case PK_SWING:pSit=1+(t->k==PK_SWING);PL.crouch=1;PL.vx=PL.vz=0;PL.x=t->x;PL.z=t->z;PL.yaw=t->aux+M_PI;swingT=0;
+      toast(t->k==PK_SWING?"YOU SWING A LITTLE. BIRDS. WIND. NOTHING ELSE.":"YOU SIT A WHILE. IT IS QUIET.",0xffe8e4d2,2.4);break;
+    case PK_CAT:t->aux=2.5;score+=5;sndNoise(0,1.4,FT_LP,110,3,0.22,0,0);
+      for(int i=0;i<4;i++)addPart((Part){.k=3,.x=t->x+rnd(-.2,.2),.y=t->y+0.4,.z=t->z+rnd(-.2,.2),.vx=rnd(-.3,.3),.vy=rnd(.6,1.2),.vz=rnd(-.3,.3),.life=0.9,.max=0.9,.size=0.04});
+      toast(t->it==0?"THE CAT PURRS":t->it==1?"THE CAT ALLOWS IT":"THE CAT HEADBUTTS YOUR HAND",0xffffd27a,1.4);break;
+  }
+}
+static int peaceCanRepeat(void){if(pTgt<0||pTgtG>=0)return 0;const PThing*t=&pth[pTgt];return (t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED)&&ripeCount(t)>0;}
+static void peaceEat(void){
+  int best=-1;for(int i=0;i<IT_COUNT;i++)if(basket[i]>0&&i!=IT_HONEY&&(best<0||ITM[i].food<ITM[best].food))best=i;
+  if(best<0&&basket[IT_HONEY]>0)best=IT_HONEY;
+  if(best<0){toast("THE BASKET IS EMPTY",0xffb9b39a,1.2);return;}
+  basket[best]--;PL.hp=mind(100,PL.hp+ITM[best].food*2);PL.stam=mind(100,PL.stam+ITM[best].food*4);sndNoise(0,0.12,FT_BP,1300,1.5,0.12,0,0);sndNoise(0.16,0.1,FT_BP,1100,1.5,0.1,0,0);
+  char b[64];snprintf(b,sizeof b,best==IT_HONEY?"A SPOON OF HONEY":"ATE %s %s",best==IT_EGG?"AN":"A",ITM[best].one);toast(b,0xffffe08a,1.4);
+}
+static void peaceTarget(void){
+  pTgt=-1;pTgtG=-1;pPrompt[0]=0;if(!PL.alive)return;
+  double best=1e9;const double fx=sin(PL.yaw),fz=cos(PL.yaw);
+  for(int i=0;i<nPth;i++){const PThing*t=&pth[i];const double dx=t->x-PL.x,dz=t->z-PL.z,d=hyp2(dx,dz),e=d-t->r;if(e>1.7||fabs(t->y-PL.y)>2.5)continue;
+    const double al=d>0.01?(dx*fx+dz*fz)/d:1;if(al<0.2&&e>0.4)continue;const double sc=e+(1-al)*1.2;if(sc<best){best=sc;pTgt=i;}}
+  for(int i=0;i<nGard;i++){const Gard*g=&gard[i];const double dx=g->x-PL.x,dz=g->z-PL.z,d=hyp2(dx,dz);if(d>2.4)continue;const double al=d>0.01?(dx*fx+dz*fz)/d:1;if(al<0.3)continue;
+    const double sc=d-0.6+(1-al)*1.2;if(sc<best){best=sc;pTgtG=i;pTgt=-1;}}
+  if(pSit){snprintf(pPrompt,sizeof pPrompt,"*F* stand up");return;}
+  if(pTgtG>=0){const Gard*g=&gard[pTgtG];
+    if(g->want>=0&&basket[g->want]>=g->wantN)snprintf(pPrompt,sizeof pPrompt,"*F* give \"%s\" %d %s",GNAME[g->name],g->wantN,g->wantN>1?ITM[g->want].many:ITM[g->want].one);
+    else{snprintf(pPrompt,sizeof pPrompt,"*F* talk to \"%s\"",GNAME[g->name]);}return;}
+  if(pTgt<0){return;}const PThing*t=&pth[pTgt];
+  switch(t->k){
+    case PK_TREE:case PK_BUSH:case PK_BED:{const int n=ripeCount(t);
+      if(n)snprintf(pPrompt,sizeof pPrompt,"*F* pick %s \xc2\xb7 %d ripe",ITM[t->it].one,n);
+      else if(t->wet>0)snprintf(pPrompt,sizeof pPrompt,"%s \xc2\xb7 watered, growing",ITM[t->it].many);
+      else if(pWater>0)snprintf(pPrompt,sizeof pPrompt,"*F* water the %s",ITM[t->it].many);
+      else{snprintf(pPrompt,sizeof pPrompt,"%s \xc2\xb7 not ripe \xc2\xb7 fill a can at a well",ITM[t->it].many);}break;}
+    case PK_HIVE:if(t->cd<=0)snprintf(pPrompt,sizeof pPrompt,"*F* take honey (bees!)");else snprintf(pPrompt,sizeof pPrompt,"the bees are busy \xc2\xb7 %ds",(int)ceil(t->cd));break;
+    case PK_COOP:if(t->aux>=1)snprintf(pPrompt,sizeof pPrompt,"*F* collect %d egg%s",(int)t->aux,t->aux>=2?"s":"");else snprintf(pPrompt,sizeof pPrompt,"no eggs yet");break;
+    case PK_WELL:snprintf(pPrompt,sizeof pPrompt,pWater<8?"*F* fill the watering can":"*F* drink");break;
+    case PK_TABLE:if(t->cd<=0)snprintf(pPrompt,sizeof pPrompt,"*F* tea from the samovar");else snprintf(pPrompt,sizeof pPrompt,"the samovar is heating up");break;
+    case PK_BENCH:snprintf(pPrompt,sizeof pPrompt,"*F* sit");break;
+    case PK_SWING:snprintf(pPrompt,sizeof pPrompt,"*F* swing");break;
+    case PK_CAT:snprintf(pPrompt,sizeof pPrompt,"*F* pet the cat");break;
+  }
+}
+static void updatePeace(double dt){
+  peaceT+=dt;
+  for(int i=0;i<nPth;i++){PThing*t=&pth[i];t->wet=maxd(0,t->wet-dt);t->cd=maxd(0,t->cd-dt);
+    if(t->k==PK_COOP){t->aux=mind(4,t->aux+dt/22);}
+    else if(t->k==PK_CAT)t->aux=maxd(0,t->aux-dt);
+    else{const double rate=(t->wet>0?3.2:1)/(t->k==PK_TREE?55:t->k==PK_BUSH?40:48);for(int s=0;s<t->ns;s++)if(t->gr[s]<1.2)t->gr[s]=(float)mind(1.2,t->gr[s]+rate*dt*(0.7+0.6*hash2(i,s,31)));}}
+  /* gardeners: walk to a plant, work it, sometimes chat */
+  for(int i=0;i<nGard;i++){Gard*g=&gard[i];g->t+=dt;g->lineT=maxd(0,g->lineT-dt);
+    const double pd=hyp2(PL.x-g->x,PL.z-g->z);
+    if(g->st==3){g->yaw+=wrapA(g->talkYaw-g->yaw)*mind(1,dt*6);if(g->t>4.5){g->st=1;g->t=5;}continue;}
+    if(g->st==0){const double dx=g->tx-g->x,dz=g->tz-g->z,d=hyp2(dx,dz);
+      if(d<0.25){g->st=1;g->t=0;if(g->target>=0){const PThing*t=&pth[g->target];g->yaw=atan2(t->x-g->x,t->z-g->z);}}
+      else{const double sp=1.2;g->x+=dx/d*sp*dt;g->z+=dz/d*sp*dt;g->yaw+=wrapA(atan2(dx,dz)-g->yaw)*mind(1,dt*5);g->walk+=dt*sp*2.6;}}
+    else if(g->st==1){
+      if(g->target>=0&&g->tool==1&&pth[g->target].k!=PK_HIVE){PThing*t=&pth[g->target];t->wet=maxd(t->wet,20);
+        if(frand()<dt*12){const double fx=sin(g->yaw),fz=cos(g->yaw);addPart((Part){.k=0,.x=g->x+fx*0.75,.y=terrainH(g->x,g->z)+0.6,.z=g->z+fz*0.75,.vx=fx*0.8,.vy=-0.5,.vz=fz*0.8,.life=0.5,.max=0.5,.size=0.03,.col={0.4,0.65,1},.hasCol=1});}}
+      if(g->tool==0&&g->target>=0&&frand()<dt*3){const double fx=sin(g->yaw),fz=cos(g->yaw);const double x=g->x+fx*1.2,z=g->z+fz*1.2;
+        addPart((Part){.k=0,.x=x,.y=terrainH(x,z)+0.25,.z=z,.vx=rnd(-.4,.4),.vy=rnd(.6,1.3),.vz=rnd(-.4,.4),.life=0.5,.max=0.5,.size=0.04,.rot=rnd(0,TAU)});}
+      if(g->t>8+hash2(i,(int)peaceT,5)*6){
+        /* next job in the same plot */
+        int cand[64],nc=0;for(int k=0;k<nPth&&nc<64;k++){const PThing*t=&pth[k];if(t->plot==g->plot&&(t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED||t->k==PK_HIVE||t->k==PK_TABLE))cand[nc++]=k;}
+        if(nc){g->target=cand[(int)floor(frand()*nc)];const PThing*t=&pth[g->target];double ax=g->x-t->x,az=g->z-t->z;double l=hyp2(ax,az);if(l<0.01){ax=1;az=0;l=1;}
+          const double rd=t->r+(t->k==PK_TREE?0.3:0.55);g->tx=t->x+ax/l*rd;g->tz=t->z+az/l*rd;g->st=0;g->t=0;
+          g->tool=t->k==PK_TREE?2:t->k==PK_BED?(frand()<0.5?0:1):t->k==PK_BUSH?(frand()<0.5?1:2):2;}}
+    }
+    if(g->st!=3&&pd<3&&g->lineT<=0&&frand()<dt*0.15){g->st=3;g->t=2;g->talkYaw=atan2(PL.x-g->x,PL.z-g->z);
+      if(!g->met){char b[160];snprintf(b,sizeof b,"Hey, I'm \"%s\". %s",GNAME[g->name],GLINES[(int)floor(frand()*NGL)]);pSay(g,b);g->met=1;if(g->want<0)gWant(g);}
+      else pSay(g,GLINES[(int)floor(frand()*NGL)]);}
+  }
+  /* hens wander, peck, and scatter from you */
+  for(int i=0;i<nHens;i++){Hen*h=&hens[i];h->t-=dt;h->flee=maxd(0,h->flee-dt);const double pd=hyp2(PL.x-h->x,PL.z-h->z);
+    if(pd<1.8&&h->flee<=0){const double k=3/maxd(pd,0.1);h->tx=h->x+(h->x-PL.x)*k;h->tz=h->z+(h->z-PL.z)*k;h->flee=0.9;if(frand()<0.4)sndTone(0,0.08,OSC_SAW,700,900,0.03,0,0);}
+    const double dx=h->tx-h->x,dz=h->tz-h->z,d=hyp2(dx,dz);
+    if(d>0.1){const double sp=h->flee>0?2.6:0.6;h->x+=dx/d*mind(d,sp*dt);h->z+=dz/d*mind(d,sp*dt);h->yaw+=wrapA(atan2(dx,dz)-h->yaw)*mind(1,dt*8);h->walk+=dt*sp*9;h->peck=0;}
+    else{h->peck+=dt;if(h->t<=0){const Plot*p=&plots[h->plot];plotFrame(h->plot);double nx,nz;lw(rnd(-p->hx+1.5,p->hx-1.5),rnd(-p->hz+1.5,p->hz-1.5),&nx,&nz);
+      h->tx=h->x+clampd(nx-h->x,-3,3);h->tz=h->z+clampd(nz-h->z,-3,3);h->t=rnd(2,6);}}
+  }
+  /* visiting dachas */
+  for(int i=0;i<nPlots;i++){Plot*p=&plots[i];if(p->visited)continue;const double dx=PL.x-p->x,dz=PL.z-p->z,lx=cos(p->yaw)*dx-sin(p->yaw)*dz,lz=sin(p->yaw)*dx+cos(p->yaw)*dz;
+    if(fabs(lx)<p->hx&&fabs(lz)<p->hz){p->visited=1;score+=50;char b[80];snprintf(b,sizeof b,"%s \xc2\xb7 +50",p->n);toast(b,0xff7dff8a,2.4);}}
+  /* summer sounds and a slow heal */
+  birdT-=dt;if(birdT<=0){birdT=rnd(0.8,3.5);sndChirp(rnd(-1,1));}
+  PL.hp=mind(100,PL.hp+dt*1.5);
+  if(pSit){PL.stam=mind(100,PL.stam+dt*30);PL.hp=mind(100,PL.hp+dt*4);swingT+=dt;}
+  for(int i=0;i<nPth;i++){const PThing*t=&pth[i];if(t->k!=PK_TABLE)continue;if(hyp2(t->x-PL.x,t->z-PL.z)<30&&frand()<dt*2.5)
+    addPart((Part){.k=1,.x=t->x+t->sp[0][0],.y=t->y+1.3,.z=t->z+t->sp[0][2],.vx=rnd(-.05,.05),.vy=rnd(.3,.5),.vz=rnd(-.05,.05),.life=2,.max=2,.size=rnd(.04,.07),.rot=rnd(0,TAU),.rv=.3,.grow=0.6});}
+  peaceTarget();
+}
+
+/* ---- drawing ---- */
+static void drawProduce(const PThing*t,int i){
+  const ItemDef*d=&ITM[t->it];const double g=t->gr[i];if(g<0.2)return;
+  const double k=clampd((g-0.45)/0.55,0,1),s=d->sz*(0.45+0.55*mind(1,g));
+  const double col[3]={d->g[0]+(d->c[0]-d->g[0])*k,d->g[1]+(d->c[1]-d->g[1])*k,d->g[2]+(d->c[2]-d->g[2])*k};
+  const double x=t->x+t->sp[i][0],y=t->y+t->sp[i][1],z=t->z+t->sp[i][2];
+  if(t->it==IT_SEEDS){drawMeshO(&M_PSUN,mC(3,mT(x,y,z),mRY(t->aux+M_PI),mS(s,s,s)),DO());return;}
+  if(t->it==IT_CARROT){drawMeshO(&M_PCONE,mC(2,mT(x,y+s*0.3,z),mS(s,s*2.2,s)),DO(.tint=col));return;}
+  const Mesh*m=s<0.06?&M_OCTA:&M_ICO;const double ay=d->ay;
+  M34 Mw=mC(2,mT(x,y-(ay>1.5?s*ay*0.5:0)+(t->k==PK_BED&&ay<1?s*ay*0.6:0),z),mS(s,s*ay,s));
+  if(t->it==IT_PEAR)Mw=mC(2,mT(x,y-s*0.3,z),mS(s,s*ay,s));
+  drawMeshO(m,Mw,DO(.tint=col));
+}
+static void drawGardener(const Gard*g){
+  const double gy=terrainH(g->x,g->z),walking=g->st==0,ph=g->walk,amp=walking?1:0,tt=peaceT*1.0+g->x;
+  int tool=g->tool;double bend=0,armL=0,armR=0,armRz=0;
+  if(g->st==1){if(tool==0){const double s=maxd(0,sin(tt*3.6));bend=0.3+0.25*s;armL=armR=-1.0-0.9*s;}
+    else if(tool==1){bend=0.15;armR=-0.9;armL=-0.2;}
+    else{bend=-0.1;armL=-0.7;armR=-2.6+0.3*sin(tt*2.3);}}
+  else if(g->st==3){armR=-0.7+0.35*sin(tt*5);armRz=0.2;armL=0.1;}
+  const M34 root=mC(2,mT(g->x,gy,g->z),mRY(g->yaw));
+  const M34 hips=mMul(root,mT(0,0.95+fabs(sin(ph))*0.04*amp,0));
+  const M34 torso=mMul(hips,mRX(0.06*amp+bend));
+  setWire(120,255,160);
+  static const double Wt[3]={1,1,1},SK[3]={1.05,0.92,0.85},BO[3]={0.45,0.4,0.36};
+  const double*sh=SHIRTS[g->shirt];
+  part3(torso,0,0.3,0,0.42,0.6,0.24,TX_FLAT,sh);
+  const M34 head=mMul(torso,mT(0,0.72,0.02));part3(head,0,0,0,0.2,0.22,0.22,TX_SKIN,SK);
+  static const double HC[4][3]={{0.9,0.86,0.72},{0.4,0.46,0.3},{0.86,0.24,0.2},{0.3,0.3,0.32}};
+  if(g->hat==0){part3(head,0,0.1,0,0.42,0.03,0.42,TX_FLAT,HC[0]);part3(head,0,0.16,0,0.24,0.1,0.24,TX_FLAT,HC[0]);}
+  else if(g->hat==1){part3(head,0,0.1,0,0.24,0.1,0.25,TX_OLIVE,Wt);part3(head,0,0.08,0.15,0.22,0.03,0.14,TX_OLIVE,Wt);}
+  else if(g->hat==2)part3(head,0,0.09,0,0.23,0.08,0.24,TX_FLAT,HC[2]);
+  for(int side=-1;side<=1;side+=2){
+    const double q=ph+(side>0?0:M_PI),a=sin(q)*0.75*amp,kneel=g->st==1&&tool==0?0.2:0;
+    const M34 hip=mMul(hips,mC(2,mT(side*0.12,0,0),mRX(-a+kneel)));part3(hip,0,-0.22,0,0.17,0.46,0.18,TX_CAMO,Wt);
+    const M34 knee=mMul(hip,mC(2,mT(0,-0.45,0),mRX(maxd(0,sin(q-1.3))*1.1*amp)));part3(knee,0,-0.21,0,0.15,0.44,0.16,TX_CAMO,Wt);part3(knee,0,-0.45,0.05,0.16,0.1,0.28,TX_DRONE,BO);
+    const double arm=side>0?armR:armL,sw=walking?-sin(q)*0.55:0;
+    const M34 shd=mMul(torso,mC(3,mT(side*0.27,0.55,0),mRX(arm+sw),mRZ(side*(-0.08-(side>0?armRz:0)))));part3(shd,0,-0.12,0,0.13,0.26,0.13,TX_FLAT,sh);
+    const M34 el=mMul(shd,mC(2,mT(0,-0.26,0),mRX(g->st==1&&tool==2?0:-0.25)));part3(el,0,-0.14,0,0.1,0.28,0.1,TX_SKIN,SK);
+    const M34 hand=mMul(el,mT(0,-0.3,0));
+    if(side>0){if(tool==0&&g->st!=3)drawMesh(&M_PHOE,mMul(hand,mC(2,mRX(M_PI/2+0.2),mT(0,-0.7,0))));
+      else if(tool==1)drawMesh(&M_PCAN,mMul(hand,mC(2,mT(0,-0.2,0),mRX(g->st==1?0.6:0))));}
+    else if(tool==2&&g->st!=0)part3(hand,0,-0.05,0.05,0.18,0.12,0.24,TX_HAY,Wt);
+  }
+}
+static void drawHen(const Hen*h){
+  static const double HC[3][3]={{0.95,0.93,0.88},{0.7,0.42,0.2},{0.3,0.26,0.24}},RD[3]={0.9,0.12,0.1},YL[3]={1,0.75,0.2};
+  const double gy=terrainH(h->x,h->z),bob=fabs(sin(h->walk))*0.03,pk=h->peck>0?maxd(0,sin(h->peck*7))*0.6:0;
+  const M34 root=mC(2,mT(h->x,gy+0.2+bob,h->z),mRY(h->yaw));
+  part3(root,0,0,0,0.2,0.18,0.3,TX_FLAT,HC[h->col]);part3(root,0,0.06,-0.17,0.14,0.16,0.08,TX_FLAT,HC[h->col]);
+  const M34 nk=mMul(root,mC(2,mT(0,0.08,0.12),mRX(pk)));part3(nk,0,0.12,0.04,0.11,0.13,0.11,TX_FLAT,HC[h->col]);part3(nk,0,0.2,0.04,0.03,0.05,0.08,TX_FLAT,RD);part3(nk,0,0.12,0.12,0.04,0.03,0.06,TX_FLAT,YL);
+  part3(root,-0.05,-0.15,0,0.02,0.12,0.02,TX_FLAT,YL);part3(root,0.05,-0.15,0,0.02,0.12,0.02,TX_FLAT,YL);
+}
+static void drawCat(const PThing*t){
+  static const double C[3][3]={{0.95,0.6,0.25},{0.45,0.45,0.48},{0.12,0.1,0.1}};const double*c=C[t->it%3];
+  const double wag=sin(peaceT*(t->aux>0?7:1.5)+t->ph)*0.5,pur=t->aux>0?sin(peaceT*30)*0.01:0;
+  const M34 root=mC(2,mT(t->x,t->y+0.11+pur,t->z),mRY(t->ph));
+  part3(root,0,0,0,0.22,0.2,0.4,TX_FLAT,c);const M34 hd=mMul(root,mT(0,0.12,0.22));part3(hd,0,0,0,0.18,0.15,0.14,TX_FLAT,c);
+  part3(hd,-0.06,0.1,0,0.04,0.06,0.03,TX_FLAT,c);part3(hd,0.06,0.1,0,0.04,0.06,0.03,TX_FLAT,c);
+  part3(mMul(root,mC(2,mT(0,0,-0.2),mRY(wag))),0,0.02,-0.18,0.04,0.04,0.34,TX_FLAT,c);
+}
+static void drawPeace(void){
+  if(!peace)return;
+  for(int i=0;i<nPth;i++){const PThing*t=&pth[i];const double dc=hyp2(t->x-CX,t->z-CZ);if(dc>60)continue;
+    if(t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED){setWire(255,140,90);for(int s=0;s<t->ns;s++)drawProduce(t,s);}
+    else if(t->k==PK_HIVE&&dc<30){setWire(255,220,80);static const double BY[3]={1,0.8,0.1};for(int b=0;b<6;b++){const double a=peaceT*(1.5+b*0.3)+b*1.1+t->ph;
+        drawMeshO(&M_OCTA,mC(2,mT(t->x+sin(a)*0.7,t->y+1.0+0.3*sin(a*1.7),t->z+cos(a*1.3)*0.7),mS(0.025,0.02,0.025)),DO(.tint=BY));}
+      if(t->cd<=0)drawMesh(&M_PJAR,mT(t->x,t->y+0.92,t->z));}
+    else if(t->k==PK_COOP&&t->aux>=1){static const double EG[3]={0.96,0.92,0.82};for(int e=0;e<(int)t->aux;e++)drawMeshO(&M_ICO,mC(2,mT(t->x-0.3+e*0.18,t->y+0.37,t->z-0.25),mS(0.035,0.045,0.035)),DO(.tint=EG));}
+    else if(t->k==PK_CAT&&dc<40){setWire(255,200,120);drawCat(t);}
+    else if(t->k==PK_SWING&&dc<40){setWire(255,200,120);const double sw=pSit==2&&hyp2(PL.x-t->x,PL.z-t->z)<0.5?sin(swingT*1.8)*0.35:sin(peaceT*0.7+t->ph)*0.05;static const double WD[3]={0.7,0.58,0.44},CU[3]={0.95,0.85,0.6};
+      const M34 piv=mC(3,mT(t->x,t->y+2.2,t->z),mRY(t->aux),mRX(sw));part3(piv,0,-1.75,0,1.6,0.06,0.45,TX_PLANK,WD);part3(piv,0,-1.45,0.2,1.6,0.6,0.06,TX_PLANK,WD);part3(piv,0,-1.68,-0.02,1.5,0.06,0.4,TX_FLAT,CU);
+      for(int s=-1;s<=1;s+=2)part3(piv,s*0.78,-0.88,0,0.02,1.75,0.02,TX_FLAT,WD);}
+  }
+  for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<70)drawGardener(&gard[i]);
+  setWire(255,240,200);for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<50)drawHen(&hens[i]);
+}
+
+/* ---- switching ---- */
+static void togglePeace(void){
+  if(gstate!=GS_PLAY||!PL.alive)return;
+  peace=!peace;rtStaticsBuilt=-1;
+  if(peace){
+    if(!peaceBuilt){peaceBuild();peaceSettle();}
+    nMunis=0;OBJ.on=0;PL.reload=0;birdT=0.5;pSit=0;
+    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,3);toast("Visit the dachas \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,4);
+    sndTone(0,0.5,OSC_SINE,523,523,0.06,0,1);sndTone(0.25,0.5,OSC_SINE,659,659,0.06,0,1);sndTone(0.5,0.9,OSC_SINE,784,784,0.06,0,1);
+  }else{
+    pSit=0;PL.crouch=0;spawnT=6;fpvT=18;nextObjective();
+    toast("WAR. DRONES INBOUND.",0xffff5a3c,3);sndTone(0,0.4,OSC_SQUARE,330,220,0.06,0,0);
+  }
+}
+
+static void peaceReset(void){peace=0;pSit=0;pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+  for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   if(gstate==GS_ESCAPE){renderEscape();return;}
   double cx,cy,cz,yaw,pit;
@@ -2615,14 +3275,14 @@ static void render3D(void){
   triCount=0;
   if(LUSHY){
     lushInit();drawSky();memset(zb,0,sizeof(float)*W*H);
-    drawTerrainLush();drawStatics(statics,nStatics);drawStatics(LSTv,nLST);drawScenery();
+    drawTerrainLush();drawStatics(statics,nStatics);if(peace)drawStatics(PSTv,nPST);drawStatics(LSTv,nLST);drawScenery();
     drawDynamic();drawWater();drawBlended();if(MODE==4)lushUnderwater();
   }else{
     drawSky();memset(zb,0,sizeof(float)*W*H);
-    setWire(50,230,90);drawTerrain();drawStatics(statics,nStatics);
+    setWire(50,230,90);drawTerrain();drawStatics(statics,nStatics);if(peace){setWire(150,255,120);drawStatics(PSTv,nPST);}
     drawDynamic();drawBlended();
   }
-  if(gstate!=GS_MENU&&!thirdPerson&&PL.alive)drawViewModel();
+  if(gstate!=GS_MENU&&!thirdPerson&&PL.alive&&!peace)drawViewModel();
   if(MODE==RTM){rtResolve();lushUnderwater();}
   if(LUSHY)drawFlare();
 }
@@ -3121,6 +3781,44 @@ static void drawEscapeHUD(void){
   snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-8*s,RGBA(230,226,200,.5),11*s,AL_CENTER);
 }
 
+/* PEACE HUD: harvest stats, basket, prompt, speech bubbles, the nearest dacha on the compass */
+static void drawPeaceHUD(double c0,double y0,double cw,double span){
+  const double s=UI,w=CW,h=CH;char b[160];
+  /* nearest dacha you haven't visited (or the nearest one once you've seen them all) */
+  {int bi=-1;double bd=1e9;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const double d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>9){bd=d;bi=i;}}
+    if(bi>=0){const Plot*p=&plots[bi];const double an=wrapA(atan2(p->x-PL.x,p->z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
+      snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",p->n,(int)jsround(bd));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}}
+  /* speech bubbles over the gardeners */
+  for(int i=0;i<nGard;i++){const Gard*g=&gard[i];if(g->lineT<=0)continue;double pp[3];if(!projectPt(g->x,terrainH(g->x,g->z)+2.2,g->z,pp)||pp[2]>22)continue;
+    const double X=pp[0]/W*w,Y=pp[1]/H*h,fs=13*s,tw=textW(g->line,fs,0)+16*s;gAlpha=mind(1,g->lineT/0.5);
+    fillRect(X-tw/2,Y-44*s,tw,40*s,RGBA(16,22,14,.78));strokeRect(X-tw/2,Y-44*s,tw,40*s,1,RGBA(125,255,138,.5));tri2(X,Y-2*s,6*s,M_PI,RGBA(16,22,14,.78));
+    snprintf(b,sizeof b,"\"%s\"",GNAME[g->name]);txt(b,X-tw/2+8*s,Y-28*s,HEX(0x7dff8a),11*s,AL_LEFT);txt(g->line,X-tw/2+8*s,Y-11*s,HEX(0xf2efe4),fs,AL_LEFT);
+    if(g->want>=0){snprintf(b,sizeof b,"wants %d %s",g->wantN,g->wantN>1?ITM[g->want].many:ITM[g->want].one);txt(b,X+tw/2-8*s,Y-28*s,HEX(0xffd400),11*s,AL_RIGHT);}
+    gAlpha=1;}
+  /* stats */
+  txt("PEACE",16*s,30*s,HEX(0x7dff8a),22*s,AL_LEFT);
+  snprintf(b,sizeof b,"SCORE %d",(int)floor(score));txt(b,110*s,30*s,HEX(0xffd400),16*s,AL_LEFT);
+  int nv=0;for(int i=0;i<nPlots;i++)nv+=plots[i].visited;
+  snprintf(b,sizeof b,"HARVEST %d \xc2\xb7 GIFTS %d \xc2\xb7 DACHAS %d/%d",pHarv,pGifts,nv,nPlots);txt(b,16*s,52*s,HEX(0xe8e4d2),13*s,AL_LEFT);
+  txt("P back to war",16*s,70*s,HEX(0xb9b39a),12*s,AL_LEFT);
+  /* bars */
+  txt(pSit?"RESTING":"PEACEFUL",16*s,h-78*s,HEX(0x7dff8a),16*s,AL_LEFT);
+  bar(16*s,h-62*s,220*s,14*s,PL.hp/100,HEX(0x5fd35f));snprintf(b,sizeof b,"%d",(int)ceil(PL.hp));txt(b,246*s,h-50*s,HEX(0xe8e4d2),14*s,AL_LEFT);
+  bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
+  /* basket */
+  {const double ax=w-20*s;double y=h-24*s;
+    snprintf(b,sizeof b,"WATERING CAN %d/8",pWater);txt(b,ax,y,pWater?HEX(0x9fd8ff):HEX(0x8a8f96),13*s,AL_RIGHT);y-=20*s;
+    int shown=0;for(int i=IT_COUNT-1;i>=0;i--){if(!basket[i])continue;if(shown==9){txt("\xe2\x80\xa6",ax,y,HEX(0xe8e4d2),13*s,AL_RIGHT);y-=18*s;break;}
+      snprintf(b,sizeof b,"%d %s",basket[i],basket[i]>1?ITM[i].many:ITM[i].one);txt(b,ax,y,HEX(0xf2efe4),13*s,AL_RIGHT);
+      const double tw=textW(b,13*s,0);fillRect(ax-tw-16*s,y-10*s,10*s,10*s,RGBA((int)(ITM[i].c[0]*255),(int)(ITM[i].c[1]*255),(int)(ITM[i].c[2]*255),1));y-=18*s;shown++;}
+    txt(basketTotal()?"BASKET \xc2\xb7 R eat":"BASKET (empty)",ax,y-4*s,HEX(0xffd400),14*s,AL_RIGHT);}
+  /* the action prompt: "*F* pick ..." -> a key chip and the text */
+  if(pPrompt[0]){const double fs=17*s,y=h*0.58;const char*p=pPrompt;int key=0;if(!strncmp(p,"*F* ",4)){p+=4;key=1;}
+    const double tw=textW(p,fs,0),kw=key?fs*1.4+8*s:0,x0=w/2-(tw+kw)/2;
+    fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,.45));
+    if(key){fillRect(x0,y-fs-1*s,fs*1.4,fs+6*s,HEX(0xffd400));txt("F",x0+fs*0.7,y,HEX(0x1a1a12),fs,AL_CENTER);}
+    txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
+}
 static void drawHUD(void){
   const double s=UI,w=CW,h=CH;char b[160];
   if(gstate==GS_ESCAPE){drawEscapeHUD();return;}
@@ -3134,7 +3832,7 @@ static void drawHUD(void){
     if(PL.deathT>1.3)txt("signal lost\xe2\x80\xa6",w/2,h*0.42+30*s,HEX(0x9fd8ff),16*s,AL_CENTER);
     return;}
   /* drone detector brackets */
-  for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead||d->state==DS_FALL)continue;const double dist=hyp3(d->x-CX,d->y-CY,d->z-CZ);if(dist>80)continue;double pp[3];if(!projectPt(d->x,d->y,d->z,pp))continue;
+  if(!peace)for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead||d->state==DS_FALL)continue;const double dist=hyp3(d->x-CX,d->y-CY,d->z-CZ);if(dist>80)continue;double pp[3];if(!projectPt(d->x,d->y,d->z,pp))continue;
     const double X=pp[0]/W*w,Y=pp[1]/H*h;if(X<0||X>w||Y<0||Y>h)continue;const double r=maxd(9*s,d->cfg->rad*d->cfg->scale*1.6*FOC/pp[2]*(w/W));
     const uint32_t col=d->type==DT_FPV?HEX(0xff9a1f):d->type==DT_HEAVY?HEX(0xff2d55):HEX(0xff3b30);bracket(X,Y,r,col);snprintf(b,sizeof b,"%s%dm",d->type==DT_FPV?"FPV ":"",(int)jsround(dist));txt(b,X,Y+r+13*s,col,11*s,AL_CENTER);}
   /* crosshair */
@@ -3148,10 +3846,11 @@ static void drawHUD(void){
   static const char*CP[8]={"N","NE","E","SE","S","SW","W","NW"};
   for(int deg=0;deg<360;deg+=15){const double an=wrapA(deg*M_PI/180-PL.yaw);if(fabs(an)>span/2)continue;const double x=c0+an/(span/2)*cw/2;const int maj=deg%45==0;
     fillRect(x-s,y0-(maj?12:6)*s,2*s,(maj?10:5)*s,maj?HEX(0xffffff):RGBA(255,255,255,.45));if(maj)txt(CP[deg/45],x,y0+10*s,deg==0?HEX(0xffd400):HEX(0xdddddd),11*s,AL_CENTER);}
-  for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead)continue;const double dist=hyp2(d->x-PL.x,d->z-PL.z);if(dist>95)continue;
+  if(!peace)for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead)continue;const double dist=hyp2(d->x-PL.x,d->z-PL.z);if(dist>95)continue;
     const double an=wrapA(atan2(d->x-PL.x,d->z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0+20*s,5*s,0,d->type==DT_FPV?HEX(0xff9a1f):HEX(0xff3b30));}
   if(OBJ.on){const double an=wrapA(atan2(OBJ.x-PL.x,OBJ.z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
     snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",OBJ.n,(int)jsround(hyp2(OBJ.x-PL.x,OBJ.z-PL.z)));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}
+  if(peace){drawPeaceHUD(c0,y0,cw,span);goto toasts;}
   /* stats */
   snprintf(b,sizeof b,"SCORE %d",(int)floor(score));txt(b,16*s,30*s,HEX(0xffd400),20*s,AL_LEFT);
   {char t[16];fmtTime(t,sizeof t,gameT);snprintf(b,sizeof b,"WAVE %d   %s",wave,t);txt(b,16*s,52*s,HEX(0xe8e4d2),14*s,AL_LEFT);}
@@ -3176,10 +3875,11 @@ static void drawHUD(void){
   if(inc)txt("\xe2\x96\xbc INCOMING \xe2\x80\x94 MOVE! \xe2\x96\xbc",w/2,h*0.3,blink?HEX(0xff3b30):HEX(0xffffff),26*s,AL_CENTER);else if(over)txt("DRONE OVERHEAD",w/2,h*0.3,HEX(0xff9a1f),22*s,AL_CENTER);
   if(fpv){snprintf(b,sizeof b,"FPV INBOUND %dm",(int)jsround(fd));txt(b,w/2,h*0.3+30*s,blink?HEX(0xff9a1f):HEX(0xffd400),20*s,AL_CENTER);
     const double an=wrapA(atan2(fpv->x-PL.x,fpv->z-PL.z)-PL.yaw);tri2(cx+sin(an)*80*s,cy-cos(an)*80*s,12*s,an,HEX(0xff9a1f));}
+  toasts:
   /* toasts */
   for(int i=0;i<nToasts;i++){gAlpha=mind(1,toasts[i].t/0.4);txt(toasts[i].s,w/2,h*0.64+i*24*s,toasts[i].c,17*s,AL_CENTER);gAlpha=1;}
   if(gameT<14&&PL.inTrench)txt("In a trench: SPACE against the wall to climb out",w/2,h*0.78,HEX(0xe8e4d2),14*s,AL_CENTER);
-  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-6] renderer  [ ] res  V cam  M mute",MODES[MODE],W,H,fps,triCount);
+  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-6] renderer  [ ] res  V cam  P peace  M mute",MODES[MODE],W,H,fps,triCount);
   txt(b,w/2,h-8*s,RGBA(230,226,200,.5),11*s,AL_CENTER);
 }
 
@@ -3265,6 +3965,7 @@ static double menuLayout(double m,int draw){
   {const double fs=12.5*m,lh=fs*1.75;
     y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "6* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*P* peace mode: the drones leave, the dachas bloom \xc2\xb7 *F* use \xc2\xb7 *R* eat",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
   y+=10*m;
   {const double fs=13*m,lh=fs*1.6;
@@ -3400,10 +4101,11 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case 'v':if(!rep)thirdPerson=!thirdPerson;break;
     case 'm':if(!rep)toggleMute();break;
     case 'c':if(!rep&&gstate==GS_PLAY)PL.crouch=!PL.crouch;break;
-    case 'r':if(gstate==GS_PLAY)startReload();break;
+    case 'r':if(gstate==GS_PLAY){if(peace){if(!rep)peaceEat();}else startReload();}break;
     case ' ':if(!rep)PL.jumpBuf=0.18;break;
     case XK_Return:case XK_KP_Enter:if(gstate!=GS_PLAY&&ovVisible)goAction();break;
-    case 'p':case XK_Escape:if(gstate==GS_PLAY)pauseGame();else if(gstate==GS_ESCAPE)ceSkip();break;
+    case 'p':if(!rep&&gstate==GS_PLAY)togglePeace();else if(gstate==GS_ESCAPE)ceSkip();break;
+    case XK_Escape:if(gstate==GS_PLAY)pauseGame();else if(gstate==GS_ESCAPE)ceSkip();break;
     case XK_F11:if(!rep)toggleFullscreen();break;
   }
 }
@@ -3507,10 +4209,10 @@ static void update(double dt){
   if(gstate==GS_PAUSE)return;
   if(gstate==GS_ESCAPE){updateEscape(dt);int j=0;for(int i=0;i<nToasts;i++){toasts[i].t-=dt;if(toasts[i].t>0)toasts[j++]=toasts[i];}nToasts=j;return;}
   if(gstate==GS_PLAY){
-    gameT+=dt;updateConceal();updatePlayer(dt);weapon(dt);director(dt);
-    if(PL.alive)score+=dt*wave;
+    gameT+=dt;updateConceal();updatePlayer(dt);weapon(dt);if(peace)updatePeace(dt);else director(dt);
+    if(PL.alive&&!peace)score+=dt*wave;
     if(PL.alive&&PL.hp<30){hbT-=dt;if(hbT<=0){hbT=0.85;sndTone(0,0.12,OSC_SINE,60,45,0.2,0,0);sndTone(0.18,0.12,OSC_SINE,55,40,0.14,0,0);}}
-    ambT-=dt;if(ambT<=0){ambT=rnd(5,13);sndExplosion(rnd(300,900),rnd(-1,1),rnd(0.8,1.6));}
+    ambT-=dt;if(ambT<=0&&!peace){ambT=rnd(5,13);sndExplosion(rnd(300,900),rnd(-1,1),rnd(0.8,1.6));}
   }else if(gstate==GS_DEAD){PL.deathT+=dt;if(PL.deathT>1.2)releaseMouse();if(PL.deathT>2.2&&!deadShown){deadShown=1;startEscape();}}
   else if(gstate==GS_MENU){menuT+=dt;menuDemo(dt);}
   updateDrones(dt);updateMunis(dt);updateParts(dt);updateObjective(dt);
