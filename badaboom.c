@@ -223,6 +223,9 @@ static int MODE=0;static const char*MODES[]={"VIRTUA","QUAKE","PSX","VECTOR","LU
 #define RTM 5  /* hybrid path tracer: raster G-buffer + BVH-traced sun shadows and bounce light */
 /* RAYTRACE G-buffer: albedo, world normal, flags (1 lit, 2 self-lit, |4 viewmodel), additive emission */
 static uint32_t*gAlb=NULL,*gEmi=NULL;static float*gNrm=NULL;static uint8_t*gFlg=NULL;
+/* RAYTRACE water layer: nearest water surface per pixel (1/z, colour, opacity, normal), traced for reflections */
+static float*gWz=NULL,*gWn=NULL;static uint32_t*gWc=NULL;static uint8_t*gWa=NULL;
+#define LUSHY (MODE==4||MODE==RTM)  /* the LUSH world (flat colours, scenery, water) is also what the path tracer lights */
 static void rtResize(void);
 static void setRes(void){
   int L=RES[resIdx];double k=(double)L/(CW>CH?CW:CH);
@@ -256,7 +259,7 @@ static double PV[24],CVv[15];
 static const uint32_t*MT=TEXD[0];
 static double MLR=1,MLG=1,MLB=1,MCR=0,MCG=0,MCB=0,MA=1,ZS=1;
 static int MBL=0,MTWO=0,NOFOG=0,SNAP=0,AFF=0;
-static double MTR=1,MTG=1,MTB=1,RNX=0,RNY=1,RNZ=0;static int RT_SELF=0; /* RAYTRACE: unlit tint, world normal, self-lit */
+static double MTR=1,MTG=1,MTB=1,RNX=0,RNY=1,RNZ=0,MLK=1;static int RT_SELF=0; /* RAYTRACE: unlit tint, world normal, self-lit */
 static double WR=60,WG=240,WB=90,FR=196,FG=204,FB=207;static int triCount=0;
 /* LUSH base colour per texture id (TX order) */
 static const double LUSHC[TX_COUNT][3]={{92,172,60},{232,192,84},{104,152,50},{140,96,60},{198,172,126},{78,66,58},{156,114,70},{166,122,76},{216,192,134},{124,86,58},
@@ -264,6 +267,7 @@ static const double LUSHC[TX_COUNT][3]={{92,172,60},{232,192,84},{104,152,50},{1
   {255,255,255},{66,126,50},{108,126,74},{232,184,150},{204,100,72}};
 /* lush shading: sunlit faces warm, shadowed faces cool */
 static void setLush(double r,double g,double b,double L){
+  if(MODE==RTM){MCR=r>255?255:r;MCG=g>255?255:g;MCB=b>255?255:b;MLK=L;MBL=0;MTWO=0;return;} /* the tracer does the lighting */
   const double k=L<AMB?0:L>AMB+DIF?1:(L-AMB)/DIF;
   MCR=r*L*(0.88+0.18*k);MCG=g*L*(0.95+0.07*k);MCB=b*L*(1.12-0.2*k);
   if(MCR>255)MCR=255;
@@ -276,7 +280,7 @@ static void setMatJ(int tex,double tr,double tg,double tb,double L,int blend,int
   if(MODE==1)L=jsround(L*10)/10;
   MTR=tr;MTG=tg;MTB=tb;
   MT=TEXD[tex];MLR=tr*L;MLG=tg*L;MLB=tb*L;
-  if(MODE==4){const double*A=LUSHC[tex];setLush(A[0]*tr*j,A[1]*tg*j,A[2]*tb*j,L);}
+  if(LUSHY){const double*A=LUSHC[tex];setLush(A[0]*tr*j,A[1]*tg*j,A[2]*tb*j,L);}
   else{const double*A=TEXA[tex];MCR=mind(255,A[0]*MLR);MCG=mind(255,A[1]*MLG);MCB=mind(255,A[2]*MLB);}
   MBL=blend;MTWO=two;
 }
@@ -294,7 +298,7 @@ static void rasterTri(int a,int b,int c,int mask){
   const double f0=PV[a+5],fd1=PV[b+5]-f0,fd2=PV[c+5]-f0,dfx=(fd1*e2y-fd2*e1y)*ia,dfy=(fd2*e1x-fd1*e2x)*ia;
   const int mode=MODE,blend=MBL;
   double u0=0,dux=0,duy=0,v0=0,dvx=0,dvy=0;
-  if((mode==1||mode==2||mode==RTM)&&blend==0){u0=PV[a+3];double ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=(ud1*e2y-ud2*e1y)*ia;duy=(ud2*e1x-ud1*e2x)*ia;
+  if((mode==1||mode==2)&&blend==0){u0=PV[a+3];double ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=(ud1*e2y-ud2*e1y)*ia;duy=(ud2*e1x-ud1*e2x)*ia;
     v0=PV[a+4];double vd1=PV[b+4]-v0,vd2=PV[c+4]-v0;dvx=(vd1*e2y-vd2*e1y)*ia;dvy=(vd2*e1x-vd1*e2x)*ia;}
   double tx=x0,ty=y0,mx=x1,my=y1,bx=x2,by=y2,t;
   if(my<ty){t=mx;mx=tx;tx=t;t=my;my=ty;ty=t;}
@@ -332,6 +336,8 @@ static void rasterTri(int a,int b,int c,int mask){
       if(g>255)g=255;
       if(bb>255)bb=255;
       px[i]=PACK(r,g,bb);}iz+=dzx;}continue;}
+    if(mode==RTM&&blend==3){const uint32_t wc=PACK(cr,cg,cb);const uint8_t wa=(uint8_t)(MA*255);const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
+      for(;i<end;i++){if(iz>zbuf[i]&&iz>gWz[i]){gWz[i]=(float)iz;gWc[i]=wc;gWa[i]=wa;gWn[i*3]=nx;gWn[i*3+1]=ny;gWn[i*3+2]=nz;}iz+=dzx;}continue;}
     double ff=f0+ddx*dfx+ddy*dfy;
     if(blend==3){const double ma=MA,mb=1-MA;for(;i<end;i++){if(iz>zbuf[i]){const double f=ff<0?0:ff>1?1:ff;const uint32_t p=px[i];
       px[i]=PACK((cr+(fr-cr)*f)*ma+((p>>16)&255)*mb,(cg+(fg-cg)*f)*ma+((p>>8)&255)*mb,(cb+(fb-cb)*f)*ma+(p&255)*mb);}iz+=dzx;ff+=dfx;}continue;}
@@ -340,13 +346,10 @@ static void rasterTri(int a,int b,int c,int mask){
     }else if(mode==3){
       double q1=ddx*b1x+ddy*b1y,q2=ddx*b2x+ddy*b2y;
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;if((1-q1-q2)<t0||q1<t1||q2<t2){const double f=1-(ff<0?0:ff>1?1:ff);px[i]=PACK(wr*f,wg*f,wb*f);}else px[i]=0x070a07;}iz+=dzx;ff+=dfx;q1+=b1x;q2+=b2x;}
-    }else if(mode==RTM){
-      double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;
-      const double ar=RT_SELF?lr:MTR,ag=RT_SELF?lg:MTG,ab=RT_SELF?lb:MTB;const uint8_t fl=(uint8_t)((RT_SELF?2:1)|(NOFOG?4:0));
-      const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
-      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double w=1/iz;const uint32_t p=tex[(tex5(vv*w)<<5)|tex5(uu*w)];
-        double r=((p>>16)&255)*ar,g=((p>>8)&255)*ag,bb=(p&255)*ab;if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
-        gAlb[i]=PACK(r,g,bb);gFlg[i]=fl;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;}iz+=dzx;uu+=dux;vv+=dvx;}
+    }else if(mode==RTM){ /* flat LUSH albedo, unlit (self-lit things keep their light) */
+      const double k=RT_SELF?MLK:1;double r=cr*k,g=cg*k,bb=cb*k;if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
+      const uint32_t al=PACK(r,g,bb);const uint8_t fl=(uint8_t)((RT_SELF?2:1)|(NOFOG?4:0));const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
+      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;gAlb[i]=al;gFlg[i]=fl;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;}iz+=dzx;}
     }else if(mode==1){
       double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double w=1/iz;const uint32_t p=tex[(tex5(vv*w)<<5)|tex5(uu*w)];
@@ -385,7 +388,8 @@ static void tri3(int mask){
   if(MODE==RTM){ /* face normal in camera space, facing the eye, rotated back to world */
     const double ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nzz=ux*vy-uy*vx;
     if(nx*x0+ny*y0+nzz*z0>0){nx=-nx;ny=-ny;nzz=-nzz;}double l=hyp3(nx,ny,nzz);if(l==0)l=1;nx/=l;ny/=l;nzz/=l;
-    RNX=M00*nx+M10*ny+M20*nzz;RNY=M11*ny+M21*nzz;RNZ=M02*nx+M12*ny+M22*nzz;}
+    RNX=M00*nx+M10*ny+M20*nzz;RNY=M11*ny+M21*nzz;RNZ=M02*nx+M12*ny+M22*nzz;
+    if(MTWO&&MBL==0&&LUSHY){RNY=fabs(RNY)+1.3;l=hyp3(RNX,RNY,RNZ);RNX/=l;RNY/=l;RNZ/=l;}} /* thin leaves and blades: light them like the ground they grow from */
   const int i0=z0>=NEAR,i1=z1>=NEAR,i2=z2>=NEAR;
   if(i0&&i1&&i2){proj(0,0);proj(6,5);proj(12,10);rasterTri(0,6,12,mask);return;}
   const int n=i0+i1+i2;
@@ -403,8 +407,8 @@ static double triLight(double ax,double ay,double az,double bx,double by,double 
   double l=hyp3(nx,ny,nzz);if(l==0)l=1;const double d=(nx*LX+ny*LY+nzz*LZ)/l;return AMB+DIF*(d>0?d:0);}
 
 static void drawSky(void){
-  if(MODE==RTM){memset(gFlg,0,(size_t)W*H);memset(gEmi,0,sizeof(uint32_t)*(size_t)W*H);}
-  if(MODE==4){
+  if(MODE==RTM){memset(gFlg,0,(size_t)W*H);memset(gEmi,0,sizeof(uint32_t)*(size_t)W*H);memset(gWz,0,sizeof(float)*(size_t)W*H);}
+  if(LUSHY){
     const int base=(int)jsround(CYAW/TAU*LSKW);
     for(int y=0;y<H;y++){
       const double e=CPIT+atan((HH-(y+0.5))/FOC);
@@ -817,7 +821,7 @@ static void trWall(int nx,int nzc,double ax,double az,double bx,double bz,double
   if(ta<=f+0.02&&tb<=f+0.02)return;
   if((bz-az)*ix-(bx-ax)*iz<0){double t=ax;ax=bx;bx=t;t=az;az=bz;bz=t;t=ta;ta=tb;tb=t;}
   const double L=(AMB+DIF*maxd(0,ix*LX+iz*LZ))*0.86;
-  if(MODE==4){for(int k=0;k<4;k++){const double a0=f+(ta-f)*k/4,a1=f+(ta-f)*(k+1)/4,b0=f+(tb-f)*k/4,b1=f+(tb-f)*(k+1)/4;setMatJ(TX_PLANK,1,1,1,L,0,0,(k&1)?0.86:1.04);
+  if(LUSHY){for(int k=0;k<4;k++){const double a0=f+(ta-f)*k/4,a1=f+(ta-f)*(k+1)/4,b0=f+(tb-f)*k/4,b1=f+(tb-f)*(k+1)/4;setMatJ(TX_PLANK,1,1,1,L,0,0,(k&1)?0.86:1.04);
     wtri(ax,a0,az,ax,a1,az,bx,b0,bz,0,0,0,0,0,0,0);wtri(ax,a1,az,bx,b1,bz,bx,b0,bz,0,0,0,0,0,0,0);}return;}
   setMat(TX_PLANK,1,1,1,L,0,0);
   wtri(ax,f,az,ax,ta,az,bx,f,bz,0,-f*32,0,-ta*32,64,-f*32,5);
@@ -825,7 +829,7 @@ static void trWall(int nx,int nzc,double ax,double az,double bx,double bz,double
 }
 static void drawTrenchCell(int cx,int cz){
   const int c=cz*N+cx,i=cz*NV+cx;const double f=floorH[c],X0=cx*CELL,X1=X0+CELL,Z0=cz*CELL,Z1=Z0+CELL;
-  if(MODE==4){for(int k=0;k<4;k++){const double xa=X0+k*0.5,xb=xa+0.5;setMatJ(TX_DUCK,1,1,1,(AMB+DIF*LY)*0.78,0,0,(k&1)?0.84:1.04);wtri(xa,f,Z0,xa,f,Z1,xb,f,Z1,0,0,0,0,0,0,0);wtri(xa,f,Z0,xb,f,Z1,xb,f,Z0,0,0,0,0,0,0,0);}}
+  if(LUSHY){for(int k=0;k<4;k++){const double xa=X0+k*0.5,xb=xa+0.5;setMatJ(TX_DUCK,1,1,1,(AMB+DIF*LY)*0.78,0,0,(k&1)?0.84:1.04);wtri(xa,f,Z0,xa,f,Z1,xb,f,Z1,0,0,0,0,0,0,0);wtri(xa,f,Z0,xb,f,Z1,xb,f,Z0,0,0,0,0,0,0,0);}}
   else{setMat(TX_DUCK,1,1,1,(AMB+DIF*LY)*0.78,0,0);
   wtri(X0,f,Z0,X0,f,Z1,X1,f,Z1,0,0,0,64,64,64,3);wtri(X0,f,Z0,X1,f,Z1,X1,f,Z0,0,0,64,64,64,0,6);}
   trWall(cx-1,cz,X0,Z0,X0,Z1,hgt[i],hgt[i+NV],f,1,0);
@@ -863,7 +867,7 @@ static void drawTerrain(void){
   }
 }
 static void drawStatics(const Static*list,int nList){
-  const int lush=MODE==4;
+  const int lush=LUSHY;
   for(int s=0;s<nList;s++){
     const Static*o=&list[s];if(lush&&o->tree)continue;
     const double dx=o->cx-CX,dy=o->cy-CY,dz=o->cz-CZ,x=dx*M00+dz*M02,y=dx*M10+dy*M11+dz*M12,z=dx*M20+dy*M21+dz*M22,r=o->r;
@@ -1814,6 +1818,10 @@ static void waterTri(double ax,double ay,double az,double bx,double by,double bz
   const double mx=(ax+bx+cx)/3,my=(ay+by+cy)/3,mz=(az+bz+cz)/3;
   double ex=mx-CX,ey=my-CY,ez=mz-CZ;double el=hyp3(ex,ey,ez);if(el==0)el=1;ex/=el;ey/=el;ez/=el;
   const double dn=ex*nx+ey*ny+ez*nzz;if(dn>=0)return;
+  if(MODE==RTM){const double mx2=(ax+bx+cx)/3,mz2=(az+bz+cz)/3,dep=lev-terrainH(mx2,mz2),dk=clampd(dep/1.1,0,1);
+    double r=lerp(44,16,dk),g=lerp(150,80,dk),b=lerp(156,120,dk),a=clampd(0.5+dep*0.4,0.5,0.86);
+    if(dep<0.12){const double k=(1-maxd(0,dep)/0.12)*(0.65+0.35*sin(lushT*3+mx2*2.3+mz2*1.7));r=lerp(r,240,k*0.8);g=lerp(g,250,k*0.8);b=lerp(b,250,k*0.8);a=maxd(a,0.85*k);}
+    MCR=r;MCG=g;MCB=b;MA=a;MBL=3;MTWO=0;camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(0);return;}
   const double ry=ey-2*dn*ny,sp=(ex-2*dn*nx)*LX+ry*LY+(ez-2*dn*nzz)*LZ,fr=0.1+0.9*pow(1+dn,4);
   const double t=ry>0?sqrt(mind(1,asin(mind(1,ry))/1.25)):0;
   const double sr=lerp(LFOG[0],LZEN[0],t),sg=lerp(LFOG[1],LZEN[1],t),sb=lerp(LFOG[2],LZEN[2],t);
@@ -1896,18 +1904,22 @@ static void drawFlare(void){
 }
 
 /* =====================================================================
- *  RAYTRACE renderer (mode 6): hybrid path tracer.
- *  Primary visibility comes from the rasterizer, which in this mode fills a
- *  G-buffer (albedo, world normal, depth, flags) instead of shaded pixels.
- *  Every lit pixel then traces, against a BVH of the whole static world
- *  (terrain, trenches, every static object) plus spheres for drones and
- *  the player: one soft sun shadow ray, and one cosine-weighted bounce ray
- *  whose hit is itself lit by the sun through another shadow ray (sky on a
- *  miss). The noisy light is accumulated over frames with reprojection,
- *  smoothed by an edge-aware 3x3 filter, multiplied back onto the textures,
- *  tone mapped and fogged. Work is spread over all CPU cores.
+ *  RAYTRACE renderer (mode 6): hybrid path tracer over the LUSH world.
+ *  Primary visibility comes from the rasterizer, which in this mode draws the
+ *  LUSH scene (detailed ground, grass, flowers, wheat, reeds, round trees,
+ *  water) into a G-buffer (flat colour, world normal, depth, flags) instead
+ *  of shaded pixels; water goes into its own layer. Every lit pixel then
+ *  traces, against SAH-built BVHs of the static world (terrain, trenches,
+ *  every static object, the round trees) plus spheres for drones and the
+ *  player: one soft sun shadow ray and one cosine-weighted bounce ray, whose
+ *  hit uses a per-triangle cached sun term (the open sky's average on a miss).
+ *  A pixel with good reprojected history is only re-traced every 4th frame.
+ *  Water traces a mirror ray and a sun glint every frame. The light is
+ *  accumulated over frames with reprojection, smoothed by an edge-aware
+ *  5x5 / 3x3 filter, multiplied back onto the LUSH colours, tone mapped,
+ *  fogged and composited under the water. Work is spread over all CPU cores.
  * ===================================================================== */
-typedef struct{float a[3],e1[3],e2[3],n[3],c[3];}RTri;   /* vertex a, edges, unit normal, albedo 0..1 */
+typedef struct{float a[3],e1[3],e2[3],n[3],c[3],sv;}RTri;   /* vertex a, edges, unit normal, albedo 0..1, cached sun light (-1 = not yet) */
 typedef struct{float lo[3],hi[3];int l,cnt;}BNode;      /* cnt>0: leaf of tris l..l+cnt-1; else children l,l+1 */
 typedef struct{RTri*t;int nt,cap;BNode*nd;int nn;int*idx;float*cen;}BVH;
 static BVH bvS,bvT;                                      /* statics, terrain (refitted when craters dig) */
@@ -1917,20 +1929,44 @@ static RTri*bvAdd(BVH*b){if(b->nt==b->cap){b->cap=b->cap?b->cap*2:4096;b->t=real
 static void rtTriSet(RTri*r,double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double cr,double cg,double cb){
   r->a[0]=(float)ax;r->a[1]=(float)ay;r->a[2]=(float)az;r->e1[0]=(float)(bx-ax);r->e1[1]=(float)(by-ay);r->e1[2]=(float)(bz-az);r->e2[0]=(float)(cx-ax);r->e2[1]=(float)(cy-ay);r->e2[2]=(float)(cz-az);
   const double nx=(double)r->e1[1]*r->e2[2]-(double)r->e1[2]*r->e2[1],ny=(double)r->e1[2]*r->e2[0]-(double)r->e1[0]*r->e2[2],nz=(double)r->e1[0]*r->e2[1]-(double)r->e1[1]*r->e2[0];
-  double l=hyp3(nx,ny,nz);if(l==0)l=1;r->n[0]=(float)(nx/l);r->n[1]=(float)(ny/l);r->n[2]=(float)(nz/l);r->c[0]=(float)cr;r->c[1]=(float)cg;r->c[2]=(float)cb;}
+  double l=hyp3(nx,ny,nz);if(l==0)l=1;r->n[0]=(float)(nx/l);r->n[1]=(float)(ny/l);r->n[2]=(float)(nz/l);r->c[0]=(float)cr;r->c[1]=(float)cg;r->c[2]=(float)cb;r->sv=-1;}
 static void triBox(const RTri*t,float*lo,float*hi){for(int k=0;k<3;k++){const float a=t->a[k],b=a+t->e1[k],c=a+t->e2[k];lo[k]=fminf(a,fminf(b,c));hi[k]=fmaxf(a,fmaxf(b,c));}}
 static void nodeBounds(BVH*b,BNode*n,int s,int e){for(int k=0;k<3;k++){n->lo[k]=1e30f;n->hi[k]=-1e30f;}
   for(int i=s;i<e;i++){float lo[3],hi[3];triBox(&b->t[b->idx[i]],lo,hi);for(int k=0;k<3;k++){if(lo[k]<n->lo[k])n->lo[k]=lo[k];if(hi[k]>n->hi[k])n->hi[k]=hi[k];}}}
 static const float*sortCen;static int sortAx;
 static int cenCmp(const void*A,const void*B){const float a=sortCen[*(const int*)A*3+sortAx],b=sortCen[*(const int*)B*3+sortAx];return a<b?-1:a>b;}
+static float boxArea(const float*lo,const float*hi){const float x=hi[0]-lo[0],y=hi[1]-lo[1],z=hi[2]-lo[2];return x*y+y*z+z*x;}
+/* binned surface-area-heuristic split: far fewer box and triangle tests per ray than a median split */
+#define BV_BINS 16
 static void bvSplit(BVH*b,int ni,int s,int e){
   BNode*n=&b->nd[ni];nodeBounds(b,n,s,e);
-  if(e-s<=4){n->l=s;n->cnt=e-s;return;}
+  const int cnt=e-s;if(cnt<=2){n->l=s;n->cnt=cnt;return;}
   float clo[3]={1e30f,1e30f,1e30f},chi[3]={-1e30f,-1e30f,-1e30f};
   for(int i=s;i<e;i++)for(int k=0;k<3;k++){const float c=b->cen[b->idx[i]*3+k];if(c<clo[k])clo[k]=c;if(c>chi[k])chi[k]=c;}
-  int ax=0;for(int k=1;k<3;k++)if(chi[k]-clo[k]>chi[ax]-clo[ax])ax=k;
-  sortCen=b->cen;sortAx=ax;qsort(b->idx+s,(size_t)(e-s),sizeof(int),cenCmp);
-  const int m=(s+e)/2,c=b->nn;b->nn+=2;n->l=c;n->cnt=0;
+  float best=1e30f;int bax=-1,bk=0;
+  for(int ax=0;ax<3;ax++){
+    const float ext=chi[ax]-clo[ax];if(ext<1e-6f)continue;
+    int bc[BV_BINS]={0};float blo[BV_BINS][3],bhi[BV_BINS][3];
+    for(int q=0;q<BV_BINS;q++)for(int k=0;k<3;k++){blo[q][k]=1e30f;bhi[q][k]=-1e30f;}
+    const float sc=BV_BINS/ext*0.9999f;
+    for(int i=s;i<e;i++){const int t=b->idx[i];int q=(int)((b->cen[t*3+ax]-clo[ax])*sc);if(q<0)q=0;if(q>=BV_BINS)q=BV_BINS-1;bc[q]++;
+      float lo[3],hi[3];triBox(&b->t[t],lo,hi);for(int k=0;k<3;k++){if(lo[k]<blo[q][k])blo[q][k]=lo[k];if(hi[k]>bhi[q][k])bhi[q][k]=hi[k];}}
+    float ra[BV_BINS];int rn[BV_BINS];float lo[3]={1e30f,1e30f,1e30f},hi[3]={-1e30f,-1e30f,-1e30f};int m=0;
+    for(int q=BV_BINS-1;q>0;q--){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}rn[q]=m;ra[q]=m?boxArea(lo,hi):0;}
+    for(int k=0;k<3;k++){lo[k]=1e30f;hi[k]=-1e30f;}m=0;
+    for(int q=0;q<BV_BINS-1;q++){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}
+      if(m&&rn[q+1]){const float c=boxArea(lo,hi)*m+ra[q+1]*rn[q+1];if(c<best){best=c;bax=ax;bk=q+1;}}}
+  }
+  if(bax<0||(cnt<=6&&best>=boxArea(n->lo,n->hi)*cnt)){
+    if(cnt<=6){n->l=s;n->cnt=cnt;return;}
+    bax=0;for(int k=1;k<3;k++)if(chi[k]-clo[k]>chi[bax]-clo[bax])bax=k;
+    sortCen=b->cen;sortAx=bax;qsort(b->idx+s,(size_t)cnt,sizeof(int),cenCmp);bk=-1;
+  }
+  int m=(s+e)/2;
+  if(bk>=0){const float sc=BV_BINS/(chi[bax]-clo[bax])*0.9999f;int i=s,j=e-1;
+    while(i<=j){const int t=b->idx[i];int q=(int)((b->cen[t*3+bax]-clo[bax])*sc);if(q>=BV_BINS)q=BV_BINS-1;if(q<bk)i++;else{b->idx[i]=b->idx[j];b->idx[j]=t;j--;}}
+    m=i;if(m<=s||m>=e)m=(s+e)/2;}
+  const int c=b->nn;b->nn+=2;n->l=c;n->cnt=0;
   bvSplit(b,c,s,m);bvSplit(b,c+1,m,e);
 }
 static void bvBuild(BVH*b){
@@ -1954,25 +1990,27 @@ static void rtWallTris(BVH*b,int nx,int nzc,double ax,double az,double bx,double
   rtTriSet(bvAdd(b),ax,f,az,ax,ta,az,bx,f,bz,col[0],col[1],col[2]);rtTriSet(bvAdd(b),ax,ta,az,bx,tb,bz,bx,f,bz,col[0],col[1],col[2]);
 }
 static void rtTerrainTris(BVH*b){
-  bvClear(b);double pl[3],du[3];for(int k=0;k<3;k++){pl[k]=TEXA[TX_PLANK][k]/255;du[k]=TEXA[TX_DUCK][k]/255;}
+  bvClear(b);double pl[3],du[3];for(int k=0;k<3;k++){pl[k]=LUSHC[TX_PLANK][k]/255;du[k]=LUSHC[TX_DUCK][k]/255;}
   for(int cz=0;cz<N;cz++)for(int cx=0;cx<N;cx++){
     const int c=cz*N+cx,i=cz*NV+cx;const double X0=cx*CELL,X1=X0+CELL,Z0=cz*CELL,Z1=Z0+CELL;
     if(ctype[c]==T_TRENCH){const double f=floorH[c];
       rtTriSet(bvAdd(b),X0,f,Z0,X0,f,Z1,X1,f,Z1,du[0],du[1],du[2]);rtTriSet(bvAdd(b),X0,f,Z0,X1,f,Z1,X1,f,Z0,du[0],du[1],du[2]);
       rtWallTris(b,cx-1,cz,X0,Z0,X0,Z1,hgt[i],hgt[i+NV],f,pl);rtWallTris(b,cx+1,cz,X1,Z0,X1,Z1,hgt[i+1],hgt[i+NV+1],f,pl);
       rtWallTris(b,cx,cz-1,X0,Z0,X1,Z0,hgt[i],hgt[i+1],f,pl);rtWallTris(b,cx,cz+1,X0,Z1,X1,Z1,hgt[i+NV],hgt[i+NV+1],f,pl);continue;}
-    const double h00=hgt[i],h10=hgt[i+1],h01=hgt[i+NV],h11=hgt[i+NV+1];const double*A=TEXA[CTEX[ctype[c]]];const double tn=ctint[c]/255.0,r=A[0]*tn,g=A[1]*tn,bl=A[2]*tn;
+    const double h00=hgt[i],h10=hgt[i+1],h01=hgt[i+NV],h11=hgt[i+NV+1];const double*L=LTER[ctype[c]],q=lnz[c],tn=ctint[c]/255.0;
+    const double r=(L[0]+(L[3]-L[0])*q)*tn,g=(L[1]+(L[4]-L[1])*q)*tn,bl=(L[2]+(L[5]-L[2])*q)*tn;
     if(((cx+cz)&1)==0){rtTriSet(bvAdd(b),X0,h00,Z0,X1,h11,Z1,X1,h10,Z0,r,g,bl);rtTriSet(bvAdd(b),X0,h00,Z0,X0,h01,Z1,X1,h11,Z1,r,g,bl);}
     else{rtTriSet(bvAdd(b),X0,h00,Z0,X0,h01,Z1,X1,h10,Z0,r,g,bl);rtTriSet(bvAdd(b),X1,h10,Z0,X0,h01,Z1,X1,h11,Z1,r,g,bl);}
   }
 }
-static void rtStaticTris(BVH*b){
-  bvClear(b);
-  for(int s=0;s<nStatics;s++){const Static*o=&statics[s];for(int t=0;t<o->n;t++){const float*P=o->P+t*9;const double*A=TEXA[o->T[t]];
-    rtTriSet(bvAdd(b),P[0],P[1],P[2],P[3],P[4],P[5],P[6],P[7],P[8],A[0]*o->C[t*3]/255,A[1]*o->C[t*3+1]/255,A[2]*o->C[t*3+2]/255);}}
+static void rtStaticList(BVH*b,const Static*list,int nList){
+  for(int s=0;s<nList;s++){const Static*o=&list[s];if(o->tree)continue; /* the round LUSH trees stand in for them */
+    for(int t=0;t<o->n;t++){const float*P=o->P+t*9;const double*A=LUSHC[o->T[t]],j=o->J[t]/255.0;
+    rtTriSet(bvAdd(b),P[0],P[1],P[2],P[3],P[4],P[5],P[6],P[7],P[8],A[0]*o->C[t*3]*j,A[1]*o->C[t*3+1]*j,A[2]*o->C[t*3+2]*j);}}
 }
+static void rtStaticTris(BVH*b){bvClear(b);rtStaticList(b,statics,nStatics);rtStaticList(b,LSTv,nLST);}
 static void rtPrepareScene(void){
-  if(rtStaticsBuilt!=nStatics){rtStaticTris(&bvS);bvBuild(&bvS);rtStaticsBuilt=nStatics;}
+  if(rtStaticsBuilt!=nStatics*4096+nLST){rtStaticTris(&bvS);bvBuild(&bvS);rtStaticsBuilt=nStatics*4096+nLST;}
   if(rtTerrainDirty){const int had=bvT.nd!=NULL,old=bvT.nt;
     if(had){ /* regenerate in build order: the build permuted tris, so rebuild into a scratch list and scatter */
       BVH tmp={0};rtTerrainTris(&tmp);
@@ -1983,11 +2021,12 @@ static void rtPrepareScene(void){
     rtTerrainDirty=0;}
 }
 /* ---- rays ---- */
-typedef struct{float o[3],d[3],id[3];float t;int hit;const BVH*hb;}Ray;
-static inline int boxHit(const BNode*n,const Ray*r,float tmax){
+typedef struct{float o[3],d[3],id[3],oid[3];float t;int hit;const BVH*hb;}Ray;
+/* slab test: entry distance, or -1 on a miss (oid = origin * inverse direction, saves a subtract per slab) */
+static inline float boxT(const BNode*n,const Ray*r,float tmax){
   float t0=0,t1=tmax;
-  for(int k=0;k<3;k++){float a=(n->lo[k]-r->o[k])*r->id[k],b=(n->hi[k]-r->o[k])*r->id[k];if(a>b){float t=a;a=b;b=t;}if(a>t0)t0=a;if(b<t1)t1=b;if(t0>t1)return 0;}
-  return 1;
+  for(int k=0;k<3;k++){float a=n->lo[k]*r->id[k]-r->oid[k],b=n->hi[k]*r->id[k]-r->oid[k];if(a>b){const float t=a;a=b;b=t;}if(a>t0)t0=a;if(b<t1)t1=b;}
+  return t0<=t1?t0:-1;
 }
 static inline float triHit(const RTri*t,const Ray*r){ /* Moller-Trumbore, two-sided */
   const float*d=r->d,*e1=t->e1,*e2=t->e2;
@@ -1999,16 +2038,21 @@ static inline float triHit(const RTri*t,const Ray*r){ /* Moller-Trumbore, two-si
 }
 static int bvTrace(const BVH*b,Ray*r,int any){
   if(!b->nd||b->nt==0)return 0;
-  int st[64],sp=0,found=0;st[sp++]=0;
-  while(sp){const BNode*n=&b->nd[st[--sp]];if(!boxHit(n,r,r->t))continue;
+  const BNode*nd=b->nd;if(boxT(&nd[0],r,r->t)<0)return 0;
+  int st[96],sp=0,found=0,ni=0;float sd[96];
+  for(;;){
+    const BNode*n=&nd[ni];
     if(n->cnt){for(int j=n->l;j<n->l+n->cnt;j++){const float t=triHit(&b->t[j],r);if(t>1e-4f&&t<r->t){r->t=t;r->hit=j;r->hb=b;found=1;if(any)return 1;}}}
-    else if(sp<62){ /* nearer child last so it pops first */
-      const int a=n->l,c=n->l+1;const int ax=fabsf(r->d[0])>fabsf(r->d[1])?(fabsf(r->d[0])>fabsf(r->d[2])?0:2):(fabsf(r->d[1])>fabsf(r->d[2])?1:2);
-      const float ca=b->nd[a].lo[ax]+b->nd[a].hi[ax],cc=b->nd[c].lo[ax]+b->nd[c].hi[ax];
-      if((ca<cc)==(r->d[ax]>0)){st[sp++]=c;st[sp++]=a;}else{st[sp++]=a;st[sp++]=c;}}}
-  return found;
+    else{ /* test both children, descend into the nearer, stack the other with its entry distance */
+      int a=n->l,c=a+1;float ta=boxT(&nd[a],r,r->t),tc=boxT(&nd[c],r,r->t);
+      if(ta>=0&&tc>=0){if(tc<ta){const int q=a;a=c;c=q;const float t=ta;ta=tc;tc=t;}if(sp<96){st[sp]=c;sd[sp++]=tc;}ni=a;continue;}
+      if(ta>=0){ni=a;continue;}
+      if(tc>=0){ni=c;continue;}
+    }
+    for(;;){if(!sp)return found;--sp;if(sd[sp]<=r->t){ni=st[sp];break;}} /* skip stacked nodes now behind the nearest hit */
+  }
 }
-static void rayInit(Ray*r,const float*o,const float*d,float tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=1/(fabsf(d[k])>1e-12f?d[k]:1e-12f);}r->t=tmax;r->hit=-1;r->hb=NULL;}
+static void rayInit(Ray*r,const float*o,const float*d,float tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=1/(fabsf(d[k])>1e-12f?d[k]:1e-12f);r->oid[k]=o[k]*r->id[k];}r->t=tmax;r->hit=-1;r->hb=NULL;}
 /* dynamic occluders (drones, player), refreshed every frame, shadow rays only */
 #define RT_MAXOCC 96
 static float occ[RT_MAXOCC][4];static int nOcc=0;
@@ -2024,8 +2068,8 @@ static int shadowed(const float*o,const float*d,float tmax,int dyn){
 static int closest(const float*o,const float*d,float tmax,Ray*r){rayInit(r,o,d,tmax);bvTrace(&bvT,r,0);bvTrace(&bvS,r,0);return r->hit>=0;}
 static void skyRad(const float*d,float*o){
   const double e=asin(clampd(d[1],-1,1)),a=atan2(d[0],d[2]);
-  const int u=(int)floor(a/TAU*SKW)&(SKW-1),r=clampi((int)floor((SKE1-e)/(SKE1-SKE0)*SKH),0,SKH-1);const uint32_t p=SKY[r*SKW+u];
-  double k=1.0/255;if(d[0]*LX+d[1]*LY+d[2]*LZ>0.965)k*=0.55; /* the sun disc is lit explicitly: keep it out of the bounce */
+  const int u=(int)floor(a/TAU*LSKW)&(LSKW-1),r=clampi((int)floor((SKE1-e)/(SKE1-SKE0)*LSKH),0,LSKH-1);const uint32_t p=LSKY[r*LSKW+u];
+  double k=1.0/255;if(d[0]*LX+d[1]*LY+d[2]*LZ>0.92)k*=0.5; /* the sun disc is lit explicitly: keep it out of the bounce */
   o[0]=(float)(((p>>16)&255)*k);o[1]=(float)(((p>>8)&255)*k);o[2]=(float)((p&255)*k);
 }
 static inline uint32_t rtRand(uint32_t*s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}
@@ -2034,12 +2078,15 @@ static void onb(const float*n,float*t,float*b){ /* branchless orthonormal basis 
   const float s=n[2]>=0?1.0f:-1.0f,a=-1/(s+n[2]),bb=n[0]*n[1]*a;
   t[0]=1+s*n[0]*n[0]*a;t[1]=s*bb;t[2]=-s*n[0];b[0]=bb;b[1]=s+n[1]*n[1]*a;b[2]=-n[1];}
 /* lighting model, in units where 1.0 shows the texture at full brightness */
-static const float SUNC[3]={1.08f,1.0f,0.88f};
+static const float SUNC[3]={1.16f,1.02f,0.84f};  /* warm late-morning sun */
 #define RT_SKYK 0.62f
 #define RT_SUNR 0.035f   /* sun disc radius for soft shadow jitter */
-#define RT_AMBQ 0.22f    /* stands in for light beyond the first bounce */
+#define RT_AMBQ 0.26f    /* stands in for light beyond the first bounce */
+#define RT_HIST 20       /* longest temporal history, in traced frames */
+static float rtSkyAmb[3]={0.6f,0.75f,0.95f};static int rtSkyAmbOK=0;
+static const float RT_SKYC[3]={0.86f,0.96f,1.14f};  /* blue-ish skylight tint for the ambient term */
 /* per-pixel buffers */
-static float*rtL=NULL,*rtLp=NULL,*rtZ=NULL,*rtZp=NULL,*rtNp=NULL,*rtOut=NULL;static uint8_t*rtCnt=NULL,*rtCntp=NULL,*rtFp=NULL;
+static float*rtL=NULL,*rtLp=NULL,*rtZ=NULL,*rtZp=NULL,*rtNp=NULL,*rtOut=NULL,*rtW=NULL;static uint8_t*rtCnt=NULL,*rtCntp=NULL,*rtFp=NULL;
 static int rtHistOK=0;static uint32_t rtFrame=0;
 static double PCX,PCY,PCZ,PM[9],PHW,PHH,PFOC;
 static void rtResize(void){
@@ -2047,7 +2094,16 @@ static void rtResize(void){
   gAlb=realloc(gAlb,4*n);gEmi=realloc(gEmi,4*n);gNrm=realloc(gNrm,sizeof(float)*3*n);gFlg=realloc(gFlg,n);
   rtL=realloc(rtL,sizeof(float)*3*n);rtLp=realloc(rtLp,sizeof(float)*3*n);rtOut=realloc(rtOut,sizeof(float)*3*n);rtZ=realloc(rtZ,sizeof(float)*n);rtZp=realloc(rtZp,sizeof(float)*n);
   rtNp=realloc(rtNp,sizeof(float)*3*n);rtCnt=realloc(rtCnt,n);rtCntp=realloc(rtCntp,n);rtFp=realloc(rtFp,n);
-  memset(gFlg,0,n);memset(gEmi,0,4*n);rtHistOK=0;
+  gWz=realloc(gWz,sizeof(float)*n);gWn=realloc(gWn,sizeof(float)*3*n);gWc=realloc(gWc,4*n);gWa=realloc(gWa,n);rtW=realloc(rtW,sizeof(float)*4*n);
+  memset(gFlg,0,n);memset(gEmi,0,4*n);memset(gWz,0,sizeof(float)*n);rtHistOK=0;
+}
+/* sunlight on the sunny side of a triangle, traced once at its centre and cached: bounce light is blurry, so that is plenty */
+static float rtSunVis(RTri*h){
+  float v=h->sv;if(v>=0)return v;
+  const float ld[3]={(float)LX,(float)LY,(float)LZ};float n[3]={h->n[0],h->n[1],h->n[2]};float ndl=n[0]*ld[0]+n[1]*ld[1]+n[2]*ld[2];
+  if(ndl<0){ndl=-ndl;n[0]=-n[0];n[1]=-n[1];n[2]=-n[2];}
+  const float q[3]={h->a[0]+(h->e1[0]+h->e2[0])/3+n[0]*0.05f,h->a[1]+(h->e1[1]+h->e2[1])/3+n[1]*0.05f,h->a[2]+(h->e1[2]+h->e2[2])/3+n[2]*0.05f};
+  v=shadowed(q,ld,60,0)?0:ndl;h->sv=v;return v;
 }
 static void rtTracePixel(int x,int y){
   const int i=y*W+x;const uint8_t fl=gFlg[i];
@@ -2056,8 +2112,18 @@ static void rtTracePixel(int x,int y){
   const double z=(fl&4?60.0:1.0)/zb[i];rtZ[i]=(float)z;
   const double xc=(x+0.5-HW)*z/FOC,yc=(HH-(y+0.5))*z/FOC;
   const double px=M00*xc+M10*yc+M20*z+CX,py=M11*yc+M21*z+CY,pz=M02*xc+M12*yc+M22*z+CZ;
-  const float*nr=gNrm+i*3;const float eps=(float)(0.02+z*0.0015);
-  const float o[3]={(float)px+nr[0]*eps,(float)py+nr[1]*eps,(float)pz+nr[2]*eps};
+  const float*nr=gNrm+i*3;
+  /* reproject into last frame first: a pixel with good history is only re-traced every 4th frame (2x2 rotating pattern) */
+  int cnt=0;const float*hist=NULL;
+  if(rtHistOK){int j=-1;double pzc=z;
+    if(fl&4)j=i; /* the viewmodel rides with the camera */
+    else{const double dx=px-PCX,dy=py-PCY,dz=pz-PCZ,qx=PM[0]*dx+PM[2]*dz,qy=PM[3]*dx+PM[4]*dy+PM[5]*dz,qz=PM[6]*dx+PM[7]*dy+PM[8]*dz;
+      if(qz>NEAR){const int sx=(int)floor(PHW+qx*PFOC/qz),sy=(int)floor(PHH-qy*PFOC/qz);if(sx>=0&&sy>=0&&sx<W&&sy<H){j=sy*W+sx;pzc=qz;}}}
+    if(j>=0&&(rtFp[j]&5)==(fl&5)&&fabs(rtZp[j]-pzc)<0.04*pzc+0.05&&rtNp[j*3]*nr[0]+rtNp[j*3+1]*nr[1]+rtNp[j*3+2]*nr[2]>0.85){cnt=rtCntp[j];hist=rtLp+j*3;}}
+  if(hist&&cnt>=3&&(int)((x&1)|((y&1)<<1))!=(int)(rtFrame&3)){Lo[0]=hist[0];Lo[1]=hist[1];Lo[2]=hist[2];rtCnt[i]=(uint8_t)cnt;return;}
+  const float eps=(float)(0.03+z*0.0015);
+  float o[3]={(float)px+nr[0]*eps,(float)py+nr[1]*eps,(float)pz+nr[2]*eps};
+  if(!(fl&4)){const int c=cellAt(px,pz);if(c>=0&&ctype[c]!=T_TRENCH){const float h=(float)terrainH(px,pz)+0.04f;if(o[1]<h)o[1]=h;}} /* LUSH bumps dip under the traced ground */
   uint32_t rs=(uint32_t)i*2654435761u^(rtFrame*0x9E3779B9u)^0x68bc21ebu;if(!rs)rs=1;rtRand(&rs);
   float t1[3],b1[3];
   /* direct sun, jittered over the disc */
@@ -2071,38 +2137,65 @@ static void rtTracePixel(int x,int y){
   {onb(nr,t1,b1);const float r1=rtF(&rs),r2=rtF(&rs),rr_=sqrtf(r1),a=(float)TAU*r2,u=rr_*cosf(a),v=rr_*sinf(a),w=sqrtf(fmaxf(0,1-r1));
     const float d[3]={t1[0]*u+b1[0]*v+nr[0]*w,t1[1]*u+b1[1]*v+nr[1]*w,t1[2]*u+b1[2]*v+nr[2]*w};
     Ray r;
-    if(!closest(o,d,36,&r)){float s[3];skyRad(d,s);for(int k=0;k<3;k++)L[k]+=s[k]*RT_SKYK;}
+    if(!closest(o,d,30,&r)){for(int k=0;k<3;k++)L[k]+=rtSkyAmb[k]*RT_SKYK;} /* open sky: its average, so misses add no noise */
     else{const RTri*h=&r.hb->t[r.hit];float hn[3]={h->n[0],h->n[1],h->n[2]};if(hn[0]*d[0]+hn[1]*d[1]+hn[2]*d[2]>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
-      const float q[3]={o[0]+d[0]*r.t+hn[0]*0.02f,o[1]+d[1]*r.t+hn[1]*0.02f,o[2]+d[2]*r.t+hn[2]*0.02f},ld[3]={(float)LX,(float)LY,(float)LZ};
-      const float ndl=hn[0]*ld[0]+hn[1]*ld[1]+hn[2]*ld[2];const float vis=(ndl>0&&!shadowed(q,ld,60,0))?ndl:0;
-      for(int k=0;k<3;k++)L[k]+=h->c[k]*(SUNC[k]*vis+RT_AMBQ);}
+      const float vis=hn[0]*(float)LX+hn[1]*(float)LY+hn[2]*(float)LZ>0?rtSunVis((RTri*)h):0;
+      for(int k=0;k<3;k++)L[k]+=h->c[k]*(SUNC[k]*vis+RT_AMBQ*RT_SKYC[k]);}
   }
-  /* temporal accumulation: reproject into last frame and blend with its history */
-  int cnt=0;
-  if(rtHistOK){int j=-1;double pzc=z;
-    if(fl&4)j=i; /* the viewmodel rides with the camera */
-    else{const double dx=px-PCX,dy=py-PCY,dz=pz-PCZ,qx=PM[0]*dx+PM[2]*dz,qy=PM[3]*dx+PM[4]*dy+PM[5]*dz,qz=PM[6]*dx+PM[7]*dy+PM[8]*dz;
-      if(qz>NEAR){const int sx=(int)floor(PHW+qx*PFOC/qz),sy=(int)floor(PHH-qy*PFOC/qz);if(sx>=0&&sy>=0&&sx<W&&sy<H){j=sy*W+sx;pzc=qz;}}}
-    if(j>=0&&(rtFp[j]&5)==(fl&5)&&fabs(rtZp[j]-pzc)<0.04*pzc+0.05&&rtNp[j*3]*nr[0]+rtNp[j*3+1]*nr[1]+rtNp[j*3+2]*nr[2]>0.85){
-      cnt=rtCntp[j];const float a=1.0f/(cnt+1);const float*h=rtLp+j*3;for(int k=0;k<3;k++)L[k]=h[k]+(L[k]-h[k])*a;}}
-  rtCnt[i]=(uint8_t)(cnt<15?cnt+1:15);
+  /* temporal accumulation with the reprojected history */
+  if(hist){const float a=1.0f/(cnt+1);for(int k=0;k<3;k++)L[k]=hist[k]+(L[k]-hist[k])*a;}
+  else cnt=0;
+  rtCnt[i]=(uint8_t)(cnt<RT_HIST?cnt+1:RT_HIST);
   Lo[0]=L[0];Lo[1]=L[1];Lo[2]=L[2];
 }
+/* water: traced every frame, one mirror ray (deterministic, so no noise) plus the sun glint */
+static void rtWaterPixel(int x,int y){
+  const int i=y*W+x;if(gWz[i]<=0)return;
+  const double z=1.0/gWz[i],xc=(x+0.5-HW)*z/FOC,yc=(HH-(y+0.5))*z/FOC;
+  const double px=M00*xc+M10*yc+M20*z+CX,py=M11*yc+M21*z+CY,pz=M02*xc+M12*yc+M22*z+CZ;
+  float n[3]={gWn[i*3],gWn[i*3+1]+0.6f,gWn[i*3+2]};{const float l=1/sqrtf(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);n[0]*=l;n[1]*=l;n[2]*=l;} /* calm the facets a little */
+  float d[3]={(float)(px-CX),(float)(py-CY),(float)(pz-CZ)};{const float l=1/sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);d[0]*=l;d[1]*=l;d[2]*=l;}
+  float dn=d[0]*n[0]+d[1]*n[1]+d[2]*n[2];if(dn>-0.02f)dn=-0.02f;
+  float r[3]={d[0]-2*dn*n[0],d[1]-2*dn*n[1],d[2]-2*dn*n[2]};if(r[1]<0.03f){r[1]=0.03f;const float l=1/sqrtf(r[0]*r[0]+r[1]*r[1]+r[2]*r[2]);r[0]*=l;r[1]*=l;r[2]*=l;}
+  const float o[3]={(float)px+n[0]*0.04f,(float)py+n[1]*0.04f,(float)pz+n[2]*0.04f},ld[3]={(float)LX,(float)LY,(float)LZ};
+  float rc[3];Ray ray;
+  if(closest(o,r,80,&ray)){const RTri*h=&ray.hb->t[ray.hit];float hn[3]={h->n[0],h->n[1],h->n[2]};if(hn[0]*r[0]+hn[1]*r[1]+hn[2]*r[2]>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
+    const float vis=hn[0]*ld[0]+hn[1]*ld[1]+hn[2]*ld[2]>0?rtSunVis((RTri*)h):0;
+    for(int k=0;k<3;k++)rc[k]=h->c[k]*(SUNC[k]*vis+0.42f*RT_SKYC[k]);
+    const float f=(float)clampd((ray.t-FOG0)*FOGK,0,1);rc[0]+=((float)FR/255-rc[0])*f;rc[1]+=((float)FG/255-rc[1])*f;rc[2]+=((float)FB/255-rc[2])*f;}
+  else{const double e=asin(clampd(r[1],-1,1)),a=atan2(r[0],r[2]);const int u=(int)floor(a/TAU*LSKW)&(LSKW-1),rw=clampi((int)floor((SKE1-e)/(SKE1-SKE0)*LSKH),0,LSKH-1);
+    const uint32_t p=LSKY[rw*LSKW+u];rc[0]=((p>>16)&255)/255.0f;rc[1]=((p>>8)&255)/255.0f;rc[2]=(p&255)/255.0f;}
+  const int sun=!shadowed(o,ld,90,1);const float ndl=fmaxf(0,n[0]*ld[0]+n[1]*ld[1]+n[2]*ld[2]);
+  const uint32_t wc=gWc[i];const float lit=0.5f+(sun?0.62f*ndl:0);
+  const float c=1+dn,fr=0.08f+0.92f*c*c*c*c;
+  const float sp=r[0]*ld[0]+r[1]*ld[1]+r[2]*ld[2],spec=(sun&&sp>0)?powf(sp,400)*5+powf(sp,40)*0.5f:0;
+  float*W4=rtW+i*4;
+  W4[0]=(((wc>>16)&255)/255.0f*lit)*(1-fr)+rc[0]*fr+spec*SUNC[0];
+  W4[1]=(((wc>>8)&255)/255.0f*lit)*(1-fr)+rc[1]*fr+spec*SUNC[1];
+  W4[2]=((wc&255)/255.0f*lit)*(1-fr)+rc[2]*fr+spec*SUNC[2];
+  W4[3]=fminf(1,gWa[i]/255.0f+fr*0.5f+spec);
+}
+#define RT_EXPO 1.42f  /* exposure: the LUSH palette wants to come out bright */
+#define RT_SAT 1.22f   /* a little extra saturation after tone mapping */
 static inline int tone(float x){ /* extended Reinhard, white at 2.2 */
-  x*=1.18f;x=x*(1+x/4.84f)/(1+x);return x>=1?255:x<=0?0:(int)(x*255+0.5f);}
+  x*=RT_EXPO;x=x*(1+x/4.84f)/(1+x);return x>=1?255:x<=0?0:(int)(x*255+0.5f);}
 static void rtShadePixel(int x,int y){
   const int i=y*W+x;const uint8_t fl=gFlg[i];uint32_t c;
   if(!fl)c=pix[i];
   else{const uint32_t a=gAlb[i];double r=(a>>16)&255,g=(a>>8)&255,b=a&255;
-    if(fl&1){ /* edge-aware 3x3 over the accumulated light: less blur where history is long */
-      const float*n0=gNrm+i*3;const float z0=rtZ[i];float sw=1+rtCnt[i]*0.5f,s[3];for(int k=0;k<3;k++)s[k]=rtL[i*3+k]*sw;
-      for(int oy=-1;oy<=1;oy++)for(int ox=-1;ox<=1;ox++){if(!ox&&!oy)continue;const int X=x+ox,Y=y+oy;if(X<0||Y<0||X>=W||Y>=H)continue;const int j=Y*W+X;
-        if((gFlg[j]&5)!=(fl&5)||fabsf(rtZ[j]-z0)>0.03f*z0+0.03f)continue;
-        const float*nj=gNrm+j*3;const float nd=n0[0]*nj[0]+n0[1]*nj[1]+n0[2]*nj[2];if(nd<0.9f)continue;
-        const float w=(ox&&oy)?0.5f:1;for(int k=0;k<3;k++)s[k]+=rtL[j*3+k]*w;sw+=w;}
-      r=tone((float)(r/255*s[0]/sw));g=tone((float)(g/255*s[1]/sw));b=tone((float)(b/255*s[2]/sw));}
-    if(!(fl&4)){const double z=(fl&1)?rtZ[i]:1.0/zb[i],f=clampd((z-FOG0)*FOGK,0,1);r+=(FOGC[0]-r)*f;g+=(FOGC[1]-g)*f;b+=(FOGC[2]-b)*f;}
+    if(fl&1){ /* edge-aware 5x5 over the accumulated light (3x3 once the history is long) */
+      const float*n0=gNrm+i*3;const float z0=rtZ[i];const int cn=rtCnt[i],R=cn>=8?1:2;float sw=1+cn*0.4f,s[3];for(int k=0;k<3;k++)s[k]=rtL[i*3+k]*sw;
+      for(int oy=-R;oy<=R;oy++)for(int ox=-R;ox<=R;ox++){if(!ox&&!oy)continue;const int X=x+ox,Y=y+oy;if(X<0||Y<0||X>=W||Y>=H)continue;const int j=Y*W+X;
+        if((gFlg[j]&5)!=(fl&5)||fabsf(rtZ[j]-z0)>0.025f*z0*(abs(ox)+abs(oy))+0.03f)continue;
+        const float*nj=gNrm+j*3;const float nd=n0[0]*nj[0]+n0[1]*nj[1]+n0[2]*nj[2];if(nd<0.8f)continue;
+        const float w=(nd-0.8f)*5/(float)(abs(ox)+abs(oy));for(int k=0;k<3;k++)s[k]+=rtL[j*3+k]*w;sw+=w;}
+      r=tone((float)(r/255*s[0]/sw));g=tone((float)(g/255*s[1]/sw));b=tone((float)(b/255*s[2]/sw));
+      const double l=0.3*r+0.59*g+0.11*b;r=clampd(l+(r-l)*RT_SAT,0,255);g=clampd(l+(g-l)*RT_SAT,0,255);b=clampd(l+(b-l)*RT_SAT,0,255);}
+    if(!(fl&4)){const double z=(fl&1)?rtZ[i]:1.0/zb[i],f=clampd((z-FOG0)*FOGK,0,1);r+=(FR-r)*f;g+=(FG-g)*f;b+=(FB-b)*f;}
     c=PACK(r,g,b);}
+  if(gWz[i]>0){const float*W4=rtW+i*4;const double f=clampd((1.0/gWz[i]-FOG0)*FOGK,0,1),a=W4[3];
+    double r=tone(W4[0]),g=tone(W4[1]),b=tone(W4[2]);r+=(FR-r)*f;g+=(FG-g)*f;b+=(FB-b)*f;
+    c=PACK(((c>>16)&255)*(1-a)+r*a,((c>>8)&255)*(1-a)+g*a,(c&255)*(1-a)+b*a);}
   const uint32_t e=gEmi[i];
   if(e){int r=(int)((c>>16)&255)+(int)((e>>16)&255),g=(int)((c>>8)&255)+(int)((e>>8)&255),b=(int)(c&255)+(int)(e&255);
     if(r>255)r=255;
@@ -2114,14 +2207,22 @@ static void rtShadePixel(int x,int y){
 /* ---- threads: rows interleaved across workers ---- */
 static int rtNT=1;
 typedef struct{int k,pass;}RtJob;
-static void*rtWorker(void*p){const RtJob*j=p;for(int y=j->k;y<H;y+=rtNT)for(int x=0;x<W;x++){if(j->pass==0)rtTracePixel(x,y);else rtShadePixel(x,y);}return NULL;}
+static void*rtWorker(void*p){const RtJob*j=p;for(int y=j->k;y<H;y+=rtNT)for(int x=0;x<W;x++){if(j->pass==0){rtTracePixel(x,y);rtWaterPixel(x,y);}else rtShadePixel(x,y);}return NULL;}
 static void rtRun(int pass){
   pthread_t th[32];RtJob jb[32];
   for(int k=1;k<rtNT;k++){jb[k]=(RtJob){k,pass};if(pthread_create(&th[k],NULL,rtWorker,&jb[k])){jb[k].k=-1;}}
   jb[0]=(RtJob){0,pass};rtWorker(&jb[0]);
   for(int k=1;k<rtNT;k++){if(jb[k].k<0){RtJob q={k,pass};rtWorker(&q);}else pthread_join(th[k],NULL);}
 }
+/* cosine-weighted average of the LUSH sky over the upper hemisphere (the sun disc is lit on its own) */
+static void rtSkyAverage(void){
+  double acc[3]={0,0,0},wsum=0;uint32_t rs=12345;
+  for(int i=0;i<4096;i++){const float r1=rtF(&rs),r2=rtF(&rs),rr_=sqrtf(r1),a=(float)TAU*r2,d[3]={rr_*cosf(a),sqrtf(1-r1),rr_*sinf(a)};float sk[3];skyRad(d,sk);for(int k=0;k<3;k++)acc[k]+=sk[k];wsum+=1;}
+  for(int k=0;k<3;k++)rtSkyAmb[k]=(float)(acc[k]/wsum);
+  rtSkyAmbOK=1;
+}
 static void rtResolve(void){
+  if(!rtSkyAmbOK)rtSkyAverage();
   if(rtNT<=1){const long n=sysconf(_SC_NPROCESSORS_ONLN);rtNT=(int)clampd(n>0?(double)n:1,1,32);}
   rtPrepareScene();
   nOcc=0;
@@ -2151,20 +2252,20 @@ static void render3D(void){
   if(shake>0){yaw+=rnd(-1,1)*shake*0.02;pit+=rnd(-1,1)*shake*0.02;cy+=rnd(-1,1)*shake*0.05;}
   setCamera(cx,cy,cz,yaw,pit);
   SNAP=AFF=MODE==2;
-  if(MODE==3){FR=FG=FB=0;}else if(MODE==4){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
+  if(MODE==3){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
   triCount=0;
-  if(MODE==4){
+  if(LUSHY){
     lushInit();drawSky();memset(zb,0,sizeof(float)*W*H);
     drawTerrainLush();drawStatics(statics,nStatics);drawStatics(LSTv,nLST);drawScenery();
-    drawDynamic();drawWater();drawBlended();lushUnderwater();
+    drawDynamic();drawWater();drawBlended();if(MODE==4)lushUnderwater();
   }else{
     drawSky();memset(zb,0,sizeof(float)*W*H);
     setWire(50,230,90);drawTerrain();drawStatics(statics,nStatics);
     drawDynamic();drawBlended();
   }
   if(gstate!=GS_MENU&&!thirdPerson&&PL.alive)drawViewModel();
-  if(MODE==4)drawFlare();
-  if(MODE==RTM)rtResolve();
+  if(MODE==RTM){rtResolve();lushUnderwater();}
+  if(LUSHY)drawFlare();
 }
 
 /* =====================================================================
