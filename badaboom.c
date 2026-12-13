@@ -2,7 +2,7 @@
  * BADABOOM · Steppe Run — native Linux port of badaboom.html
  *
  * A pure software 3D renderer (scanline rasterizer, z-buffer, near clipping,
- * 4 render styles) blitted to an X11 window with libxcb (MIT-SHM when the
+ * 5 render styles) blitted to an X11 window with libxcb (MIT-SHM when the
  * server has it, plain PutImage otherwise), with all sound synthesized and
  * played through PipeWire. One file, no other assets.
  *
@@ -12,11 +12,11 @@
  *           Fedora         libxcb-devel pipewire-devel
  *           Arch           libxcb pipewire
  * Run:
- *   ./badaboom [--fullscreen] [--size WxH] [--res 160..800] [--renderer 1-4] [--fps N, 0 = uncapped]
+ *   ./badaboom [--fullscreen] [--size WxH] [--res 160..800] [--renderer 1-5] [--fps N, 0 = uncapped]
  *
  * Controls are the browser version's: WASD move, mouse look, Shift sprint,
  * Space jump / climb out, C crouch, click or F shotgun, R reload, V 1st/3rd
- * person, 1-4 renderer, [ ] resolution, M mute, Esc or P pause. Native extras:
+ * person, 1-5 renderer (5 = LUSH), [ ] resolution, M mute, Esc or P pause. Native extras:
  * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
  *
  * The world, textures, sky, drones and rules follow badaboom.html line for
@@ -182,6 +182,9 @@ static const double FOGC[3]={196,204,207};
 #define SKE0 (-0.12)
 #define SKE1 1.55
 static uint32_t SKY[SKW*SKH];
+#define LSKW 2048
+#define LSKH 384
+static uint32_t*LSKY=NULL;   /* LUSH sky panorama, made on first use */
 static void genSky(void){
   double l=hyp3(LX,LY,LZ);LX/=l;LY/=l;LZ/=l;
   double sa=atan2(LX,LZ),se=asin(LY),sx=sin(sa)*cos(se),sz=cos(sa)*cos(se),sy=sin(se);
@@ -213,17 +216,18 @@ static int CW=1280,CH=720;          /* window size in pixels */
 static double UI=1;                 /* HUD scale */
 static int W=320,H=180;             /* internal render resolution */
 static double HW=160,HH=90,FOC=120,KX=1,KY=1,KXN=1,KYN=1;
-static uint32_t*pix=NULL;static float*zb=NULL;static int*skyCol=NULL;
+static uint32_t*pix=NULL;static float*zb=NULL;static int*skyCol=NULL,*skyColL=NULL;
 static const int RES[]={160,240,320,400,480,640,800};static int resIdx=2;
-static int MODE=0;static const char*MODES[]={"VIRTUA","QUAKE","PSX","VECTOR"};
+static int MODE=0;static const char*MODES[]={"VIRTUA","QUAKE","PSX","VECTOR","LUSH"};
 static void setRes(void){
   int L=RES[resIdx];double k=(double)L/(CW>CH?CW:CH);
   W=(int)jsround(CW*k);if(W<80)W=80;H=(int)jsround(CH*k);if(H<60)H=60;
-  free(pix);free(zb);free(skyCol);
-  pix=calloc((size_t)W*H,4);zb=calloc((size_t)W*H,sizeof(float));skyCol=calloc(W,sizeof(int));
+  free(pix);free(zb);free(skyCol);free(skyColL);
+  pix=calloc((size_t)W*H,4);zb=calloc((size_t)W*H,sizeof(float));skyCol=calloc(W,sizeof(int));skyColL=calloc(W,sizeof(int));
   HW=W/2.0;HH=H/2.0;FOC=mind(HH/tan(34*M_PI/180),HW/tan(31*M_PI/180));
   KX=HW/FOC*1.03;KY=HH/FOC*1.03;KXN=sqrt(1+KX*KX);KYN=sqrt(1+KY*KY);
   for(int x=0;x<W;x++)skyCol[x]=(int)jsround(atan((x+0.5-HW)/FOC)/TAU*SKW);
+  for(int x=0;x<W;x++)skyColL[x]=(int)jsround(atan((x+0.5-HW)/FOC)/TAU*LSKW);
 }
 
 /* =====================================================================
@@ -244,15 +248,31 @@ static void setCamera(double x,double y,double z,double yaw,double pit){
 static double PV[24],CVv[15];
 #define CV CVv
 static const uint32_t*MT=TEXD[0];
-static double MLR=1,MLG=1,MLB=1,MCR=0,MCG=0,MCB=0,ZS=1;
+static double MLR=1,MLG=1,MLB=1,MCR=0,MCG=0,MCB=0,MA=1,ZS=1;
 static int MBL=0,MTWO=0,NOFOG=0,SNAP=0,AFF=0;
 static double WR=60,WG=240,WB=90,FR=196,FG=204,FB=207;static int triCount=0;
-/* blend: 0 opaque, 1 darken (shadows/rotor blur), 2 additive (glow) */
-static void setMat(int tex,double tr,double tg,double tb,double L,int blend,int two){
-  if(MODE==1)L=jsround(L*10)/10;
-  MT=TEXD[tex];MLR=tr*L;MLG=tg*L;MLB=tb*L;const double*A=TEXA[tex];
-  MCR=mind(255,A[0]*MLR);MCG=mind(255,A[1]*MLG);MCB=mind(255,A[2]*MLB);MBL=blend;MTWO=two;
+/* LUSH base colour per texture id (TX order) */
+static const double LUSHC[TX_COUNT][3]={{92,172,60},{232,192,84},{104,152,50},{140,96,60},{198,172,126},{78,66,58},{156,114,70},{166,122,76},{216,192,134},{124,86,58},
+  {64,152,62},{104,124,66},{128,84,60},{240,232,214},{204,92,62},{196,192,182},{76,80,90},{104,128,66},{146,108,72},{236,204,112},
+  {255,255,255},{66,126,50},{108,126,74},{232,184,150},{204,100,72}};
+/* lush shading: sunlit faces warm, shadowed faces cool */
+static void setLush(double r,double g,double b,double L){
+  const double k=L<AMB?0:L>AMB+DIF?1:(L-AMB)/DIF;
+  MCR=r*L*(0.88+0.18*k);MCG=g*L*(0.95+0.07*k);MCB=b*L*(1.12-0.2*k);
+  if(MCR>255)MCR=255;
+  if(MCG>255)MCG=255;
+  if(MCB>255)MCB=255;
+  MBL=0;MTWO=0;
 }
+/* blend: 0 opaque, 1 darken (shadows/rotor blur), 2 additive (glow), 3 alpha MA (lush water); j = per-face shade (lush only) */
+static void setMatJ(int tex,double tr,double tg,double tb,double L,int blend,int two,double j){
+  if(MODE==1)L=jsround(L*10)/10;
+  MT=TEXD[tex];MLR=tr*L;MLG=tg*L;MLB=tb*L;
+  if(MODE==4){const double*A=LUSHC[tex];setLush(A[0]*tr*j,A[1]*tg*j,A[2]*tb*j,L);}
+  else{const double*A=TEXA[tex];MCR=mind(255,A[0]*MLR);MCG=mind(255,A[1]*MLG);MCB=mind(255,A[2]*MLB);}
+  MBL=blend;MTWO=two;
+}
+static void setMat(int tex,double tr,double tg,double tb,double L,int blend,int two){setMatJ(tex,tr,tg,tb,L,blend,two,1);}
 static void setWire(double r,double g,double b){WR=r;WG=g;WB=b;}
 static const int8_t DITH[16]={0,4,1,5,6,2,7,3,1,5,0,4,7,3,6,2};
 static inline int tex5(double v){return (int)(int64_t)v&31;}
@@ -298,7 +318,9 @@ static void rasterTri(int a,int b,int c,int mask){
       if(bb>255)bb=255;
       px[i]=PACK(r,g,bb);}iz+=dzx;}continue;}
     double ff=f0+ddx*dfx+ddy*dfy;
-    if(mode==0){
+    if(blend==3){const double ma=MA,mb=1-MA;for(;i<end;i++){if(iz>zbuf[i]){const double f=ff<0?0:ff>1?1:ff;const uint32_t p=px[i];
+      px[i]=PACK((cr+(fr-cr)*f)*ma+((p>>16)&255)*mb,(cg+(fg-cg)*f)*ma+((p>>8)&255)*mb,(cb+(fb-cb)*f)*ma+(p&255)*mb);}iz+=dzx;ff+=dfx;}continue;}
+    if(mode==0||mode==4){
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double f=ff<0?0:ff>1?1:ff;px[i]=PACK(cr+(fr-cr)*f,cg+(fg-cg)*f,cb+(fb-cb)*f);}iz+=dzx;ff+=dfx;}
     }else if(mode==3){
       double q1=ddx*b1x+ddy*b1y,q2=ddx*b2x+ddy*b2y;
@@ -355,6 +377,16 @@ static double triLight(double ax,double ay,double az,double bx,double by,double 
   double l=hyp3(nx,ny,nzz);if(l==0)l=1;const double d=(nx*LX+ny*LY+nzz*LZ)/l;return AMB+DIF*(d>0?d:0);}
 
 static void drawSky(void){
+  if(MODE==4){
+    const int base=(int)jsround(CYAW/TAU*LSKW);
+    for(int y=0;y<H;y++){
+      const double e=CPIT+atan((HH-(y+0.5))/FOC);
+      int r=(int)floor((SKE1-e)/(SKE1-SKE0)*LSKH);if(r<0)r=0;else if(r>=LSKH)r=LSKH-1;
+      const int ro=r*LSKW,io=y*W;
+      for(int x=0;x<W;x++)pix[io+x]=LSKY[ro+((base+skyColL[x])&(LSKW-1))];
+    }
+    return;
+  }
   if(MODE==3){for(int i=0;i<W*H;i++)pix[i]=0x050705;int hy=(int)jsround(HH+tan(CPIT)*FOC);if(hy>=0&&hy<H){for(int x=0;x<W;x++)pix[hy*W+x]=0x326a2a;}return;}
   const int base=(int)jsround(CYAW/TAU*SKW);
   for(int y=0;y<H;y++){
@@ -457,7 +489,7 @@ static void drawMeshO(const Mesh*m,M34 Mwm,DOpt o){
     double L=1;
     if(!lit){const double nx=Nn[t*3],ny=Nn[t*3+1],nzz=Nn[t*3+2],wx=Mw[0]*nx+Mw[1]*ny+Mw[2]*nzz,wy=Mw[4]*nx+Mw[5]*ny+Mw[6]*nzz,wz=Mw[8]*nx+Mw[9]*ny+Mw[10]*nzz;
       double l=hyp3(wx,wy,wz);if(l==0)l=1;const double d=(wx*lx+wy*ly+wz*lz)/l;L=AMB+DIF*(d>0?d:0);}
-    setMat(tex>=0?tex:m->T[t],tr*m->C[t*3],tg*m->C[t*3+1],tb*m->C[t*3+2],L,blend,two||m->D[t]);
+    setMatJ(tex>=0?tex:m->T[t],tr*m->C[t*3],tg*m->C[t*3+1],tb*m->C[t*3+2],L,blend,two||m->D[t],0.95+0.1*hash2(t,m->n,78));
     tri3(m->E[t]);
   }
 }
@@ -474,13 +506,19 @@ enum{T_GRASS,T_WHEAT,T_SUN,T_PLOW,T_ROAD,T_SCORCH,T_FOREST,T_TRENCH,T_MUD};
 static const int CTEX[9]={TX_GRASS,TX_WHEAT,TX_SUN,TX_PLOW,TX_ROAD,TX_SCORCH,TX_FOREST,TX_DUCK,TX_DIRT};
 static float hgt[NV*NV],hgt0[NV*NV],ctint[N*N],floorH[N*N],roofH[N*N];
 static uint8_t ctype[N*N],ctype0[N*N],covered[N*N];
-typedef struct{float*P,*UV,*C,*Lt;uint8_t*T,*E,*D;int n;double cx,cy,cz,r;}Static;
+typedef struct{float*P,*UV,*C,*Lt,*J;uint8_t*T,*E,*D;int n,tree;double cx,cy,cz,r;}Static;
 static Static*statics=NULL;static int nStatics=0,capStatics=0;
 typedef struct{double x,z,r,y0,y1;}Canopy;
 static Canopy canopies[1024];static int nCanopies=0;
 typedef struct{char n[40];double x,z;}Poi;
 static Poi POIS[24];static int nPois=0;
 static int trenchCells[N*N];static int nTrenchCells=0;
+/* remembered for the LUSH renderer: canopy shapes and the craters made with the world */
+typedef struct{double x,z,g,h,tw,w,ch,y0,ox,oz,yaw;}LTree;
+static LTree lushTrees[1024];static int nLushTrees=0;
+typedef struct{double x,z,r,d;}PreCrater;
+static PreCrater preCraters[64];static int nPreCraters=0;
+static double lushT=0;
 typedef struct{int x,z;}IP;
 static IP trenchMain[400],trenchSouth[400];static int nTrenchMain=0,nTrenchSouth=0;
 static int roadX=0,roadZ=0;static double spawnX=96,spawnZ=20;
@@ -524,22 +562,25 @@ static int solidAt(double x,double y,double z){
 }
 static int inCanopy(double x,double y,double z){for(int i=0;i<nCanopies;i++){const Canopy*p=&canopies[i];const double dx=x-p->x,dz=z-p->z;if(dx*dx+dz*dz<p->r*p->r*0.7&&y>p->y0+0.8&&y<p->y1-0.8)return 1;}return 0;}
 
-static void addStatic(MB*mb,M34 Mm){
+static void addStaticTo(MB*mb,M34 Mm,Static**list,int*nList,int*capList){
   const int n=mb->n;if(n<=0){mbFree(mb);return;}
   const double*M=Mm.m;float*P=malloc(sizeof(float)*n*9);const double*src=mb->p;double x0=1e9,y0=1e9,z0=1e9,x1=-1e9,y1=-1e9,z1=-1e9;
   for(int i=0;i<n*9;i+=3){const double x=src[i],y=src[i+1],z=src[i+2];const double wx=M[0]*x+M[1]*y+M[2]*z+M[3],wy=M[4]*x+M[5]*y+M[6]*z+M[7],wz=M[8]*x+M[9]*y+M[10]*z+M[11];
     P[i]=(float)wx;P[i+1]=(float)wy;P[i+2]=(float)wz;if(wx<x0)x0=wx;if(wx>x1)x1=wx;if(wy<y0)y0=wy;if(wy>y1)y1=wy;if(wz<z0)z0=wz;if(wz>z1)z1=wz;}
   const double cx=(x0+x1)/2,cy=(y0+y1)/2,cz=(z0+z1)/2;double r=0;for(int i=0;i<n*9;i+=3)r=maxd(r,hyp3(P[i]-cx,P[i+1]-cy,P[i+2]-cz));
   Static s;s.n=n;s.P=P;s.cx=cx;s.cy=cy;s.cz=cz;s.r=r;
-  s.Lt=malloc(sizeof(float)*(size_t)n);for(int t=0;t<n;t++){const float*q=P+t*9;s.Lt[t]=(float)triLight(q[0],q[1],q[2],q[3],q[4],q[5],q[6],q[7],q[8]);}
+  s.Lt=malloc(sizeof(float)*(size_t)n);s.J=malloc(sizeof(float)*(size_t)n);s.tree=0;
+  for(int t=0;t<n;t++){const float*q=P+t*9;s.Lt[t]=(float)triLight(q[0],q[1],q[2],q[3],q[4],q[5],q[6],q[7],q[8]);s.J[t]=(float)(0.94+0.12*hash2(*nList,t,77));}
   s.UV=malloc(sizeof(float)*6*(size_t)n);for(int i=0;i<6*n;i++)s.UV[i]=(float)mb->uv[i];
   s.C=malloc(sizeof(float)*3*(size_t)n);for(int i=0;i<3*n;i++)s.C[i]=(float)mb->c[i];
   s.T=malloc(n);memcpy(s.T,mb->t,n);s.E=malloc(n);memcpy(s.E,mb->e,n);s.D=malloc(n);memcpy(s.D,mb->d,n);
-  if(nStatics==capStatics){capStatics=capStatics?capStatics*2:256;statics=realloc(statics,sizeof(Static)*capStatics);}
-  statics[nStatics++]=s;mbFree(mb);
+  if(*nList==*capList){*capList=*capList?*capList*2:256;*list=realloc(*list,sizeof(Static)*(*capList));}
+  (*list)[(*nList)++]=s;mbFree(mb);
 }
+static void addStatic(MB*mb,M34 Mm){addStaticTo(mb,Mm,&statics,&nStatics,&capStatics);}
 
 static void craterAt(double x,double z,double r,double depth,int pre){
+  if(pre&&nPreCraters<64)preCraters[nPreCraters++]=(PreCrater){x,z,r,depth};
   const int vx0=(int)maxd(0,floor((x-r)/CELL)),vx1=(int)mind(N,ceil((x+r)/CELL)),vz0=(int)maxd(0,floor((z-r)/CELL)),vz1=(int)mind(N,ceil((z+r)/CELL));
   for(int vz=vz0;vz<=vz1;vz++)for(int vx=vx0;vx<=vx1;vx++){const double dx=vx*CELL-x,dz=vz*CELL-z,d2=(dx*dx+dz*dz)/(r*r);
     if(d2<1){const int i=vz*NV+vx;const double k=1-d2;double nh=hgt[i]-depth*k*k;if(!pre&&nh<hgt0[i]-2.2)nh=hgt0[i]-2.2;hgt[i]=(float)nh;}}
@@ -561,11 +602,13 @@ static void tree(double x,double z,int burnt){
     if(RNG()<0.5){const double w3=w*rr(0.45,0.6);const double sx=rr(-1,1)*w*0.45;const double sz=rr(-1,1)*w*0.45;const double yb=y0-rr(0.5,0.9);const double top=yb+rr(0.9,1.3);
       mbBox(&mb,sx-w3/2,yb,sz-w3/2,sx+w3/2,top,sz+w3/2,TX_LEAF,CL(1.05,1.05,0.95),NULL);}
     canopies[nCanopies++]=(Canopy){x,z,w*0.5+0.35,g+y0-1,g+y0+ch+1.6};
+    lushTrees[nLushTrees++]=(LTree){x,z,g,h,tw,w,ch,y0,ox,oz,0};
   }else{
     for(int k=0;k<2;k++){const int st=mb.n;const double bl=rr(0.7,1.4);mbBox(&mb,-0.06,0,-0.06,0.06,bl,0.06,TX_BARK,CL(0.38,0.35,0.33),"b");
       const double a1=h*rr(0.55,0.9);const double a2=rr(0,TAU);const double a3=rr(0.6,1.1);mbXf(&mb,st,mC(3,mT(0,a1,0),mRY(a2),mRZ(a3)));}
   }
-  addStatic(&mb,mC(2,mT(x,g,z),mRY(rr(0,TAU))));addCircCol(x,z,tw*0.5+0.12,g+h);
+  const double yaw=rr(0,TAU);addStatic(&mb,mC(2,mT(x,g,z),mRY(yaw)));addCircCol(x,z,tw*0.5+0.12,g+h);
+  if(!burnt){statics[nStatics-1].tree=1;lushTrees[nLushTrees-1].yaw=yaw;}
 }
 static void turretInto(MB*mb,double ox,double oy,double oz,double ty){
   const int st=mb->n;
@@ -671,7 +714,7 @@ static void coverPath(const IP*path,int np,int i0,int step){
 static void addPoi(const char*n,double x,double z){double px,pz;freeSpot(x,z,&px,&pz);snprintf(POIS[nPois].n,sizeof POIS[0].n,"%s",n);POIS[nPois].x=px;POIS[nPois].z=pz;nPois++;}
 
 static void genWorld(void){
-  rngSeed(4242);
+  rngSeed(4242);nPreCraters=0;
   for(int vz=0;vz<NV;vz++)for(int vx=0;vx<NV;vx++){const double x=vx*CELL,z=vz*CELL;
     double h=3.4*vnoise(x/48,z/48,1,0)+1.4*vnoise(x/17,z/17,2,0)+0.35*vnoise(x/6,z/6,3,0);
     const double dz=z-(176+6*sin(x/19)+3*sin(x/7.3));h-=3.2*exp(-dz*dz/50);hgt[vz*NV+vx]=(float)h;}
@@ -700,7 +743,7 @@ static void genWorld(void){
   memset(covered,0,sizeof covered);
   coverPath(trenchMain,nTrenchMain,9,14);coverPath(trenchSouth,nTrenchSouth,12,20);
   /* ---- statics ---- */
-  nStatics=0;nCols=0;for(int i=0;i<CGN*CGN;i++)cgrid[i].n=0;nCanopies=0;
+  nStatics=0;nCols=0;for(int i=0;i<CGN*CGN;i++)cgrid[i].n=0;nCanopies=0;nLushTrees=0;
   for(int li=0;li<4;li++){const int lx=XL[li];for(double z=rr(0.5,2.5);z<WORLD-0.5;z+=rr(2.5,3.6)){if(inGap(&gX[li],(int)floor(z/CELL)))continue;
     const double x=(lx+0.5)*CELL+rr(-0.55,0.55);const int c=cellAt(x,z);if(c<0||ctype[c]==T_TRENCH||ctype[c]==T_ROAD)continue;tree(x,z,RNG()<0.3);}}
   for(int li=0;li<4;li++){const int lz=ZL[li];for(double x=rr(0.5,2.5);x<WORLD-0.5;x+=rr(2.5,3.6)){if(inGap(&gZ[li],(int)floor(x/CELL)))continue;
@@ -742,14 +785,18 @@ static void trWall(int nx,int nzc,double ax,double az,double bx,double bz,double
   if(tb<f)tb=f;
   if(ta<=f+0.02&&tb<=f+0.02)return;
   if((bz-az)*ix-(bx-ax)*iz<0){double t=ax;ax=bx;bx=t;t=az;az=bz;bz=t;t=ta;ta=tb;tb=t;}
-  setMat(TX_PLANK,1,1,1,(AMB+DIF*maxd(0,ix*LX+iz*LZ))*0.86,0,0);
+  const double L=(AMB+DIF*maxd(0,ix*LX+iz*LZ))*0.86;
+  if(MODE==4){for(int k=0;k<4;k++){const double a0=f+(ta-f)*k/4,a1=f+(ta-f)*(k+1)/4,b0=f+(tb-f)*k/4,b1=f+(tb-f)*(k+1)/4;setMatJ(TX_PLANK,1,1,1,L,0,0,(k&1)?0.86:1.04);
+    wtri(ax,a0,az,ax,a1,az,bx,b0,bz,0,0,0,0,0,0,0);wtri(ax,a1,az,bx,b1,bz,bx,b0,bz,0,0,0,0,0,0,0);}return;}
+  setMat(TX_PLANK,1,1,1,L,0,0);
   wtri(ax,f,az,ax,ta,az,bx,f,bz,0,-f*32,0,-ta*32,64,-f*32,5);
   wtri(ax,ta,az,bx,tb,bz,bx,f,bz,0,-ta*32,64,-tb*32,64,-f*32,3);
 }
 static void drawTrenchCell(int cx,int cz){
   const int c=cz*N+cx,i=cz*NV+cx;const double f=floorH[c],X0=cx*CELL,X1=X0+CELL,Z0=cz*CELL,Z1=Z0+CELL;
-  setMat(TX_DUCK,1,1,1,(AMB+DIF*LY)*0.78,0,0);
-  wtri(X0,f,Z0,X0,f,Z1,X1,f,Z1,0,0,0,64,64,64,3);wtri(X0,f,Z0,X1,f,Z1,X1,f,Z0,0,0,64,64,64,0,6);
+  if(MODE==4){for(int k=0;k<4;k++){const double xa=X0+k*0.5,xb=xa+0.5;setMatJ(TX_DUCK,1,1,1,(AMB+DIF*LY)*0.78,0,0,(k&1)?0.84:1.04);wtri(xa,f,Z0,xa,f,Z1,xb,f,Z1,0,0,0,0,0,0,0);wtri(xa,f,Z0,xb,f,Z1,xb,f,Z0,0,0,0,0,0,0,0);}}
+  else{setMat(TX_DUCK,1,1,1,(AMB+DIF*LY)*0.78,0,0);
+  wtri(X0,f,Z0,X0,f,Z1,X1,f,Z1,0,0,0,64,64,64,3);wtri(X0,f,Z0,X1,f,Z1,X1,f,Z0,0,0,64,64,64,0,6);}
   trWall(cx-1,cz,X0,Z0,X0,Z1,hgt[i],hgt[i+NV],f,1,0);
   trWall(cx+1,cz,X1,Z0,X1,Z1,hgt[i+1],hgt[i+NV+1],f,-1,0);
   trWall(cx,cz-1,X0,Z0,X1,Z0,hgt[i],hgt[i+1],f,0,1);
@@ -784,16 +831,18 @@ static void drawTerrain(void){
     }
   }
 }
-static void drawStatics(void){
-  for(int s=0;s<nStatics;s++){
-    const Static*o=&statics[s];const double dx=o->cx-CX,dy=o->cy-CY,dz=o->cz-CZ,x=dx*M00+dz*M02,y=dx*M10+dy*M11+dz*M12,z=dx*M20+dy*M21+dz*M22,r=o->r;
+static void drawStatics(const Static*list,int nList){
+  const int lush=MODE==4;
+  for(int s=0;s<nList;s++){
+    const Static*o=&list[s];if(lush&&o->tree)continue;
+    const double dx=o->cx-CX,dy=o->cy-CY,dz=o->cz-CZ,x=dx*M00+dz*M02,y=dx*M10+dy*M11+dz*M12,z=dx*M20+dy*M21+dz*M22,r=o->r;
     if(z<-r||z-r>FAR)continue;
     if(x-z*KX>r*KXN||-x-z*KX>r*KXN||y-z*KY>r*KYN||-y-z*KY>r*KYN)continue;
-    const float*P=o->P,*UV=o->UV,*C=o->C,*Lt=o->Lt;const uint8_t*T=o->T,*E=o->E,*D=o->D;const int n=o->n;
+    const float*P=o->P,*UV=o->UV,*C=o->C,*Lt=o->Lt,*J=o->J;const uint8_t*T=o->T,*E=o->E,*D=o->D;const int n=o->n;
     for(int t=0;t<n;t++){
       const int p=t*9,u=t*6;
       for(int k=0;k<3;k++){const int q=p+k*3,c=k*5;const double ex=P[q]-CX,ey=P[q+1]-CY,ez=P[q+2]-CZ;CV[c]=ex*M00+ez*M02;CV[c+1]=ex*M10+ey*M11+ez*M12;CV[c+2]=ex*M20+ey*M21+ez*M22;CV[c+3]=UV[u+k*2];CV[c+4]=UV[u+k*2+1];}
-      setMat(T[t],C[t*3],C[t*3+1],C[t*3+2],Lt[t],0,D[t]);tri3(E[t]);
+      setMatJ(T[t],C[t*3],C[t*3+1],C[t*3+2],Lt[t],0,D[t],J[t]);tri3(E[t]);
     }
   }
 }
@@ -1484,6 +1533,337 @@ static void drawBlended(void){
   for(int i=0;i<nParts;i++){const Part*p=&parts[i];if(p->k==5){const double age=1-p->life/p->max;setMat(TX_FLAT,1,1,1,1,1,1);const double r=p->size*(0.3+age*0.9);groundRing(p->x,p->z,r*0.7,r,16,0.1);}}
   if(thirdPerson&&gstate!=GS_MENU){setMat(TX_FLAT,1,1,1,1,1,1);groundDisc(PL.x,PL.z,0.45,8,0.06);}
 }
+/* =====================================================================
+ *  LUSH renderer: untextured flat-shaded polygons at full frame rate,
+ *  4x terrain detail near the camera, living water in the balka and the
+ *  old craters, grass / wheat / sunflowers / ferns / reeds, round trees,
+ *  a big cumulus sky and a lens flare. Same world, same rules.
+ * ===================================================================== */
+/* ground colour per cell type: two shades, mixed by a slow noise field */
+static const double LTER[9][6]={{84,160,56,124,180,64},{224,180,76,240,208,108},{92,146,48,122,164,56},{124,84,54,152,106,66},{192,166,122,206,180,136},
+  {70,62,56,88,76,64},{58,116,46,80,134,54},{156,114,70,156,114,70},{116,90,64,134,102,70}};
+static const double LFOG[3]={198,224,232},LZEN[3]={40,108,204};
+#define RDET 34.0
+#define RWAT 34.0
+#define RSC 24.0
+static int lushReady=0;
+static Static*LSTv=NULL;static int nLST=0,capLST=0;   /* lush trees, built on first use */
+typedef struct{double x,z,r,lev;}Pond;
+static Pond ponds[64];static int nPonds=0;
+static int wcells[N*N];static int nWcells=0;
+static float wv[NV*NV],wcl[N*N],lnz[N*N];
+static double LW[27],LC[27];
+static double ravineZ(double x){return 176+6*sin(x/19)+3*sin(x/7.3);}
+
+/* water: a creek along the balka (dry where the trench crosses it) and ponds in the old craters */
+static void genLushWater(void){
+  nPonds=0;for(int i=0;i<NV*NV;i++)wv[i]=-1e9f;
+  double bot[NV],td[NV];for(int i=0;i<NV;i++)td[i]=1e9;
+  for(int vx=0;vx<NV;vx++){const double z0=ravineZ(vx*CELL);double mn=1e9;const int a=(int)maxd(0,floor((z0-10)/CELL)),b=(int)mind(N,ceil((z0+10)/CELL));
+    for(int vz=a;vz<=b;vz++)mn=mind(mn,hgt[vz*NV+vx]);
+    bot[vx]=mn;}
+  for(int t=0;t<nTrenchCells;t++){const int c=trenchCells[t];const double x=(c%N+.5)*CELL,z=(c/N+.5)*CELL;if(fabs(z-ravineZ(x))<14)for(int vx=0;vx<NV;vx++)td[vx]=mind(td[vx],fabs(vx*CELL-x));}
+  for(int vx=0;vx<NV;vx++){
+    double s=0;int k=0;for(int j=-3;j<=3;j++){const int q=vx+j;if(q>=0&&q<NV){s+=bot[q];k++;}}
+    const double lev=s/k+0.8-1.6*clampd(1-(td[vx]-4)/10,0,1),z0=ravineZ(vx*CELL);
+    for(int vz=0;vz<NV;vz++)if(fabs(vz*CELL-z0)<12)wv[vz*NV+vx]=(float)lev;
+  }
+  for(int i=0;i<nPreCraters;i++){
+    const PreCrater*k=&preCraters[i];
+    if(k->r<2.2||fabs(k->z-ravineZ(k->x))<18)continue;
+    int near=0;for(int t=0;t<nTrenchCells;t++){const int c=trenchCells[t];const double x=(c%N+.5)*CELL,z=(c/N+.5)*CELL;if(hyp2(x-k->x,z-k->z)<k->r+4){near=1;break;}}
+    if(near)continue;
+    const double rp=k->r*0.92;double rim=1e9,low=1e9;
+    for(int q=0;q<24;q++){const double a=(double)q/24*TAU;rim=mind(rim,terrainH(k->x+cos(a)*rp,k->z+sin(a)*rp));}
+    for(int a=0;a<5;a++)for(int b=0;b<5;b++)low=mind(low,terrainH(k->x+(a-2)*rp*0.3,k->z+(b-2)*rp*0.3));
+    const double lev=rim-0.03;if(lev-low<0.12)continue;
+    if(nPonds<64)ponds[nPonds++]=(Pond){k->x,k->z,rp,lev};
+  }
+  for(int c=0;c<N*N;c++){
+    const int cx=c%N,cz=c/N,i=cz*NV+cx;lnz[c]=(float)vnoise(cx/6.0,cz/6.0,93,0);wcl[c]=-1e9f;
+    if(wv[i]>-1e8&&wv[i+1]>-1e8&&wv[i+NV]>-1e8&&wv[i+NV+1]>-1e8)wcl[c]=(float)(((double)wv[i]+wv[i+1]+wv[i+NV]+wv[i+NV+1])/4);
+    for(int p=0;p<nPonds;p++)if(hyp2((cx+.5)*CELL-ponds[p].x,(cz+.5)*CELL-ponds[p].z)<ponds[p].r+1.5)wcl[c]=(float)ponds[p].lev;
+  }
+}
+/* a lumpy icosahedron: one canopy puff */
+static const int ICOF[20][3]={{0,11,5},{0,5,1},{0,1,7},{0,7,10},{0,10,11},{1,5,9},{5,11,4},{11,10,2},{10,7,6},{7,1,8},{3,9,4},{3,4,2},{3,2,6},{3,6,8},{3,8,9},{4,9,5},{2,4,11},{6,2,10},{8,6,7},{9,8,1}};
+static void lushBlob(MB*mb,double cx,double cy,double cz,double rx,double ry,double rz,Col3 col,int seed){
+  const double t=(1+sqrt(5))/2;const double raw[12][3]={{-1,t,0},{1,t,0},{-1,-t,0},{1,-t,0},{0,-1,t},{0,1,t},{0,-1,-t},{0,1,-t},{t,0,-1},{t,0,1},{-t,0,-1},{-t,0,1}};V3 Vs[12];
+  for(int i=0;i<12;i++){const double l=hyp3(raw[i][0],raw[i][1],raw[i][2]),k=0.86+0.28*hash2(seed,i,97);Vs[i]=V(cx+raw[i][0]/l*rx*k,cy+raw[i][1]/l*ry*k,cz+raw[i][2]/l*rz*k);}
+  for(int f=0;f<20;f++){const V3 a=Vs[ICOF[f][0]],b=Vs[ICOF[f][1]],c=Vs[ICOF[f][2]];const V3 n=V(a.v[0]+b.v[0]+c.v[0]-3*cx,a.v[1]+b.v[1]+c.v[1]-3*cy,a.v[2]+b.v[2]+c.v[2]-3*cz);mbTri(mb,a,b,c,TX_FLAT,col,7,0,&n,NULL);}
+}
+static double cloudN(double x,double z){return vnoise(x*0.9,z*0.9,71,0)*0.6+vnoise(x*2.1,z*2.1,72,0)*0.28+vnoise(x*5,z*5,73,0)*0.12;}
+static void genSkyLush(void){
+  if(!LSKY)LSKY=malloc(sizeof(uint32_t)*LSKW*LSKH);
+  const double sa=atan2(LX,LZ),se=asin(LY),sx=sin(sa)*cos(se),sz=cos(sa)*cos(se),sy=sin(se),ox=sin(sa)*0.35,oz=cos(sa)*0.35;
+  static double R1[LSKW],R2[LSKW];
+  for(int u=0;u<LSKW;u++){const double q=(double)u/LSKW;R1[u]=0.008+0.085*pow(clampd((vnoise(q*13,0.5,74,13)-0.25)*2,0,1),1.5)+0.015*vnoise(q*47,0.5,75,47);R2[u]=0.003+0.04*clampd((vnoise(q*29,2.5,76,29)-0.25)*2,0,1)+0.007*vnoise(q*89,2.5,77,89);}
+  for(int r=0;r<LSKH;r++){
+    const double e=SKE1-(r+0.5)/LSKH*(SKE1-SKE0),t=e>0?sqrt(mind(1,e/1.25)):0;
+    const double br=lerp(LFOG[0],LZEN[0],t),bg=lerp(LFOG[1],LZEN[1],t),bb=lerp(LFOG[2],LZEN[2],t),d=e>0.02?1/tan(e):0,fd=clampd((e-0.02)/0.2,0,1);
+    for(int u=0;u<LSKW;u++){
+      const double a=(double)u/LSKW*TAU,sn=sin(a),cs=cos(a);double cr=br,cg=bg,cb=bb;
+      if(e>0.02){
+        const double px=sn*d,pz=cs*d,n=cloudN(px,pz);
+        if(n>0.5){
+          const double sh=clampd(0.6+(n-cloudN(px+ox,pz+oz))*5,0.3,1),k=clampd((n-0.5)/0.045,0,1)*fd;
+          cr=lerp(cr,lerp(172,255,sh),k);cg=lerp(cg,lerp(188,255,sh),k);cb=lerp(cb,lerp(214,252,sh),k);
+        }
+      }
+      if(e<R1[u]&&e>-0.01){const double k=0.5+0.2*clampd((R1[u]-e)/0.06,0,1);cr=lerp(LFOG[0],124,k);cg=lerp(LFOG[1],150,k);cb=lerp(LFOG[2],190,k);}
+      if(e<R2[u]&&e>-0.01){cr=lerp(LFOG[0],92,0.6);cg=lerp(LFOG[1],148,0.6);cb=lerp(LFOG[2],128,0.6);}
+      if(e>0){const double dot=sn*cos(e)*sx+cs*cos(e)*sz+sin(e)*sy,sd=acos(clampd(dot,-1,1));
+        if(sd<0.035){cr=255;cg=252;cb=236;}else if(sd<0.4){const double k=(1-sd/0.4)*(1-sd/0.4)*0.6;cr=lerp(cr,255,k);cg=lerp(cg,246,k);cb=lerp(cb,214,k);}}
+      LSKY[r*LSKW+u]=PACK((int)cr,(int)cg,(int)cb);
+    }
+  }
+}
+static void lushInit(void){
+  if(lushReady)return;
+  lushReady=1;
+  genSkyLush();
+  nLST=0;
+  for(int i=0;i<nLushTrees;i++){
+    const LTree*t=&lushTrees[i];MB mb;mbInit(&mb,32);
+#define S_(k) hash2(i,(k),98)
+    mbCyl(&mb,0,0,-0.6,t->y0+t->ch*0.4,t->tw*0.62,t->tw*0.38,6,TX_BARK,W1,0);
+    const Col3 base=CL(0.19+0.1*S_(0),0.5+0.14*S_(1),0.18+0.06*S_(2));
+    lushBlob(&mb,t->ox,t->y0+t->ch*0.55,t->oz,t->w*0.62,t->ch*0.66,t->w*0.62,base,i*8);
+    const int nb=2+(S_(3)<0.6?1:0);
+    for(int k=0;k<nb;k++){
+      const double a=S_(4+k)*TAU,dd=t->w*(0.28+0.12*S_(8+k)),sc=0.48+0.2*S_(12+k),yy=t->y0+t->ch*(0.25+0.65*S_(16+k));
+      lushBlob(&mb,t->ox+sin(a)*dd,yy,t->oz+cos(a)*dd,t->w*0.68*sc,t->ch*0.66*sc,t->w*0.68*sc,CL(base.r*(0.9+0.25*S_(20+k)),base.g*(0.92+0.2*S_(24+k)),base.b),i*8+1+k);
+    }
+#undef S_
+    addStaticTo(&mb,mC(2,mT(t->x,t->g,t->z),mRY(t->yaw)),&LSTv,&nLST,&capLST);
+  }
+}
+/* small bumps that only exist inside cells, faded out before the coarse ring */
+static double lushBump(double x,double z){return (vnoise(x*0.83,z*0.83,94,0)-0.5)*0.26+(hash2((int)jsround(x*2),(int)jsround(z*2),95)-0.5)*0.08;}
+/* ground face colour: riverbed under water, darker wet band at the waterline */
+static double WL=-1e9;
+static void groundCol(double r,double g,double b,double k,double y,double L){
+  if(WL>-1e8){const double dy=WL-y;if(dy>0.02){const double m=clampd(dy/0.3,0,1),dk=1-0.3*clampd(dy/1.2,0,1);r=lerp(r,128,m)*dk;g=lerp(g,112,m)*dk;b=lerp(b,78,m)*dk;}else if(dy>-0.25){r*=0.84;g*=0.86;b*=0.84;}}
+  setLush(r*k,g*k,b*k,L);
+}
+static void lushTri(int a,int b,int c,double r,double g,double bl,double k){
+  groundCol(r,g,bl,k,(LW[a+1]+LW[b+1]+LW[c+1])/3,triLight(LW[a],LW[a+1],LW[a+2],LW[b],LW[b+1],LW[b+2],LW[c],LW[c+1],LW[c+2]));
+  cvSet(0,LC[a],LC[a+1],LC[a+2],0,0);cvSet(5,LC[b],LC[b+1],LC[b+2],0,0);cvSet(10,LC[c],LC[c+1],LC[c+2],0,0);tri3(0);
+}
+/* one ground cell as 2x2 sub-quads (8 faces instead of 2) */
+static void terrCellDet(int cx,int cz,int ty,double r,double g,double b){
+  const double X0=cx*CELL,Z0=cz*CELL;
+  for(int j=0;j<3;j++)for(int i=0;i<3;i++){
+    const double x=X0+i,z=Z0+j;const int o=(j*3+i)*3;double y;
+    if(!(i&1)&&!(j&1))y=hgt[(cz+(j>>1))*NV+cx+(i>>1)];
+    else{
+      double f=0;
+      const int nx=i==1?cx:i==0?cx-1:cx+1,nzc=j==1?cz:j==0?cz-1:cz+1;
+      if(!(i==1&&j==1)&&nx>=0&&nzc>=0&&nx<N&&nzc<N&&ctype[nzc*N+nx]==T_TRENCH)f=0;
+      else{const double dx=x-CX,dz=z-CZ;f=clampd((RDET-3-sqrt(dx*dx+dz*dz))/5,0,1);}
+      y=terrainH(x,z)+(f>0?lushBump(x,z)*f:0);
+    }
+    LW[o]=x;LW[o+1]=y;LW[o+2]=z;
+    const double dx=x-CX,dy=y-CY,dz=z-CZ;LC[o]=dx*M00+dz*M02;LC[o+1]=dx*M10+dy*M11+dz*M12;LC[o+2]=dx*M20+dy*M21+dz*M22;
+  }
+  for(int j=0;j<2;j++)for(int i=0;i<2;i++){
+    const int a=(j*3+i)*3,bq=a+3,c=a+9,d=a+12,sx=cx*2+i,sz=cz*2+j;
+    double k=1;if(ty==T_PLOW&&(sz&1))k=0.86;else if(ty==T_WHEAT&&(sx&1))k=0.93;
+    if(((sx+sz)&1)==0){lushTri(a,d,bq,r,g,b,k*(0.95+0.1*hash2(sx,sz,97)));lushTri(a,c,d,r,g,b,k*(0.95+0.1*hash2(sx,sz,98)));}
+    else{lushTri(a,c,bq,r,g,b,k*(0.95+0.1*hash2(sx,sz,97)));lushTri(bq,c,d,r,g,b,k*(0.95+0.1*hash2(sx,sz,98)));}
+  }
+}
+static void drawTerrainLush(void){
+  nWcells=0;
+  const int RC=(int)ceil(FAR/CELL)+1,pcx=(int)floor(CX/CELL),pcz=(int)floor(CZ/CELL);
+  const int cx0=pcx-RC<0?0:pcx-RC,cx1=pcx+RC>N-1?N-1:pcx+RC,cz0=pcz-RC<0?0:pcz-RC,cz1=pcz+RC>N-1?N-1:pcz+RC;
+  if(cx0>cx1||cz0>cz1)return;
+  for(int vz=cz0;vz<=cz1+1;vz++)for(int vx=cx0;vx<=cx1+1;vx++){const int i=vz*NV+vx;const double dx=vx*CELL-CX,dy=hgt[i]-CY,dz=vz*CELL-CZ;TVX[i]=dx*M00+dz*M02;TVY[i]=dx*M10+dy*M11+dz*M12;TVZ[i]=dx*M20+dy*M21+dz*M22;}
+  const double far2=(FAR+CELL*1.5)*(FAR+CELL*1.5),det2=RDET*RDET;
+  for(int cz=cz0;cz<=cz1;cz++){
+    const double ddz=(cz+0.5)*CELL-CZ;
+    for(int cx=cx0;cx<=cx1;cx++){
+      const double ddx=(cx+0.5)*CELL-CX,d2=ddx*ddx+ddz*ddz;if(d2>far2)continue;
+      const int i00=cz*NV+cx,i10=i00+1,i01=i00+NV,i11=i01+1;
+      const double x00=TVX[i00],x10=TVX[i10],x01=TVX[i01],x11=TVX[i11],z00=TVZ[i00],z10=TVZ[i10],z01=TVZ[i01],z11=TVZ[i11];
+      if(x00>z00*KX&&x10>z10*KX&&x01>z01*KX&&x11>z11*KX)continue;
+      if(-x00>z00*KX&&-x10>z10*KX&&-x01>z01*KX&&-x11>z11*KX)continue;
+      const int c=cz*N+cx,ty=ctype[c];
+      if(ty==T_TRENCH){drawTrenchCell(cx,cz);continue;}
+      if(wv[i00]>-1e8&&wv[i10]>-1e8&&wv[i01]>-1e8&&wv[i11]>-1e8&&mind(mind(hgt[i00],hgt[i10]),mind(hgt[i01],hgt[i11]))<maxd(maxd(wv[i00],wv[i10]),maxd(wv[i01],wv[i11])))wcells[nWcells++]=c;
+      if(z00<NEAR&&z10<NEAR&&z01<NEAR&&z11<NEAR)continue;
+      const double*L=LTER[ty],q=lnz[c],tn=ctint[c];double r=(L[0]+(L[3]-L[0])*q)*tn,g=(L[1]+(L[4]-L[1])*q)*tn,b=(L[2]+(L[5]-L[2])*q)*tn;
+      if(ty==T_SUN){const double k=0.6*clampd((sqrt(d2)-RSC+4)/12,0,1);r=lerp(r,214,k);g=lerp(g,182,k);b=lerp(b,52,k);}
+      WL=wcl[c];
+      if(d2<det2){terrCellDet(cx,cz,ty,r,g,b);continue;}
+      const double h00=hgt[i00],h10=hgt[i10],h01=hgt[i01],h11=hgt[i11],X0=cx*CELL,X1=X0+CELL,Z0=cz*CELL,Z1=Z0+CELL;
+      const double y00=TVY[i00],y10=TVY[i10],y01=TVY[i01],y11=TVY[i11],j=0.96+0.08*hash2(cx,cz,96);
+      if(((cx+cz)&1)==0){
+        groundCol(r,g,b,j,(h00+h11+h10)/3,triLight(X0,h00,Z0,X1,h11,Z1,X1,h10,Z0));cvSet(0,x00,y00,z00,0,0);cvSet(5,x11,y11,z11,0,0);cvSet(10,x10,y10,z10,0,0);tri3(0);
+        groundCol(r,g,b,j,(h00+h01+h11)/3,triLight(X0,h00,Z0,X0,h01,Z1,X1,h11,Z1));cvSet(0,x00,y00,z00,0,0);cvSet(5,x01,y01,z01,0,0);cvSet(10,x11,y11,z11,0,0);tri3(0);
+      }else{
+        groundCol(r,g,b,j,(h00+h01+h10)/3,triLight(X0,h00,Z0,X0,h01,Z1,X1,h10,Z0));cvSet(0,x00,y00,z00,0,0);cvSet(5,x01,y01,z01,0,0);cvSet(10,x10,y10,z10,0,0);tri3(0);
+        groundCol(r,g,b,j,(h10+h01+h11)/3,triLight(X1,h10,Z0,X0,h01,Z1,X1,h11,Z1));cvSet(0,x10,y10,z10,0,0);cvSet(5,x01,y01,z01,0,0);cvSet(10,x11,y11,z11,0,0);tri3(0);
+      }
+    }
+  }
+}
+/* ---- scenery ---- */
+static void vtri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz){MTWO=1;gtri(ax,ay,az,bx,by,bz,cx,cy,cz);}
+static void hexFan(double x,double y,double z,double ux,double uy,double uz,double vx,double vy,double vz,double R){
+  double px=x+ux*R,py=y+uy*R,pz=z+uz*R;
+  for(int k=1;k<=6;k++){const double a=k*TAU/6,c=cos(a)*R,s=sin(a)*R,nx=x+ux*c+vx*s,ny=y+uy*c+vy*s,nzz=z+uz*c+vz*s;vtri(x,y,z,px,py,pz,nx,ny,nzz);px=nx;py=ny;pz=nzz;}
+}
+static const double FLOWERS[5][3]={{236,62,52},{246,244,232},{96,124,236},{250,212,62},{176,96,206}};
+static void reed(double x,double y,double z,double h,double q,double rx,double rz){
+  const double a=q*TAU,sa=sin(a)*0.05,ca=cos(a)*0.05,lx=sin(a*3)*0.12,lz=cos(a*3)*0.12;
+  setLush(92,144,58,0.95);vtri(x-ca,y-0.1,z+sa,x+ca,y-0.1,z-sa,x+lx,y+h,z+lz);vtri(x-sa,y-0.1,z-ca,x+sa,y-0.1,z+ca,x-lx*0.6,y+h*0.8,z-lz*0.6);
+  if(q<0.6){const double tx=x+lx*0.8,tz=z+lz*0.8,ty=y+h*0.8;setLush(112,72,42,0.95);
+    vtri(tx-rx*0.04,ty,tz-rz*0.04,tx+rx*0.04,ty,tz+rz*0.04,tx+rx*0.04,ty+0.2,tz+rz*0.04);vtri(tx-rx*0.04,ty,tz-rz*0.04,tx+rx*0.04,ty+0.2,tz+rz*0.04,tx-rx*0.04,ty+0.2,tz-rz*0.04);}
+}
+static void drawScenery(void){
+  const int R=(int)ceil(RSC/CELL),pcx=(int)floor(CX/CELL),pcz=(int)floor(CZ/CELL);const double rx=M00,rz=M02;
+  const double sfl=hyp2(LX,LZ),sfx=LX/sfl,sfz=LZ/sfl;
+  for(int cz=pcz-R<0?0:pcz-R;cz<=(pcz+R>N-1?N-1:pcz+R);cz++)for(int cx=pcx-R<0?0:pcx-R;cx<=(pcx+R>N-1?N-1:pcx+R);cx++){
+    const double X0=cx*CELL,Z0=cz*CELL,ddx=X0+1-CX,ddz=Z0+1-CZ,d=sqrt(ddx*ddx+ddz*ddz);if(d>RSC)continue;
+    const int c=cz*N+cx,ty=ctype[c],i00=cz*NV+cx;const double wl=wcl[c],dry=wl+0.2;
+    if(wl<-1e8&&ty!=T_GRASS&&ty!=T_WHEAT&&ty!=T_SUN&&ty!=T_FOREST)continue;
+    if(ty==T_TRENCH)continue;
+    /* cull against the view frustum */
+    const double cyy=hgt[i00]+0.8-CY,vx=ddx*M00+ddz*M02,vy=ddx*M10+cyy*M11+ddz*M12,vz=ddx*M20+cyy*M21+ddz*M22,rad=2.6;
+    if(vz<-rad||vx-vz*KX>rad*KXN||-vx-vz*KX>rad*KXN||vy-vz*KY>rad*KYN||-vy-vz*KY>rad*KYN)continue;
+    const double fade=clampd((RSC-d)/5,0,1);
+#define HS(k) hash2(cx,cz,200+(k))
+    if(wl>-1e8)for(int k=0;k<6;k++){const double x=X0+0.2+1.6*HS(k+60),z=Z0+0.2+1.6*HS(k+70),y=terrainH(x,z);if(y<wl-0.12||y>wl+0.3)continue;reed(x,y,z,(1.0+0.5*HS(k+80))*fade,HS(k+90),rx,rz);}
+    if(ty==T_GRASS){
+      for(int k=0;k<4;k++){
+        const double x=X0+0.2+1.6*HS(k),z=Z0+0.2+1.6*HS(k+10),y=terrainH(x,z)-0.04;if(y<dry)continue;const double h=(0.26+0.24*HS(k+20))*fade,a0=HS(k+30)*TAU,j=0.88+0.24*HS(k+40);
+        setLush(104*j,184*j,62*j,0.98);
+        for(int b=0;b<3;b++){const double a=a0+b*2.09,sa=sin(a),ca=cos(a);vtri(x-ca*0.07,y,z+sa*0.07,x+ca*0.07,y,z-sa*0.07,x+sa*0.2,y+h,z+ca*0.2);}
+      }
+      for(int k=0;k<2;k++){
+        if(HS(k+50)>0.42)continue;
+        const double x=X0+0.2+1.6*HS(k+52),z=Z0+0.2+1.6*HS(k+54),y=terrainH(x,z)-0.03;if(y<dry)continue;const double h=(0.3+0.12*HS(k+56))*fade,s=0.075*fade;const double*F=FLOWERS[(int)floor(HS(k+58)*5)];
+        setLush(70,140,50,0.95);vtri(x-rx*0.015,y,z-rz*0.015,x+rx*0.015,y,z+rz*0.015,x,y+h,z);
+        setLush(F[0],F[1],F[2],1);vtri(x-rx*s,y+h,z-rz*s,x,y+h-s,z,x+rx*s,y+h,z+rz*s);vtri(x-rx*s,y+h,z-rz*s,x+rx*s,y+h,z+rz*s,x,y+h+s,z);
+      }
+    }else if(ty==T_WHEAT){
+      for(int k=0;k<8;k++){
+        const double x=X0+0.15+1.7*HS(k),z=Z0+0.15+1.7*HS(k+10),y=terrainH(x,z)-0.05;if(y<dry)continue;const double h=(0.68+0.3*HS(k+20))*fade,a0=HS(k+30)*TAU,j=0.88+0.22*HS(k+40);
+        setLush(238*j,194*j,84*j,1);
+        for(int b=0;b<3;b++){const double a=a0+b*2.09,sa=sin(a),ca=cos(a);vtri(x-ca*0.05,y,z+sa*0.05,x+ca*0.05,y,z-sa*0.05,x+sa*0.13,y+h,z+ca*0.13);}
+      }
+    }else if(ty==T_SUN){
+      for(int k=0;k<2;k++){
+        const double x=X0+0.4+1.2*HS(k),z=Z0+0.4+1.2*HS(k+10),y=terrainH(x,z)-0.05;if(y<dry)continue;const double h=(1.45+0.35*HS(k+20))*fade,R0=(0.14+0.05*HS(k+30))*fade;
+        setLush(70,132,44,0.95);vtri(x-rx*0.035,y,z-rz*0.035,x+rx*0.035,y,z+rz*0.035,x,y+h,z);
+        const double lh=y+h*0.45;vtri(x,lh,z,x+rz*0.28,lh+0.12,z-rx*0.28,x+rx*0.1,lh+0.18,z+rz*0.1);vtri(x,lh+0.2,z,x-rz*0.26,lh+0.34,z+rx*0.26,x-rx*0.1,lh+0.36,z-rz*0.1);
+        const double hx=x+sfx*0.06,hy=y+h,hz=z+sfz*0.06;const int front=(hx-CX)*sfx+(hz-CZ)*sfz<0;
+        /* head faces the sun, tipped down a little */
+        const double ux=-sfz,uz=sfx,vx2=-sfx*0.25,vy2=0.97,vz2=-sfz*0.25;
+        if(front){setLush(250,198,40,1.02);hexFan(hx,hy,hz,ux,0,uz,vx2,vy2,vz2,R0);setLush(108,64,30,0.95);hexFan(hx+sfx*0.03,hy+0.008,hz+sfz*0.03,ux,0,uz,vx2,vy2,vz2,R0*0.48);}
+        else{setLush(84,128,46,0.85);hexFan(hx,hy,hz,ux,0,uz,vx2,vy2,vz2,R0*0.85);}
+      }
+    }else if(ty==T_FOREST){
+      for(int k=0;k<2;k++){
+        const double x=X0+0.3+1.4*HS(k),z=Z0+0.3+1.4*HS(k+10),y=terrainH(x,z)-0.02;if(y<dry)continue;const double s=(0.55+0.3*HS(k+20))*fade,a0=HS(k+30)*TAU,j=0.85+0.3*HS(k+40);
+        setLush(56*j,134*j,50*j,0.9);
+        for(int f=0;f<5;f++){const double a=a0+f*1.2566,sa=sin(a),ca=cos(a);vtri(x,y+0.04,z,x+sa*s+ca*0.14*s,y+0.36*s,z+ca*s-sa*0.14*s,x+sa*s*1.15,y+0.12*s,z+ca*s*1.15);}
+      }
+    }
+#undef HS
+  }
+}
+/* ---- water ---- */
+static double waveY(double x,double z){return sin(x*1.7+lushT*1.9)*0.5+sin(z*2.3-lushT*1.5+x*0.6)*0.35+sin((x-z)*3.1+lushT*2.7)*0.15;}
+static double waveAmp(double x,double z){const double dx=x-CX,dz=z-CZ;return 0.1*clampd((RWAT-3-sqrt(dx*dx+dz*dz))/5,0,1);}
+static void waterTri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double lev){
+  const double ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;
+  double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nzz=ux*vy-uy*vx;double nl=hyp3(nx,ny,nzz);if(nl==0)nl=1;nx/=nl;ny/=nl;nzz/=nl;
+  const double mx=(ax+bx+cx)/3,my=(ay+by+cy)/3,mz=(az+bz+cz)/3;
+  double ex=mx-CX,ey=my-CY,ez=mz-CZ;double el=hyp3(ex,ey,ez);if(el==0)el=1;ex/=el;ey/=el;ez/=el;
+  const double dn=ex*nx+ey*ny+ez*nzz;if(dn>=0)return;
+  const double ry=ey-2*dn*ny,sp=(ex-2*dn*nx)*LX+ry*LY+(ez-2*dn*nzz)*LZ,fr=0.1+0.9*pow(1+dn,4);
+  const double t=ry>0?sqrt(mind(1,asin(mind(1,ry))/1.25)):0;
+  const double sr=lerp(LFOG[0],LZEN[0],t),sg=lerp(LFOG[1],LZEN[1],t),sb=lerp(LFOG[2],LZEN[2],t);
+  const double dep=lev-terrainH(mx,mz),dk=clampd(dep/1.1,0,1);
+  double r=lerp(44,16,dk),g=lerp(162,86,dk),b=lerp(164,126,dk);
+  r=lerp(r,sr,fr);g=lerp(g,sg,fr);b=lerp(b,sb,fr);
+  const double dif=0.84+0.3*maxd(0,nx*LX+ny*LY+nzz*LZ);r*=dif;g*=dif;b*=dif;
+  double a=clampd(0.48+dep*0.45,0.48,0.88);
+  const double spec=sp>0?pow(sp,10)*0.5+pow(sp,60)*1.4:0;
+  if(spec>0.01){r+=spec*255;g+=spec*250;b+=spec*230;a=maxd(a,mind(1,spec));}
+  if(dep<0.12){const double k=(1-maxd(0,dep)/0.12)*(0.65+0.35*sin(lushT*3+mx*2.3+mz*1.7));r=lerp(r,240,k*0.8);g=lerp(g,250,k*0.8);b=lerp(b,250,k*0.8);a=maxd(a,0.85*k);}
+  MCR=r>255?255:r;MCG=g>255?255:g;MCB=b>255?255:b;MA=a;MBL=3;MTWO=0;
+  camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(0);
+}
+static void lilyPad(double x,double lev,double z,double R,double q){
+  const double am=waveAmp(x,z),y=lev+(am>0?waveY(x,z)*am:0)+0.02,a0=q*TAU;
+  setLush(66,150,58,1.02);MTWO=1;
+  double px=x+cos(a0+0.5)*R,pz=z+sin(a0+0.5)*R;
+  for(int k=1;k<=6;k++){const double a=a0+0.5+k*(TAU-0.5)/6,nx=x+cos(a)*R,nzz=z+sin(a)*R;gtri(x,y,z,px,y,pz,nx,y,nzz);px=nx;pz=nzz;}
+  if(q<0.35){setLush(250,190,214,1.05);const double s=0.07,ty=y+0.07;vtri(x-M00*s,y,z-M02*s,x+M00*s,y,z+M02*s,x,ty,z);}
+}
+static void pondPt(const Pond*p,double r,double a,double*o){const double x=p->x+cos(a)*r,z=p->z+sin(a)*r,am=waveAmp(x,z);o[0]=x;o[1]=p->lev+(am>0?waveY(x,z)*am:0);o[2]=z;}
+static void drawWater(void){
+  double WX[9],WY[9],WZ[9];
+  for(int w=0;w<nWcells;w++){
+    const int c=wcells[w],cx=c%N,cz=c/N,i00=cz*NV+cx;const double X0=cx*CELL,Z0=cz*CELL,l00=wv[i00],l10=wv[i00+1],l01=wv[i00+NV],l11=wv[i00+NV+1],lev=(l00+l10+l01+l11)/4;
+    const double dx=X0+1-CX,dz=Z0+1-CZ;
+    if(dx*dx+dz*dz<RWAT*RWAT){
+      for(int j=0;j<3;j++)for(int i=0;i<3;i++){const int o=j*3+i;const double x=X0+i,z=Z0+j,fx=i/2.0,fz=j/2.0,l=lerp(lerp(l00,l10,fx),lerp(l01,l11,fx),fz),am=waveAmp(x,z);WX[o]=x;WZ[o]=z;WY[o]=l+(am>0?waveY(x,z)*am:0);}
+      for(int j=0;j<2;j++)for(int i=0;i<2;i++){const int a=j*3+i,b=a+1,cc=a+3,d=a+4;
+        if(((cx*2+i+cz*2+j)&1)==0){waterTri(WX[a],WY[a],WZ[a],WX[d],WY[d],WZ[d],WX[b],WY[b],WZ[b],lev);waterTri(WX[a],WY[a],WZ[a],WX[cc],WY[cc],WZ[cc],WX[d],WY[d],WZ[d],lev);}
+        else{waterTri(WX[a],WY[a],WZ[a],WX[cc],WY[cc],WZ[cc],WX[b],WY[b],WZ[b],lev);waterTri(WX[b],WY[b],WZ[b],WX[cc],WY[cc],WZ[cc],WX[d],WY[d],WZ[d],lev);}}
+    }else{
+      const double X1=X0+CELL,Z1=Z0+CELL;
+      waterTri(X0,l00,Z0,X1,l11,Z1,X1,l10,Z0,lev);waterTri(X0,l00,Z0,X0,l01,Z1,X1,l11,Z1,lev);
+    }
+    if(dx*dx+dz*dz<RSC*RSC&&hash2(cx,cz,220)<0.3){const double x=X0+0.4+1.2*hash2(cx,cz,221),z=Z0+0.4+1.2*hash2(cx,cz,222);if(lev-terrainH(x,z)>0.25)lilyPad(x,lev,z,0.2+0.12*hash2(cx,cz,223),hash2(cx,cz,224));}
+  }
+  for(int pi=0;pi<nPonds;pi++){
+    const Pond*p=&ponds[pi];const double dx=p->x-CX,dz=p->z-CZ,d=sqrt(dx*dx+dz*dz);if(d>FAR+p->r)continue;
+    const double vx=dx*M00+dz*M02,vy=dx*M10+(p->lev-CY)*M11+dz*M12,vz=dx*M20+(p->lev-CY)*M21+dz*M22,rad=p->r+0.5;
+    if(vz<-rad||vx-vz*KX>rad*KXN||-vx-vz*KX>rad*KXN||vy-vz*KY>rad*KYN||-vy-vz*KY>rad*KYN)continue;
+    const int S=d<RWAT?14:8,ring=d<RWAT?3:1;
+    for(int q=0;q<ring;q++){
+      const double r0=p->r*q/ring,r1=p->r*(q+1)/ring;
+      for(int s=0;s<S;s++){
+        const double a0=(double)s/S*TAU,a1=(double)(s+1)/S*TAU;double A[3],B[3],C[3],D[3];
+        pondPt(p,r0,a0,A);pondPt(p,r1,a0,B);pondPt(p,r1,a1,C);pondPt(p,r0,a1,D);
+        if(q==0)waterTri(A[0],A[1],A[2],C[0],C[1],C[2],B[0],B[1],B[2],p->lev);
+        else{waterTri(A[0],A[1],A[2],C[0],C[1],C[2],B[0],B[1],B[2],p->lev);waterTri(A[0],A[1],A[2],D[0],D[1],D[2],C[0],C[1],C[2],p->lev);}
+      }
+    }
+    if(d<RSC+p->r)for(int k=0;k<5;k++){const double a=hash2((int)(p->x*8),k,230)*TAU,rr2=p->r*0.6*hash2((int)(p->z*8),k,231),x=p->x+cos(a)*rr2,z=p->z+sin(a)*rr2;
+      if(p->lev-terrainH(x,z)>0.25)lilyPad(x,p->lev,z,0.2+0.12*hash2(k,(int)(p->x*8),232),hash2(k,(int)(p->z*8),233));}
+  }
+}
+static double waterLevelAt(double x,double z){
+  for(int i=0;i<nPonds;i++)if(hyp2(x-ponds[i].x,z-ponds[i].z)<ponds[i].r)return ponds[i].lev;
+  const int cx=(int)floor(x/CELL),cz=(int)floor(z/CELL);if(cx<0||cz<0||cx>=N||cz>=N)return -1e9;
+  const int i=cz*NV+cx;if(wv[i]<-1e8||wv[i+1]<-1e8||wv[i+NV]<-1e8||wv[i+NV+1]<-1e8||ctype[cz*N+cx]==T_TRENCH)return -1e9;
+  const double fx=x/CELL-cx,fz=z/CELL-cz;return lerp(lerp(wv[i],wv[i+1],fx),lerp(wv[i+NV],wv[i+NV+1],fx),fz);
+}
+static void lushUnderwater(void){
+  if(CY>=waterLevelAt(CX,CZ)+0.06)return;
+  for(int i=0;i<W*H;i++){const uint32_t p=pix[i];pix[i]=PACK(((p>>16)&255)*0.35+10,((p>>8)&255)*0.45+58,(p&255)*0.5+70);}
+}
+/* polygon lens flare when the sun is on screen and not blocked */
+static const double FLARE[5][5]={{0.32,0.05,58,48,26},{0.62,0.09,22,36,48},{1.0,0.035,48,30,56},{1.38,0.13,16,32,22},{1.8,0.06,40,40,20}};
+static void drawFlare(void){
+  const double sx=LX*M00+LZ*M02,sy=LX*M10+LY*M11+LZ*M12,sz=LX*M20+LY*M21+LZ*M22;if(sz<0.2)return;
+  const double px=HW+sx/sz*FOC,py=HH-sy/sz*FOC;const int ix=(int)floor(px),iy=(int)floor(py);
+  if(ix<0||iy<0||ix>=W||iy>=H||zb[iy*W+ix]!=0)return;
+  const double vx=HW-px,vy=HH-py,k=0.6*clampd(1.3-hyp2(vx,vy)/hyp2(HW,HH),0,1);
+  for(int fi=0;fi<5;fi++){
+    const double*f=FLARE[fi];const double cx=px+vx*f[0],cy=py+vy*f[0],R=f[1]*H,ar=f[2]*k,ag=f[3]*k,ab=f[4]*k;
+    const int y0=(int)maxd(0,floor(cy-R)),y1=(int)mind(H-1,ceil(cy+R)),x0=(int)maxd(0,floor(cx-R)),x1=(int)mind(W-1,ceil(cx+R));
+    for(int y=y0;y<=y1;y++){const double dy=fabs(y+0.5-cy);for(int x=x0;x<=x1;x++){const double dx=fabs(x+0.5-cx);if(maxd(dx*0.866+dy*0.5,dy)>R)continue;
+      const int i=y*W+x;const uint32_t p=pix[i];int r=(int)(((p>>16)&255)+ar),g=(int)(((p>>8)&255)+ag),b=(int)((p&255)+ab);if(r>255)r=255;if(g>255)g=255;if(b>255)b=255;pix[i]=PACK(r,g,b);}}
+  }
+}
+
 static void render3D(void){
   double cx,cy,cz,yaw,pit;
   if(gstate==GS_MENU){const double a=menuT*0.045;cx=96+sin(a)*46;cz=96+cos(a)*46;cy=terrainH(cx,cz)+17;yaw=atan2(96-cx,96-cz);pit=-0.26;}
@@ -1499,12 +1879,19 @@ static void render3D(void){
   if(shake>0){yaw+=rnd(-1,1)*shake*0.02;pit+=rnd(-1,1)*shake*0.02;cy+=rnd(-1,1)*shake*0.05;}
   setCamera(cx,cy,cz,yaw,pit);
   SNAP=AFF=MODE==2;
-  if(MODE==3){FR=FG=FB=0;}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
+  if(MODE==3){FR=FG=FB=0;}else if(MODE==4){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
   triCount=0;
-  drawSky();memset(zb,0,sizeof(float)*W*H);
-  setWire(50,230,90);drawTerrain();drawStatics();
-  drawDynamic();drawBlended();
+  if(MODE==4){
+    lushInit();drawSky();memset(zb,0,sizeof(float)*W*H);
+    drawTerrainLush();drawStatics(statics,nStatics);drawStatics(LSTv,nLST);drawScenery();
+    drawDynamic();drawWater();drawBlended();lushUnderwater();
+  }else{
+    drawSky();memset(zb,0,sizeof(float)*W*H);
+    setWire(50,230,90);drawTerrain();drawStatics(statics,nStatics);
+    drawDynamic();drawBlended();
+  }
   if(gstate!=GS_MENU&&!thirdPerson&&PL.alive)drawViewModel();
+  if(MODE==4)drawFlare();
 }
 
 /* =====================================================================
@@ -2019,14 +2406,14 @@ static void drawHUD(void){
   /* toasts */
   for(int i=0;i<nToasts;i++){gAlpha=mind(1,toasts[i].t/0.4);txt(toasts[i].s,w/2,h*0.64+i*24*s,toasts[i].c,17*s,AL_CENTER);gAlpha=1;}
   if(gameT<14&&PL.inTrench)txt("In a trench: SPACE against the wall to climb out",w/2,h*0.78,HEX(0xe8e4d2),14*s,AL_CENTER);
-  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-4] renderer  [ ] res  V cam  M mute",MODES[MODE],W,H,fps,triCount);
+  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-5] renderer  [ ] res  V cam  M mute",MODES[MODE],W,H,fps,triCount);
   txt(b,w/2,h-8*s,RGBA(230,226,200,.5),11*s,AL_CENTER);
 }
 
 /* ---------------- menu / pause / death card (the HTML overlay) ---------------- */
 enum{OV_MENU,OV_PAUSE,OV_DEAD};
 static int ovVisible=1,ovKind=OV_MENU;
-enum{B_MODE0,B_MODE1,B_MODE2,B_MODE3,B_RESM,B_RESP,B_GO,B_COUNT};
+enum{B_MODE0,B_MODE1,B_MODE2,B_MODE3,B_MODE4,B_RESM,B_RESP,B_GO,B_COUNT};
 static struct{double x,y,w,h;int on;}btn[B_COUNT];
 static int mouseX=-1,mouseY=-1;
 static int btnHover(int i){return btn[i].on&&mouseX>=btn[i].x&&mouseX<btn[i].x+btn[i].w&&mouseY>=btn[i].y&&mouseY<btn[i].y+btn[i].h;}
@@ -2078,11 +2465,11 @@ static double menuLayout(double m,int draw){
     y+=8*m;
   }
   /* renderer row */
-  {const double fs=13*m,bh=40*m,gap=6*m;const char*lab[4]={"1 VIRTUA","2 QUAKE","3 PSX","4 VECTOR"};double tw=textW("Renderer",fs,0)+6*m;
-    for(int i=0;i<4;i++)tw+=gap+buttonW(lab[i],fs,11,m);
+  {const double fs=13*m,bh=40*m,gap=6*m;const char*lab[5]={"1 VIRTUA","2 QUAKE","3 PSX","4 VECTOR","5 LUSH"};double tw=textW("Renderer",fs,0)+6*m;
+    for(int i=0;i<5;i++)tw+=gap+buttonW(lab[i],fs,11,m);
     double x=cx-tw/2;
     if(draw){textBold=0;drawText("Renderer",x,by+y+bh/2+fs*0.32,HEX(0x8f9a7a),fs,0);textBold=1;}x+=textW("Renderer",fs,0)+6*m;
-    for(int i=0;i<4;i++){x+=gap;const double bw=buttonW(lab[i],fs,11,m);if(draw)drawButton(B_MODE0+i,x,by+y,bw,bh,lab[i],fs,MODE==i,m);else{btn[B_MODE0+i].on=0;}x+=bw;}
+    for(int i=0;i<5;i++){x+=gap;const double bw=buttonW(lab[i],fs,11,m);if(draw)drawButton(B_MODE0+i,x,by+y,bw,bh,lab[i],fs,MODE==i,m);else{btn[B_MODE0+i].on=0;}x+=bw;}
     y+=bh+8*m;}
   /* resolution row */
   {const double fs=13*m,bh=40*m,gap=6*m,mb=buttonW("\xe2\x88\x92",fs,11,m),spanW=96*m;snprintf(b,sizeof b,"%d\xc3\x97%d",W,H);
@@ -2100,7 +2487,7 @@ static double menuLayout(double m,int draw){
   y+=10*m;
   {const double fs=12.5*m,lh=fs*1.75;
     y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
-    y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "4* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "5* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
   y+=10*m;
   {const double fs=13*m,lh=fs*1.6;
@@ -2218,7 +2605,7 @@ static void goAction(void){
 static void clickMenu(int x,int y){
   mouseX=x;mouseY=y;
   for(int i=0;i<B_COUNT;i++)if(btnHover(i)){
-    if(i<=B_MODE3)setMode(i-B_MODE0);else if(i==B_RESM)changeRes(-1);else if(i==B_RESP)changeRes(1);else if(i==B_GO)goAction();
+    if(i<=B_MODE4)setMode(i-B_MODE0);else if(i==B_RESM)changeRes(-1);else if(i==B_RESP)changeRes(1);else if(i==B_GO)goAction();
     return;}
 }
 static int ctrlDown=0;
@@ -2231,7 +2618,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
   if(!down)return;
   if(ctrlDown&&ks=='q'){running=0;return;}
   switch(ks){
-    case '1':case '2':case '3':case '4':setMode((int)(ks-'1'));break;
+    case '1':case '2':case '3':case '4':case '5':setMode((int)(ks-'1'));break;
     case '[':changeRes(-1);break;case ']':changeRes(1);break;
     case 'v':if(!rep)thirdPerson=!thirdPerson;break;
     case 'm':if(!rep)toggleMute();break;
@@ -2355,27 +2742,28 @@ static void update(double dt){
 }
 static double nowS(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec*1e-9;}
 static void usage(void){
-  puts("usage: badaboom [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800] [--renderer 1-4] [--fps N (0 = uncapped)]");
+  puts("usage: badaboom [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800] [--renderer 1-5] [--fps N (0 = uncapped)]");
 }
 int main(int argc,char**argv){
   for(int i=1;i<argc;i++){
     if(!strcmp(argv[i],"--fullscreen")||!strcmp(argv[i],"-f"))wantFullscreen=1;
     else if(!strcmp(argv[i],"--size")&&i+1<argc){int w,h;if(sscanf(argv[++i],"%dx%d",&w,&h)==2&&w>=160&&h>=120){CW=w;CH=h;}}
     else if(!strcmp(argv[i],"--res")&&i+1<argc){const int v=atoi(argv[++i]);for(int k=0;k<(int)(sizeof RES/sizeof RES[0]);k++)if(RES[k]==v)resIdx=k;}
-    else if(!strcmp(argv[i],"--renderer")&&i+1<argc){MODE=clampi(atoi(argv[++i])-1,0,3);}
+    else if(!strcmp(argv[i],"--renderer")&&i+1<argc){MODE=clampi(atoi(argv[++i])-1,0,4);}
     else if(!strcmp(argv[i],"--fps")&&i+1<argc){fpsCap=atof(argv[++i]);}
     else{usage();return strcmp(argv[i],"--help")&&strcmp(argv[i],"-h")?2:0;}
   }
   {struct timespec t;clock_gettime(CLOCK_REALTIME,&t);rndState^=(uint64_t)t.tv_nsec*0x9E3779B97F4A7C15ull^(uint64_t)t.tv_sec;if(!rndState)rndState=1;for(int i=0;i<8;i++)frand();}
   genTextures();fontInit();
   if(!initX())return 1;
-  genSky();buildMeshes();genWorld();memcpy(hgt0,hgt,sizeof hgt);memcpy(ctype0,ctype,sizeof ctype);resetGame();gstate=GS_MENU;showOverlay(OV_MENU);
+  genSky();buildMeshes();genWorld();genLushWater();memcpy(hgt0,hgt,sizeof hgt);memcpy(ctype0,ctype,sizeof ctype);resetGame();gstate=GS_MENU;showOverlay(OV_MENU);
   loadBest();
   double last=nowS(),fpsAcc=0,next=last;int fpsN=0;
   while(running){
     pollEvents();processEvents();if(!running)break;
     const double t=nowS();double dt=t-last;last=t;if(!(dt>0))dt=0.016;if(dt>0.05)dt=0.05;lastDt=dt;
     fpsAcc+=dt;fpsN++;if(fpsAcc>0.5){fps=(int)jsround(fpsN/fpsAcc);fpsAcc=0;fpsN=0;}
+    if(gstate!=GS_PAUSE)lushT+=dt;
     update(dt);
     render3D();
     waitShm();
