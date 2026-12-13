@@ -19,6 +19,11 @@
  * person, 1-6 renderer (5 = LUSH, 6 = RAYTRACE), [ ] resolution, M mute, Esc or P pause. Native extras:
  * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
  *
+ * Getting droned is not the end: you wake up as a racer deep inside Ceres and have
+ * 66 seconds to fly the lava tubes out before the core blows (A/D or arrows steer,
+ * W/S climb and dive, Shift/Space/click boost, Esc skips). Works in all 6 renderers;
+ * in RAYTRACE the lava is the only light in the caves.
+ *
  * The world, textures, sky, drones and rules follow badaboom.html line for
  * line: the same seeded RNG (mulberry32) and hash noise generate the same
  * steppe, trenches, trees and points of interest as the browser version.
@@ -259,7 +264,7 @@ static double PV[24],CVv[15];
 static const uint32_t*MT=TEXD[0];
 static double MLR=1,MLG=1,MLB=1,MCR=0,MCG=0,MCB=0,MA=1,ZS=1;
 static int MBL=0,MTWO=0,NOFOG=0,SNAP=0,AFF=0;
-static double MTR=1,MTG=1,MTB=1,RNX=0,RNY=1,RNZ=0,MLK=1;static int RT_SELF=0; /* RAYTRACE: unlit tint, world normal, self-lit */
+static double MTR=1,MTG=1,MTB=1,RNX=0,RNY=1,RNZ=0,MLK=1;static int RT_SELF=0,rtAllSelf=0; /* RAYTRACE: unlit tint, world normal, self-lit */
 static double WR=60,WG=240,WB=90,FR=196,FG=204,FB=207;static int triCount=0;
 /* LUSH base colour per texture id (TX order) */
 static const double LUSHC[TX_COUNT][3]={{92,172,60},{232,192,84},{104,152,50},{140,96,60},{198,172,126},{78,66,58},{156,114,70},{166,122,76},{216,192,134},{124,86,58},
@@ -347,8 +352,8 @@ static void rasterTri(int a,int b,int c,int mask){
       double q1=ddx*b1x+ddy*b1y,q2=ddx*b2x+ddy*b2y;
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;if((1-q1-q2)<t0||q1<t1||q2<t2){const double f=1-(ff<0?0:ff>1?1:ff);px[i]=PACK(wr*f,wg*f,wb*f);}else px[i]=0x070a07;}iz+=dzx;ff+=dfx;q1+=b1x;q2+=b2x;}
     }else if(mode==RTM){ /* flat LUSH albedo, unlit (self-lit things keep their light) */
-      const double k=RT_SELF?MLK:1;double r=cr*k,g=cg*k,bb=cb*k;if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
-      const uint32_t al=PACK(r,g,bb);const uint8_t fl=(uint8_t)((RT_SELF?2:1)|(NOFOG?4:0));const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
+      const int self=RT_SELF|rtAllSelf;const double k=self?MLK:1;double r=cr*k,g=cg*k,bb=cb*k;if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
+      const uint32_t al=PACK(r,g,bb);const uint8_t fl=(uint8_t)((self?2:1)|(NOFOG?4:0));const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;gAlb[i]=al;gFlg[i]=fl;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;}iz+=dzx;}
     }else if(mode==1){
       double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;
@@ -891,6 +896,7 @@ static void groundRing(double x,double z,double r0,double r1,int seg,double lift
     gtri(ax,ay,az,bx,by,bz,cx,cy,cz);gtri(ax,ay,az,cx,cy,cz,dx,dy,dz);}}
 
 /* ---------------- dynamic meshes ---------------- */
+static void buildEscapeMeshes(void);
 static Mesh M_UNIT,M_ICO,M_OCTA,M_DISC,M_DROP,M_HEAVY,M_FPV,M_VOG,M_BOMB,M_GUN,M_PUMP,M_FLASH,M_GUN3,M_CRATE;
 static double ROT[3][6][4];static int nROT[3];
 static void buildMeshes(void){
@@ -945,7 +951,7 @@ static void buildMeshes(void){
   mbInit(&b,32);mbQuad(&b,V(-.07,-.07,0),V(.07,-.07,0),V(.07,.07,0),V(-.07,.07,0),TX_FLAT,W1,NULL,1);mbQuad(&b,V(0,-.06,-.02),V(0,-.06,.16),V(0,.06,.16),V(0,.06,-.02),TX_FLAT,W1,NULL,1);
   mbQuad(&b,V(-.06,0,-.02),V(.06,0,-.02),V(.06,0,.16),V(-.06,0,.16),TX_FLAT,W1,NULL,1);M_FLASH=mbMesh(&b);
   mbInit(&b,64);mbBox(&b,-.024,-.04,-.14,.024,.022,.09,TX_DRONE,CL(.75,.75,.78),NULL);mbBox(&b,-.013,0,.09,.013,.024,.56,TX_DRONE,CL(.55,.55,.6),NULL);
-  mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);M_GUN3=mbMesh(&b);
+  mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);M_GUN3=mbMesh(&b);buildEscapeMeshes();
 }
 
 /* =====================================================================
@@ -966,9 +972,9 @@ static void stopVoice(int v);
 static void saveBest(void);
 static void releaseMouse(void);
 
-enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_COUNT};
+enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_SPACE,KC_COUNT};
 static int K[KC_COUNT];
-enum{GS_MENU,GS_PLAY,GS_PAUSE,GS_DEAD};
+enum{GS_MENU,GS_PLAY,GS_PAUSE,GS_DEAD,GS_ESCAPE};
 static int gstate=GS_MENU;
 
 static struct{
@@ -1919,17 +1925,18 @@ static void drawFlare(void){
  *  5x5 / 3x3 filter, multiplied back onto the LUSH colours, tone mapped,
  *  fogged and composited under the water. Work is spread over all CPU cores.
  * ===================================================================== */
-typedef struct{float a[3],e1[3],e2[3],n[3],c[3],sv;}RTri;   /* vertex a, edges, unit normal, albedo 0..1, cached sun light (-1 = not yet) */
+typedef struct{float a[3],e1[3],e2[3],n[3],c[3],sv,em;}RTri;   /* vertex a, edges, unit normal, albedo 0..1, cached sun light (-1 = not yet) */
 typedef struct{float lo[3],hi[3];int l,cnt;}BNode;      /* cnt>0: leaf of tris l..l+cnt-1; else children l,l+1 */
 typedef struct{RTri*t;int nt,cap;BNode*nd;int nn;int*idx;float*cen;}BVH;
-static BVH bvS,bvT;                                      /* statics, terrain (refitted when craters dig) */
+static BVH bvS,bvT,bvC;   /* bvC: the Ceres cave, rebuilt every frame from what was drawn */
+static int rtCave=0,rtCaveLight=0,rtWasCave=0;  /* collect cave tris / trace with lava light */                                      /* statics, terrain (refitted when craters dig) */
 static int rtStaticsBuilt=-1;
 static void bvClear(BVH*b){b->nt=0;}
 static RTri*bvAdd(BVH*b){if(b->nt==b->cap){b->cap=b->cap?b->cap*2:4096;b->t=realloc(b->t,sizeof(RTri)*b->cap);}return &b->t[b->nt++];}
 static void rtTriSet(RTri*r,double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double cr,double cg,double cb){
   r->a[0]=(float)ax;r->a[1]=(float)ay;r->a[2]=(float)az;r->e1[0]=(float)(bx-ax);r->e1[1]=(float)(by-ay);r->e1[2]=(float)(bz-az);r->e2[0]=(float)(cx-ax);r->e2[1]=(float)(cy-ay);r->e2[2]=(float)(cz-az);
   const double nx=(double)r->e1[1]*r->e2[2]-(double)r->e1[2]*r->e2[1],ny=(double)r->e1[2]*r->e2[0]-(double)r->e1[0]*r->e2[2],nz=(double)r->e1[0]*r->e2[1]-(double)r->e1[1]*r->e2[0];
-  double l=hyp3(nx,ny,nz);if(l==0)l=1;r->n[0]=(float)(nx/l);r->n[1]=(float)(ny/l);r->n[2]=(float)(nz/l);r->c[0]=(float)cr;r->c[1]=(float)cg;r->c[2]=(float)cb;r->sv=-1;}
+  double l=hyp3(nx,ny,nz);if(l==0)l=1;r->n[0]=(float)(nx/l);r->n[1]=(float)(ny/l);r->n[2]=(float)(nz/l);r->c[0]=(float)cr;r->c[1]=(float)cg;r->c[2]=(float)cb;r->sv=-1;r->em=0;}
 static void triBox(const RTri*t,float*lo,float*hi){for(int k=0;k<3;k++){const float a=t->a[k],b=a+t->e1[k],c=a+t->e2[k];lo[k]=fminf(a,fminf(b,c));hi[k]=fmaxf(a,fmaxf(b,c));}}
 static void nodeBounds(BVH*b,BNode*n,int s,int e){for(int k=0;k<3;k++){n->lo[k]=1e30f;n->hi[k]=-1e30f;}
   for(int i=s;i<e;i++){float lo[3],hi[3];triBox(&b->t[b->idx[i]],lo,hi);for(int k=0;k<3;k++){if(lo[k]<n->lo[k])n->lo[k]=lo[k];if(hi[k]>n->hi[k])n->hi[k]=hi[k];}}}
@@ -2065,7 +2072,7 @@ static int shadowed(const float*o,const float*d,float tmax,int dyn){
   if(dyn&&occHit(o,d,tmax))return 1;
   Ray r;rayInit(&r,o,d,tmax);if(bvTrace(&bvT,&r,1))return 1;rayInit(&r,o,d,tmax);return bvTrace(&bvS,&r,1);
 }
-static int closest(const float*o,const float*d,float tmax,Ray*r){rayInit(r,o,d,tmax);bvTrace(&bvT,r,0);bvTrace(&bvS,r,0);return r->hit>=0;}
+static int closest(const float*o,const float*d,float tmax,Ray*r){rayInit(r,o,d,tmax);if(rtCaveLight){bvTrace(&bvC,r,0);return r->hit>=0;}bvTrace(&bvT,r,0);bvTrace(&bvS,r,0);return r->hit>=0;}
 static void skyRad(const float*d,float*o){
   const double e=asin(clampd(d[1],-1,1)),a=atan2(d[0],d[2]);
   const int u=(int)floor(a/TAU*LSKW)&(LSKW-1),r=clampi((int)floor((SKE1-e)/(SKE1-SKE0)*LSKH),0,LSKH-1);const uint32_t p=LSKY[r*LSKW+u];
@@ -2083,6 +2090,7 @@ static const float SUNC[3]={1.16f,1.02f,0.84f};  /* warm late-morning sun */
 #define RT_SUNR 0.035f   /* sun disc radius for soft shadow jitter */
 #define RT_AMBQ 0.26f    /* stands in for light beyond the first bounce */
 #define RT_HIST 20       /* longest temporal history, in traced frames */
+#define RT_LAVAK 3.4f    /* lava glow in the Ceres cave */
 static float rtSkyAmb[3]={0.6f,0.75f,0.95f};static int rtSkyAmbOK=0;
 static const float RT_SKYC[3]={0.86f,0.96f,1.14f};  /* blue-ish skylight tint for the ambient term */
 /* per-pixel buffers */
@@ -2126,8 +2134,16 @@ static void rtTracePixel(int x,int y){
   if(!(fl&4)){const int c=cellAt(px,pz);if(c>=0&&ctype[c]!=T_TRENCH){const float h=(float)terrainH(px,pz)+0.04f;if(o[1]<h)o[1]=h;}} /* LUSH bumps dip under the traced ground */
   uint32_t rs=(uint32_t)i*2654435761u^(rtFrame*0x9E3779B9u)^0x68bc21ebu;if(!rs)rs=1;rtRand(&rs);
   float t1[3],b1[3];
-  /* direct sun, jittered over the disc */
   float L[3]={0,0,0};
+  if(rtCaveLight){ /* inside Ceres: no sun, the lava is the light. Two cosine-weighted rays, emissive hits add their glow */
+    onb(nr,t1,b1);
+    for(int s2=0;s2<2;s2++){const float r1=rtF(&rs),r2=rtF(&rs),rr_=sqrtf(r1),a=(float)TAU*r2,u=rr_*cosf(a),v=rr_*sinf(a),w=sqrtf(fmaxf(0,1-r1));
+      const float d[3]={t1[0]*u+b1[0]*v+nr[0]*w,t1[1]*u+b1[1]*v+nr[1]*w,t1[2]*u+b1[2]*v+nr[2]*w};Ray r;
+      if(closest(o,d,40,&r)){const RTri*h=&r.hb->t[r.hit];const float k=h->em>0?RT_LAVAK/(1+r.t*0.04f):0.06f;for(int c=0;c<3;c++)L[c]+=h->c[c]*k*0.5f;}
+      else{L[0]+=(float)FR/255*0.25f;L[1]+=(float)FG/255*0.25f;L[2]+=(float)FB/255*0.25f;}}
+    {const float dn=0.2f+0.5f*fmaxf(0,-nr[1]);for(int c=0;c<3;c++)L[c]+=0.16f+dn*(c==0?1.0f:c==1?0.55f:0.3f)*0.5f;} /* soft fill so hulls and lava-lit undersides read */
+  }else{
+  /* direct sun, jittered over the disc */
   {float st[3],sb[3];const float ld[3]={(float)LX,(float)LY,(float)LZ};onb(ld,st,sb);
     const float r=RT_SUNR*sqrtf(rtF(&rs)),a=(float)TAU*rtF(&rs),cu=r*cosf(a),cv=r*sinf(a);
     float d[3]={ld[0]+st[0]*cu+sb[0]*cv,ld[1]+st[1]*cu+sb[1]*cv,ld[2]+st[2]*cu+sb[2]*cv};const float dl=1/sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);d[0]*=dl;d[1]*=dl;d[2]*=dl;
@@ -2141,6 +2157,7 @@ static void rtTracePixel(int x,int y){
     else{const RTri*h=&r.hb->t[r.hit];float hn[3]={h->n[0],h->n[1],h->n[2]};if(hn[0]*d[0]+hn[1]*d[1]+hn[2]*d[2]>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
       const float vis=hn[0]*(float)LX+hn[1]*(float)LY+hn[2]*(float)LZ>0?rtSunVis((RTri*)h):0;
       for(int k=0;k<3;k++)L[k]+=h->c[k]*(SUNC[k]*vis+RT_AMBQ*RT_SKYC[k]);}
+  }
   }
   /* temporal accumulation with the reprojected history */
   if(hist){const float a=1.0f/(cnt+1);for(int k=0;k<3;k++)L[k]=hist[k]+(L[k]-hist[k])*a;}
@@ -2224,11 +2241,15 @@ static void rtSkyAverage(void){
 static void rtResolve(void){
   if(!rtSkyAmbOK)rtSkyAverage();
   if(rtNT<=1){const long n=sysconf(_SC_NPROCESSORS_ONLN);rtNT=(int)clampd(n>0?(double)n:1,1,32);}
-  rtPrepareScene();
+  if(rtCaveLight!=rtWasCave){rtHistOK=0;rtWasCave=rtCaveLight;}
   nOcc=0;
+  if(rtCaveLight)bvBuild(&bvC);
+  else{
+  rtPrepareScene();
   for(int i=0;i<nDrones&&nOcc<RT_MAXOCC;i++){const Drone*d=&drones[i];occ[nOcc][0]=(float)d->x;occ[nOcc][1]=(float)d->y;occ[nOcc][2]=(float)d->z;occ[nOcc][3]=(float)(d->cfg->rad*d->cfg->scale*0.55);nOcc++;}
   if(gstate!=GS_MENU){const double bh[3]={0.45,0.95,1.38},br[3]={0.2,0.24,0.17},k=PL.alive?1-PL.ch*0.35:0.3;
     for(int s=0;s<3&&nOcc<RT_MAXOCC;s++){occ[nOcc][0]=(float)PL.x;occ[nOcc][1]=(float)(PL.y+bh[s]*k);occ[nOcc][2]=(float)PL.z;occ[nOcc][3]=(float)br[s];nOcc++;}}
+  }
   rtFrame++;
   rtRun(0);rtRun(1);
   /* this frame becomes the history */
@@ -2237,7 +2258,345 @@ static void rtResolve(void){
   PCX=CX;PCY=CY;PCZ=CZ;PM[0]=M00;PM[1]=0;PM[2]=M02;PM[3]=M10;PM[4]=M11;PM[5]=M12;PM[6]=M20;PM[7]=M21;PM[8]=M22;PHW=HW;PHH=HH;PFOC=FOC;rtHistOK=1;
 }
 
+
+/* =====================================================================
+ *  CERES ESCAPE: get droned and your signal wakes up in an anti-grav
+ *  racer deep inside Ceres. The core is going. Race the lava tubes to the
+ *  surface before the timer runs out: five kinds of lava, geysers, rock
+ *  pillars, hanging spikes, boost rings. Drawn with the same rasterizer, so
+ *  every renderer works here too; RAYTRACE lights the cave with the lava.
+ * ===================================================================== */
+#define CE_LEN 3400.0
+#define CE_TIME 66.0
+#define CE_RS 4.0
+#define CE_SD 16
+#define CE_NZ 5
+/* name, start z, hot lava, crust, fog, rock, crack threshold, geyser/pillar/spike odds, wave, burn per second */
+typedef struct{const char*n;double z,hot[3],cru[3],fog[3],wall[3],th,gp,pp,sp,wave,burn;}CeZone;
+static const CeZone CEZ[CE_NZ]={
+  {"MAGMA RIVER",0,{255,138,28},{96,22,8},{58,15,7},{150,96,74},0.44,0.05,0.05,0.08,0.35,30},
+  {"SULFUR FLOWS",650,{96,150,255},{184,156,36},{12,18,46},{136,126,82},0.58,0.09,0.03,0.06,0.25,34},
+  {"TOXIC SLAG",1350,{150,255,60},{32,64,12},{12,36,10},{94,114,80},0.46,0.04,0.07,0.12,0.6,30},
+  {"BASALT CRUST",2050,{255,70,18},{30,22,20},{38,9,8},{90,78,76},0.62,0.06,0.09,0.05,0.15,38},
+  {"CORE BREACH",2750,{255,246,204},{255,140,44},{104,64,36},{190,138,100},0.3,0.12,0.06,0.08,0.5,46}};
+static double cpX(double z){return 14*sin(z*0.011)+6*sin(z*0.031+1);}
+static double cpY(double z){return 8*sin(z*0.017+2)+3*sin(z*0.043);}
+static double cRad(double z){double r=9+3*sin(z*0.007)+1.6*sin(z*0.023+2);if(r<5.6)r=5.6;if(z<40)r+=(40-z)*0.1;if(z>CE_LEN-140)r+=(z-(CE_LEN-140))*0.12;return r;}
+static int zoneOf(double z){int k=0;for(int i=1;i<CE_NZ;i++)if(z>=CEZ[i].z)k=i;return k;}
+/* palette at z, blended over the last 90 m before each new zone; the last stretch fades to the black of space */
+static double CEP[14];
+static void cePal(double z){
+  const int k=zoneOf(z);const CeZone*A=&CEZ[k],*B=&CEZ[k+1<CE_NZ?k+1:k];
+  const double t=k+1<CE_NZ?clampd((z-(B->z-90))/90,0,1):0;
+  for(int c=0;c<3;c++){CEP[c]=lerp(A->hot[c],B->hot[c],t);CEP[3+c]=lerp(A->cru[c],B->cru[c],t);CEP[6+c]=lerp(A->fog[c],B->fog[c],t);CEP[9+c]=lerp(A->wall[c],B->wall[c],t);}
+  CEP[12]=lerp(A->th,B->th,t);CEP[13]=lerp(A->wave,B->wave,t);
+  const double e=clampd((z-(CE_LEN-160))/160,0,1);for(int c=6;c<9;c++)CEP[c]*=1-e;
+}
+/* hazard on ring i -> HZ: type, x, a, b   (0 none, 1 boost ring, 2 pillar, 3 geyser, 4 spike) */
+enum{HZ_NONE,HZ_GATE,HZ_PILLAR,HZ_GEYSER,HZ_SPIKE};
+static double HZ[4];
+static int ceHaz(int i){
+  HZ[0]=0;const double z=i*CE_RS;if(z<140||z>CE_LEN-90)return 0;
+  const double R=cRad(z);const CeZone*Z=&CEZ[zoneOf(z)];const double h=hash2(i,0,311),u=hash2(i,1,311),v=hash2(i,2,311);const int m=((i%25)+25)%25;
+  if(m==12){HZ[0]=HZ_GATE;HZ[1]=(u-0.5)*0.7*R;HZ[2]=-0.45*R+3+v*R*0.45;return HZ_GATE;}
+  if((m>=8&&m<=17)||(i&1))return 0;
+  if(h<Z->pp){HZ[0]=HZ_PILLAR;HZ[1]=(u-0.5)*1.3*R;HZ[2]=1.2+v*1.1;return HZ_PILLAR;}
+  if(h<Z->pp+Z->gp){HZ[0]=HZ_GEYSER;HZ[1]=(u-0.5)*1.2*R;HZ[2]=2.2+v*1.6;HZ[3]=hash2(i,3,311)*TAU;return HZ_GEYSER;}
+  if(h<Z->pp+Z->gp+Z->sp){HZ[0]=HZ_SPIKE;HZ[1]=(u-0.5)*1.2*R;HZ[2]=(0.3+0.4*v)*R;return HZ_SPIKE;}
+  return 0;
+}
+static double geyH(double per,double ph,double R,double t){const double s=sin(t*TAU/per+ph);return s>0?s*s*1.25*R:0;}
+enum{EP_INTRO,EP_RACE,EP_WRECK,EP_BOOM,EP_OUT,EP_DONE};
+enum{ER_NONE,ER_ESCAPED,ER_WRECK,ER_BOOM,ER_SKIP};
+typedef struct{double x,y,z,vx,vy,vz,l,r,g,b;}CeSpark;
+#define CE_MAXSP 160
+static struct{int ph,res,zone,beep,warn,boost,hitI,gateI,bonus;double pt,gt,st,z,ox,oy,vox,voy,spd,pad,hull,en,left,hitCD,frac,cox,coy,flash,hurt,burn,rumT;
+  CeSpark sp[CE_MAXSP];int nsp;}ES;
+static Mesh M_SHIP,M_CERES;
+enum{OV_MENU,OV_PAUSE,OV_DEAD};
+static void showOverlay(int kind);
+static int projectPt(double x,double y,double z,double*o);
+static void startEscape(void){
+  memset(&ES,0,sizeof ES);
+  ES.ph=EP_INTRO;ES.oy=-0.45*cRad(0)+2.4;ES.hull=100;ES.en=100;ES.left=CE_TIME;ES.hitI=ES.gateI=-1;ES.rumT=2;ES.beep=4;ES.cox=ES.ox;ES.coy=ES.oy;
+  gstate=GS_ESCAPE;shake=0;nToasts=0;
+  toast("SIGNAL LOST \xc2\xb7 REROUTED TO A RACER INSIDE CERES",0xff9fd8ff,3.4);
+  sndTone(0,1.4,OSC_SINE,180,900,0.07,0,1);
+}
+static void ceDamage(double d){ES.hull-=d;ES.hurt=mind(1,ES.hurt+d/30);shake+=d/40;}
+static void ceSparks(double x,double y,double z,int n,double r,double g,double b){
+  for(int k=0;k<n&&ES.nsp<CE_MAXSP;k++){CeSpark*p=&ES.sp[ES.nsp++];p->x=x;p->y=y;p->z=z;p->vx=rnd(-9,9);p->vy=rnd(-3,10);p->vz=ES.spd*0.6+rnd(-6,6);p->l=rnd(0.3,0.8);p->r=r;p->g=g;p->b=b;}}
+static void ceFinish(int res){
+  ES.res=res;ES.ph=EP_DONE;ES.pt=0;ES.frac=clampd(ES.z/CE_LEN,0,1);
+  ES.bonus=res==ER_ESCAPED?(int)jsround(2500+ES.left*50):res==ER_SKIP?0:(int)jsround(ES.frac*1000);
+  score+=ES.bonus;if((int)floor(score)>best){best=(int)floor(score);saveBest();}
+  deadShown=1;showOverlay(OV_DEAD);
+}
+static void ceSkip(void){if(gstate==GS_ESCAPE&&ES.ph!=EP_DONE)ceFinish(ER_SKIP);}
+static void updateEscape(double dt){
+  ES.pt+=dt;ES.gt+=dt;ES.flash=maxd(0,ES.flash-dt*2);ES.hurt=maxd(0,ES.hurt-dt*1.2);ES.burn=maxd(0,ES.burn-dt*2);ES.hitCD-=dt;
+  shake=maxd(0,shake-dt*2.2);
+  if(ES.ph==EP_INTRO){
+    const int n=3-(int)floor(ES.pt/0.8);if(n<ES.beep&&n>0){ES.beep=n;sndTone(0,0.12,OSC_SQUARE,660,660,0.06,0,0);}
+    ES.oy=-0.45*cRad(0)+2.4+sin(ES.gt*3)*0.15;
+    if(ES.pt>=2.4){ES.ph=EP_RACE;ES.pt=0;sndTone(0,0.35,OSC_SQUARE,1320,1320,0.07,0,0);toast("GO!  GET OUT BEFORE THE CORE BLOWS",0xffffd400,2.2);}
+  }else if(ES.ph==EP_RACE){
+    ES.left-=dt;
+    const double steer=clampd((K[KC_D]||K[KC_RIGHT]?1:0)-(K[KC_A]||K[KC_LEFT]?1:0),-1,1),climb=clampd((K[KC_W]||K[KC_UP]?1:0)-(K[KC_S]||K[KC_DOWN]?1:0),-1,1);
+    ES.boost=(K[KC_LSHIFT]||K[KC_RSHIFT]||K[KC_SPACE]||mouseHeld)&&ES.en>2;
+    if(ES.boost)ES.en-=34*dt;else ES.en=mind(100,ES.en+9*dt);
+    const double R0=cRad(ES.z),hov=-0.45*R0+2.3;
+    ES.vox+=steer*52*dt;ES.vox*=exp(-3.2*dt);
+    ES.voy+=(climb*30-7)*dt;if(ES.oy<hov)ES.voy+=(hov-ES.oy)*16*dt;ES.voy*=exp(-2.6*dt);
+    const double want=42+(ES.boost?18:0)+ES.pad;ES.spd+=(want-ES.spd)*mind(1,(want>ES.spd?1.1:0.8)*dt);ES.pad=maxd(0,ES.pad-dt*9);
+    ES.ox+=ES.vox*dt;ES.oy+=ES.voy*dt;ES.z+=ES.spd*dt;
+    const double z=ES.z,R=cRad(z),lv=-0.45*R,wx=cpX(z),wy=cpY(z);const CeZone*Z=&CEZ[zoneOf(z)];
+    /* cave wall */
+    const double lim=0.8*R-1.1,rr=hyp2(ES.ox,ES.oy);
+    if(rr>lim){const double nx=ES.ox/rr,ny=ES.oy/rr,vr=ES.vox*nx+ES.voy*ny;ES.ox=nx*lim;ES.oy=ny*lim;if(vr>0){ES.vox-=1.6*vr*nx;ES.voy-=1.6*vr*ny;}
+      if(ES.hitCD<=0){ES.hitCD=0.3;ceDamage(4+maxd(0,vr)*0.7);ES.spd*=0.82;ceSparks(wx+ES.ox+nx,wy+ES.oy+ny,z,14,255,200,120);sndNoise(0,0.25,FT_BP,900,1,0.25,clampd(nx,-1,1),0);}}
+    /* lava */
+    if(ES.oy<lv+0.75){ES.hull-=Z->burn*dt;ES.burn=mind(1,ES.burn+dt*4);ES.voy=maxd(ES.voy,7);if(ES.oy<lv+0.2)ES.oy=lv+0.2;
+      if(frand()<dt*20)ceSparks(wx+ES.ox,wy+lv,z,2,Z->hot[0],Z->hot[1],Z->hot[2]);
+      if(frand()<dt*6)sndNoise(0,0.2,FT_HP,2400,0.7,0.12,0,0);}
+    /* hazards on the rings around the ship */
+    const int i0=(int)jsround(z/CE_RS);
+    for(int i=i0-1;i<=i0+1;i++){
+      const int ty=ceHaz(i);if(!ty)continue;const double dz=z-i*CE_RS,hx=HZ[1];
+      if(ty==HZ_GATE){if(fabs(dz)<1.6&&ES.gateI!=i&&hyp2(ES.ox-hx,ES.oy-HZ[2])<3.4){ES.gateI=i;ES.pad=mind(24,ES.pad+16);ES.en=mind(100,ES.en+30);ES.flash=0.5;sndTone(0,0.25,OSC_SAW,440,1760,0.06,0,0);}}
+      else if(ty==HZ_PILLAR){const double pr=HZ[2];if(fabs(dz)<pr+1.2&&fabs(ES.ox-hx)<pr+1.0&&ES.hitI!=i){ES.hitI=i;ceDamage(22);ES.spd*=0.45;ES.vox=(ES.ox>hx?1:-1)*12;ceSparks(wx+ES.ox,wy+ES.oy,z+1,24,255,190,110);sndExplosion(6,0,0.8);}}
+      else if(ty==HZ_GEYSER){const double g=geyH(HZ[2],HZ[3],R,ES.gt);if(g>0.5&&fabs(dz)<1.7&&fabs(ES.ox-hx)<1.7&&ES.oy-0.3<lv+g){ES.hull-=Z->burn*1.6*dt;ES.burn=mind(1,ES.burn+dt*5);ES.voy+=30*dt;ES.vox+=(ES.ox>hx?1:-1)*20*dt;
+        if(frand()<dt*25)ceSparks(wx+ES.ox,wy+ES.oy,z,2,Z->hot[0],Z->hot[1],Z->hot[2]);}}
+      else if(ty==HZ_SPIKE){const double tip=0.85*R-HZ[2];if(fabs(dz)<1.8&&fabs(ES.ox-hx)<1.6&&ES.oy+0.3>tip&&ES.hitI!=i){ES.hitI=i;ceDamage(15);ES.spd*=0.6;ES.voy=-8;ceSparks(wx+ES.ox,wy+ES.oy+0.5,z+1,16,220,200,180);sndNoise(0,0.4,FT_LP,1400,0.8,0.4,0,200);}}
+    }
+    const int zk=zoneOf(z);if(zk!=ES.zone){ES.zone=zk;const double*c=CEZ[zk].hot;toast(CEZ[zk].n,0xff000000u|((uint32_t)c[0]<<16)|((uint32_t)c[1]<<8)|(uint32_t)c[2],2.4);}
+    ES.rumT-=dt;if(ES.rumT<=0){ES.rumT=rnd(1,3.5)*(0.35+0.65*ES.left/CE_TIME);sndExplosion(rnd(80,400),rnd(-1,1),rnd(0.8,1.4));shake+=0.12+0.3*(1-ES.left/CE_TIME);}
+    const int wl=ES.left<=10?10:ES.left<=20?20:ES.left<=30?30:0;
+    if(wl&&wl!=ES.warn){ES.warn=wl;char b[64];snprintf(b,sizeof b,"CORE BREACH IN %d SECONDS",wl);toast(b,0xffff3b30,2);sndTone(0,0.5,OSC_SQUARE,880,440,0.06,0,0);}
+    if(ES.hull<=0){ES.hull=0;ES.ph=EP_WRECK;ES.pt=0;ceSparks(wx+ES.ox,wy+ES.oy,z,40,255,170,80);sndExplosion(3,0,1.5);}
+    else if(ES.z>=CE_LEN){ES.ph=EP_OUT;ES.pt=0;ES.st=0;ES.flash=1;ES.frac=1;sndTone(0,1.2,OSC_SINE,300,1200,0.08,0,1);}
+    else if(ES.left<=0){ES.left=0;ES.ph=EP_BOOM;ES.pt=0;sndExplosion(0,0,2);shake+=2;}
+  }else if(ES.ph==EP_WRECK){ES.spd*=exp(-3*dt);ES.z+=ES.spd*dt;if(ES.pt>2.2)ceFinish(ER_WRECK);}
+  else if(ES.ph==EP_BOOM){shake=maxd(shake,0.6);if(ES.pt>2.2)ceFinish(ER_BOOM);}
+  else if(ES.ph==EP_OUT){ES.st+=dt;if(ES.st>1.7&&ES.st-dt<=1.7){sndExplosion(0,0,2.2);shake+=1.5;}if(ES.st>4.6)ceFinish(ER_ESCAPED);}
+  else if(ES.ph==EP_DONE&&ES.res==ER_ESCAPED)ES.st+=dt;
+  int j=0;for(int i=0;i<ES.nsp;i++){CeSpark*p=&ES.sp[i];p->x+=p->vx*dt;p->y+=p->vy*dt;p->z+=p->vz*dt;p->vy-=14*dt;p->l-=dt;if(p->l>0)ES.sp[j++]=*p;}ES.nsp=j;
+  const double k=mind(1,dt*6);ES.cox+=(ES.ox-ES.cox)*k;ES.coy+=(ES.oy-ES.coy)*k;
+}
+/* ---- drawing ---- */
+static void cMat(int tex,double r,double g,double b,double L,int blend,int two){
+  const double*A=LUSHY?LUSHC[tex]:TEXA[tex];
+  setMat(tex,r/maxd(8,A[0]),g/maxd(8,A[1]),b/maxd(8,A[2]),L,blend,two);
+  if(MODE==3){const double k=blend==2?1:L*0.8;setWire(mind(255,r*k),mind(255,g*k),mind(255,b*k));}
+}
+/* world triangle with wire edges (mask bits ab, bc, ca); in RAYTRACE the cave also goes into its BVH */
+static int ceEm=0;
+static void ctri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,int mask){
+  camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(mask);
+  if(rtCave&&MBL==0){RTri*t=bvAdd(&bvC);rtTriSet(t,ax,ay,az,bx,by,bz,cx,cy,cz,MCR/255,MCG/255,MCB/255);t->em=(float)ceEm;}
+}
+static double CRX[40*CE_SD],CRY[40*CE_SD],CLX[40],CLY[40],CLR[40];
+static void ceRing(int i,int o){
+  const double z=i*CE_RS,R=cRad(z),cx=cpX(z),cy=cpY(z),tw=0.13*sin(i*0.7);
+  CLX[o]=cx;CLY[o]=cy-0.45*R;CLR[o]=R;
+  for(int k=0;k<CE_SD;k++){const double a=(double)k/CE_SD*TAU+tw,r=R*(0.82+0.36*hash2(i,k,301));CRX[o*CE_SD+k]=cx+cos(a)*r;CRY[o*CE_SD+k]=cy+sin(a)*r;}
+}
+static double ceWave(double x,double z,double amp){return amp*(sin(x*0.45+ES.gt*1.7)*0.6+sin(z*0.31-ES.gt*2.3)*0.4);}
+static void cePrism(double x,double z,double y0,double y1,double r0,double r1,const double*col,double lv,double R,double rot){
+  for(int k=0;k<6;k++){
+    const double a0=k/6.0*TAU+rot,a1=(k+1)/6.0*TAU+rot,c0=cos(a0),s0=sin(a0),c1=cos(a1),s1=sin(a1);
+    const double L=0.5+0.4*maxd(0,cos((a0+a1)/2+1.2))+0.5*clampd(1-(y0-lv)/R,0,1);
+    cMat(TX_BURNT,col[0],col[1],col[2],L,0,1);
+    ctri(x+c0*r0,y0,z+s0*r0,x+c1*r0,y0,z+s1*r0,x+c1*r1,y1,z+s1*r1,7);
+    if(r1>0)ctri(x+c0*r0,y0,z+s0*r0,x+c1*r1,y1,z+s1*r1,x+c0*r1,y1,z+s0*r1,7);
+  }
+}
+/* flat fan, horizontal (vert=0) or facing down the tube (vert=1) */
+static void ceFan(double x,double y,double z,double r,int seg,int vert){double px=x+r,py=y,pz=z;
+  for(int k=1;k<=seg;k++){const double a=(double)k/seg*TAU,nx=x+cos(a)*r,ny=vert?y+sin(a)*r:y,nzz=vert?z:z+sin(a)*r;ctri(x,y,z,px,py,pz,nx,ny,nzz,7);px=nx;py=ny;pz=nzz;}}
+/* tiny glowing camera-facing triangle */
+static void ceDot(double x,double y,double z,double s){camXf(x,y,z,0);const double a=CV[0],b=CV[1],c=CV[2];cvSet(0,a-s,b-s*0.6,c,0,0);cvSet(5,a+s,b-s*0.6,c,0,0);cvSet(10,a,b+s,c,0,0);tri3(0);}
+static void drawCave(void){
+  const double zc=ES.z;const int i0=(int)floor((zc-24)/CE_RS),i1=(int)mind(floor((zc+86)/CE_RS),ceil((CE_LEN+24)/CE_RS));
+  const int n=i1-i0+1;for(int o=0;o<n;o++)ceRing(i0+o,o);
+  /* rock walls, lit from the lava below */
+  for(int o=0;o<n-1;o++){
+    const int i=i0+o;const double za=i*CE_RS,zb2=za+CE_RS;cePal(za+2);
+    const double lv=CLY[o],R=CLR[o],fl=0.92+0.08*sin(ES.gt*7+i);
+    for(int k=0;k<CE_SD;k++){
+      const int k1=(k+1)%CE_SD,a=o*CE_SD+k,b=o*CE_SD+k1,c=(o+1)*CE_SD+k1,d=(o+1)*CE_SD+k;
+      const double my=(CRY[a]+CRY[b]+CRY[c]+CRY[d])*0.25;
+      if(my<lv-1.5)continue;
+      const double hl=clampd((my-lv)/(1.6*R),0,1),g=(1-hl)*(1-hl),L=(0.22+1.05*g)*(0.85+0.3*hash2(i,k,302))*fl,q=g*g*0.55;
+      cMat(TX_BURNT,CEP[9]*(1-q)+CEP[0]*q,CEP[10]*(1-q)+CEP[1]*q,CEP[11]*(1-q)+CEP[2]*q,L,0,1);
+      ctri(CRX[a],CRY[a],za,CRX[b],CRY[b],za,CRX[c],CRY[c],zb2,3);ctri(CRX[a],CRY[a],za,CRX[c],CRY[c],zb2,CRX[d],CRY[d],zb2,6);
+    }
+  }
+  /* lava river: 10 strips across, flowing crust over a hot core (self-lit: in RAYTRACE it is the light) */
+  const int LC=10;RT_SELF=1;ceEm=1;
+  for(int o=0;o<n-1;o++){
+    const int i=i0+o;const double za=i*CE_RS,zb2=za+CE_RS;if(za>CE_LEN-40)continue;cePal(za+2);
+    const double amp=CEP[13];
+    for(int c=0;c<LC;c++){
+      const double ua=((double)c/LC*2-1)*1.25,ub=((double)(c+1)/LC*2-1)*1.25;
+      const double x00=CLX[o]+ua*CLR[o],x01=CLX[o]+ub*CLR[o],x10=CLX[o+1]+ua*CLR[o+1],x11=CLX[o+1]+ub*CLR[o+1];
+      const double y00=CLY[o]+ceWave(x00,za,amp),y01=CLY[o]+ceWave(x01,za,amp),y10=CLY[o+1]+ceWave(x10,zb2,amp),y11=CLY[o+1]+ceWave(x11,zb2,amp);
+      for(int t=0;t<2;t++){
+        const double xm=t?(x00+x11+x10)/3:(x00+x01+x11)/3,zm=t?za+CE_RS*0.67:za+CE_RS*0.33;
+        const double nv=vnoise(xm*0.16+ES.gt*0.25,zm*0.11+ES.gt*0.9,401,0),edge=fabs(c+0.5-LC/2.0)/(LC/2.0);
+        const double h=clampd((nv-CEP[12]-edge*0.1)/0.1,0,1)*(0.85+0.15*sin(ES.gt*3+xm));
+        cMat(TX_FLAT,CEP[3]+(CEP[0]-CEP[3])*h,CEP[4]+(CEP[1]-CEP[4])*h,CEP[5]+(CEP[2]-CEP[5])*h,1,0,1);
+        if(t)ctri(x00,y00,za,x11,y11,zb2,x10,y10,zb2,6);else ctri(x00,y00,za,x01,y01,za,x11,y11,zb2,3);
+      }
+    }
+  }
+  RT_SELF=0;ceEm=0;
+  /* hazards */
+  for(int i=i0;i<=i1;i++){
+    const int ty=ceHaz(i);if(!ty)continue;
+    const double z=i*CE_RS,R=cRad(z),cx=cpX(z),cy=cpY(z),lv=cy-0.45*R,x=cx+HZ[1];cePal(z);
+    if(ty==HZ_PILLAR){const double col[3]={CEP[9]*0.9,CEP[10]*0.85,CEP[11]*0.85};cePrism(x,z,lv-1,cy+R,HZ[2],HZ[2]*0.8,col,lv,R,i);}
+    else if(ty==HZ_SPIKE){const double col[3]={CEP[9],CEP[10],CEP[11]};cePrism(x,z,cy+0.95*R,cy+0.85*R-HZ[2],1.6,0,col,lv,R,i*0.7);}
+    else if(ty==HZ_GEYSER){
+      const double g=geyH(HZ[2],HZ[3],R,ES.gt),wob=0.15*sin(ES.gt*11+i);
+      if(g>0.3){RT_SELF=1;ceEm=1;for(int k=0;k<6;k++){const double a0=k/6.0*TAU,a1=(k+1)/6.0*TAU,r0=1.25+wob,r1=0.7;cMat(TX_FLAT,CEP[0],CEP[1],CEP[2],0.62+0.38*cos(a0*2+ES.gt*5),0,1);
+        ctri(x+cos(a0)*r0,lv-0.5,z+sin(a0)*r0,x+cos(a1)*r0,lv-0.5,z+sin(a1)*r0,x+cos(a1)*r1,lv+g,z+sin(a1)*r1,7);
+        ctri(x+cos(a0)*r0,lv-0.5,z+sin(a0)*r0,x+cos(a1)*r1,lv+g,z+sin(a1)*r1,x+cos(a0)*r1,lv+g,z+sin(a0)*r1,7);}RT_SELF=0;ceEm=0;}
+      const double s=sin(ES.gt*TAU/HZ[2]+HZ[3]);
+      if(s>-0.45&&g<1){const double k=clampd((s+0.45)/0.45,0,1)*(0.6+0.4*sin(ES.gt*30));cMat(TX_FLAT,CEP[0]*k,CEP[1]*k,CEP[2]*k,1,2,1);ceFan(x,lv+0.12,z,1.8,8,0);}
+    }else if(ty==HZ_GATE){
+      const double gy=cy+HZ[2],pu=0.7+0.3*sin(ES.gt*8);
+      for(int k=0;k<8;k++){const double a=k/8.0*TAU+ES.gt*1.5;
+        cMat(TX_FLAT,70*pu,210*pu,255*pu,1,2,1);ctri(x+cos(a)*2.7,gy+sin(a)*2.7,z,x+cos(a+0.28)*3.5,gy+sin(a+0.28)*3.5,z,x+cos(a-0.28)*3.5,gy+sin(a-0.28)*3.5,z,7);}
+      cMat(TX_FLAT,10,40,60,1,2,1);ceFan(x,gy,z,2.6,10,1);
+    }
+  }
+}
+static void drawShip(M34 M,double glow){
+  setWire(255,220,60);const double lx=LX,ly=LY,lz=LZ;LX=0.3;LY=0.62;LZ=-0.73;
+  drawMesh(&M_SHIP,M);LX=lx;LY=ly;LZ=lz;
+  const double pu=(0.75+0.25*sin(ES.gt*40))*glow;
+  for(int s=-1;s<=1;s+=2){const double tn[3]={0.3*pu,0.55*pu,1*pu};
+    drawMeshO(&M_ICO,mMul(M,mRaw(0.16,0,0,s*1.25,0,0.13,0,-0.05,0,0,0.25+0.3*glow,-1.5-0.2*glow)),DO(.lit=1,.blend=2,.tint=tn));}
+}
+static void fillBg(double r,double g,double b){const uint32_t c=MODE==3?0x050705:PACK((int)jsround(r),(int)jsround(g),(int)jsround(b));for(int i=0;i<W*H;i++)pix[i]=c;}
+static void renderCave(void){
+  const double z=ES.z,R=cRad(z),wx=cpX(z)+ES.ox,wy=cpY(z)+ES.oy;
+  /* ship pose: heading follows the tube and the drift, banks into turns */
+  const double hx=(cpX(z+2)-cpX(z-2))/4+ES.vox/maxd(20,ES.spd),hy=(cpY(z+2)-cpY(z-2))/4+ES.voy/maxd(20,ES.spd);
+  const double syaw=atan2(hx,1),spit=atan2(hy,hyp2(hx,1)),roll=clampd(-ES.vox*0.06,-0.8,0.8);
+  const M34 shipM=mC(4,mT(wx,wy,z),mRY(syaw),mRX(-spit),mRZ(roll));
+  double cx,cy,cz,tx,ty,tz;
+  if(ES.ph==EP_INTRO){
+    const double u=clampd(ES.pt/2.2,0,1),a=M_PI*(1-u*u*(3-2*u));
+    cx=wx+sin(a)*6;cy=wy+1.6+sin(a)*1.2;cz=z-cos(a)*7.5;tx=wx;ty=wy+0.4;tz=z;
+  }else{
+    const double cz0=z-7.5,cr=cRad(cz0);double rx=ES.cox*0.85,ry=ES.coy*0.85+2.1;const double l=hyp2(rx,ry),lim=0.72*cr;if(l>lim){rx*=lim/l;ry*=lim/l;}
+    cx=cpX(cz0)+rx;cy=cpY(cz0)+ry;cz=cz0;tx=cpX(z+10)+ES.ox*0.9;ty=cpY(z+10)+ES.oy+0.6;tz=z+10;
+  }
+  double yaw=atan2(tx-cx,tz-cz),pit=atan2(ty-cy,hyp2(tx-cx,tz-cz));
+  if(shake>0){yaw+=rnd(-1,1)*shake*0.02;pit+=rnd(-1,1)*shake*0.02;cy+=rnd(-1,1)*shake*0.05;}
+  setCamera(cx,cy,cz,yaw,pit);
+  cePal(cz);
+  if(MODE==3){FR=FG=FB=0;}else{FR=CEP[6];FG=CEP[7];FB=CEP[8];}
+  fillBg(FR,FG,FB);memset(zb,0,sizeof(float)*W*H);
+  if(MODE==RTM){bvClear(&bvC);rtCave=1;}
+  drawCave();
+  if(MODE==RTM)rtCave=0;
+  if(ES.ph!=EP_WRECK&&!(ES.ph==EP_DONE&&ES.res==ER_WRECK)){
+    drawShip(shipM,ES.ph==EP_INTRO?0.4:ES.boost?1.4:0.9);
+    /* anti-grav glow on the lava under the ship */
+    const double lv=cpY(z)-0.45*R,k=clampd(1-(wy-lv)/7,0,1)*(0.7+0.3*sin(ES.gt*20));
+    if(k>0.02&&z<CE_LEN-40){cMat(TX_FLAT,14*k,34*k,80*k,1,2,1);ceFan(wx,lv+0.15+ceWave(wx,z,CEP[13]),z,1.3,8,0);}
+  }else{
+    const double e=ES.ph==EP_WRECK?ES.pt:9,r=1+e*5,f=clampd(1-e/1.6,0,1);const double tn[3]={f,0.55*f,0.2*f};
+    if(f>0)drawMeshO(&M_ICO,mC(2,mT(wx,wy,z),mS(r,r*0.8,r)),DO(.lit=1,.blend=2,.tint=tn));
+  }
+  /* embers drifting up off the lava */
+  const int e0=(int)floor((z-4)/CE_RS),e1=(int)floor((z+60)/CE_RS);
+  for(int i=e0;i<=e1;i++){
+    const double zz=i*CE_RS,Rr=cRad(zz),lv=cpY(zz)-0.45*Rr;cePal(zz);
+    for(int e=0;e<3;e++){const double h=hash2(i,e,331),sp=1.5+2*hash2(i,e,332),top=1.3*Rr,y=fmod(ES.gt*sp+h*20,top),f=1-y/top,x=cpX(zz)+(hash2(i,e,333)-0.5)*1.4*Rr+sin(ES.gt*2+h*9)*0.6;
+      cMat(TX_FLAT,CEP[0]*f,CEP[1]*f,CEP[2]*f,1,2,1);ceDot(x,lv+y,zz+h*CE_RS,0.12);}
+  }
+  for(int i=0;i<ES.nsp;i++){const CeSpark*p=&ES.sp[i];const double f=mind(1,p->l*2);cMat(TX_FLAT,p->r*f,p->g*f,p->b*f,1,2,1);ceDot(p->x,p->y,p->z,0.1);}
+}
+/* ---- outside: Ceres goes up behind you ---- */
+static double STARS[300][4];static int starsOK=0;
+static void renderSpace(void){
+  if(!starsOK){for(int i=0;i<300;i++){const double u=hash2(i,1,341)*2-1,a=hash2(i,2,341)*TAU,s=sqrt(1-u*u),q=hash2(i,3,341);STARS[i][0]=cos(a)*s;STARS[i][1]=u;STARS[i][2]=sin(a)*s;STARS[i][3]=0.3+0.7*q*q*q;}starsOK=1;}
+  const double t=ES.st,cx=12+t*0.6,cy=6+t*0.4,cz=-66-t*1.2;
+  double yaw=atan2(-cx,-cz),pit=atan2(-cy,hyp2(cx,cz));
+  if(shake>0){yaw+=rnd(-1,1)*shake*0.02;pit+=rnd(-1,1)*shake*0.02;}
+  setCamera(cx,cy,cz,yaw,pit);
+  FR=FG=FB=0;if(MODE==3)fillBg(0,0,0);else{for(int i=0;i<W*H;i++)pix[i]=0x06060a;}
+  memset(zb,0,sizeof(float)*W*H);NOFOG=1;rtAllSelf=1;
+  for(int i=0;i<300;i++){double p[3];if(!projectPt(cx+STARS[i][0]*70,cy+STARS[i][1]*70,cz+STARS[i][2]*70,p))continue;const int x=(int)p[0],y=(int)p[1];if(x<0||y<0||x>=W||y>=H)continue;
+    const int v=(int)jsround(255*STARS[i][3]);pix[y*W+x]=PACK(v,v,v);}
+  const M34 M=mRY(t*0.05);const Mesh*m=&M_CERES;const double*Mm=M.m;
+  if(t<1.7){
+    drawMesh(m,M);
+    const double k=(t/1.7)*(t/1.7)*(0.75+0.25*sin(t*30));
+    for(int f=0;f<m->n;f++){if(hash2(f,0,351)>t/1.5)continue;const float*P=m->P+f*9;cMat(TX_FLAT,255*k,110*k,30*k,1,2,1);const double o=1.01;
+      camXf((Mm[0]*P[0]+Mm[2]*P[2])*o,P[1]*o,(Mm[8]*P[0]+Mm[10]*P[2])*o,0);camXf((Mm[0]*P[3]+Mm[2]*P[5])*o,P[4]*o,(Mm[8]*P[3]+Mm[10]*P[5])*o,5);camXf((Mm[0]*P[6]+Mm[2]*P[8])*o,P[7]*o,(Mm[8]*P[6]+Mm[10]*P[8])*o,10);tri3(0);}
+  }else{
+    const double e=t-1.7;
+    for(int f=0;f<m->n;f++){
+      const float*P=m->P+f*9;const double nx=m->Nr[f*3],ny=m->Nr[f*3+1],nzz=m->Nr[f*3+2],d=e*(12+22*hash2(f,1,351)),ox=nx*d,oy=ny*d,oz=nzz*d,hot=clampd(1-e*0.6,0,1);
+      const double L=AMB+DIF*maxd(0,nx*LX+ny*LY+nzz*LZ);
+      cMat(TX_CONC,150+105*hot,120+40*hot,100-40*hot,L,0,1);
+      const double ax=P[0]+ox,ay=P[1]+oy,az=P[2]+oz,bx=P[3]+ox,by=P[4]+oy,bz=P[5]+oz,qx=P[6]+ox,qy=P[7]+oy,qz=P[8]+oz;
+      const double sx=(ax+bx+qx)/3,sy=(ay+by+qy)/3,sz=(az+bz+qz)/3,sh=clampd(1-e*0.15,0.3,1);
+      ctri(sx+(ax-sx)*sh,sy+(ay-sy)*sh,sz+(az-sz)*sh,sx+(bx-sx)*sh,sy+(by-sy)*sh,sz+(bz-sz)*sh,sx+(qx-sx)*sh,sy+(qy-sy)*sh,sz+(qz-sz)*sh,7);
+    }
+    const double r=26+e*26,f=clampd(1-e*0.45,0,1);const double tn[3]={f,0.6*f,0.25*f};
+    if(f>0)drawMeshO(&M_ICO,mS(r,r,r),DO(.lit=1,.blend=2,.tint=tn));
+  }
+  if(t<2.6){
+    const double u=t/2.6,x=lerp(1,7.5,u),y=lerp(3,4.2,u),z=lerp(-26.5,-70,u*u*(3-2*u)*0.5+u*0.5);
+    drawShip(mC(3,mT(x,y,z),mRY(atan2(6.5,-43.5)),mRZ(sin(t*3)*0.3)),1.4);
+  }
+  NOFOG=0;
+}
+static void rtResolve(void);
+static void renderEscape(void){
+  SNAP=AFF=MODE==2;triCount=0;
+  if(MODE==RTM){memset(gFlg,0,(size_t)W*H);memset(gEmi,0,sizeof(uint32_t)*(size_t)W*H);memset(gWz,0,sizeof(float)*(size_t)W*H);}
+  const int out=ES.ph==EP_OUT||(ES.ph==EP_DONE&&ES.res==ER_ESCAPED);
+  if(out)renderSpace();else renderCave();
+  if(MODE==RTM){rtCaveLight=!out;rtResolve();rtCaveLight=0;}
+  rtAllSelf=0;
+}
+static void buildEscapeMeshes(void){
+  /* anti-grav racer: yellow wedge, blue pods, +Z forward */
+  MB b;mbInit(&b,32);
+  const Col3 Y=CL(1.2,0.98,0.1),Bl=CL(0.05,0.32,0.72),Dk=CL(0.22,0.22,0.25),Cn=CL(0.45,0.85,1);
+  const V3 W5[5]={V(0,0.05,2.1),V(-1,0,-1.2),V(1,0,-1.2),V(0,0.5,-0.85),V(0,-0.28,-0.8)};static const int F5[6][3]={{0,2,3},{0,3,1},{0,4,2},{0,1,4},{1,3,2},{1,2,4}};
+  mbPoly(&b,W5,F5,6,TX_FLAT,Y);
+  for(int sx=-1;sx<=1;sx+=2){mbBox(&b,sx*1.25-0.2,-0.22,-1.45,sx*1.25+0.2,0.12,0.7,TX_FLAT,Bl,"");mbBox(&b,sx*1.25-0.12,-0.14,0.7,sx*1.25+0.12,0.06,1.05,TX_FLAT,Y,"");
+    mbTri(&b,V(sx*1.25,0.12,-1.3),V(sx*1.3,0.85,-1.55),V(sx*1.25,0.12,-0.6),TX_FLAT,Y,7,1,NULL,NULL);}
+  mbBox(&b,-1.1,-0.07,-1.1,1.1,0.02,-0.15,TX_FLAT,Dk,"");mbBox(&b,-0.2,0.18,0.05,0.2,0.34,0.75,TX_FLAT,Cn,"");
+  M_SHIP=mbMesh(&b);mbFree(&b);
+  /* Ceres: a lumpy twice-split icosahedron, radius 26 */
+  mbInit(&b,32);
+  const double t=(1+sqrt(5))/2;const double raw[12][3]={{-1,t,0},{1,t,0},{-1,-t,0},{1,-t,0},{0,-1,t},{0,1,t},{0,-1,-t},{0,1,-t},{t,0,-1},{t,0,1},{-t,0,-1},{-t,0,1}};
+  static const int F[20][3]={{0,11,5},{0,5,1},{0,1,7},{0,7,10},{0,10,11},{1,5,9},{5,11,4},{11,10,2},{10,7,6},{7,1,8},{3,9,4},{3,4,2},{3,2,6},{3,6,8},{3,8,9},{4,9,5},{2,4,11},{6,2,10},{8,6,7},{9,8,1}};
+  for(int f=0;f<20;f++){
+    /* split each face twice: 16 sub-triangles, vertices pushed to the lumpy sphere */
+    double A[3],B[3],C[3];for(int k=0;k<3;k++){A[k]=raw[F[f][0]][k];B[k]=raw[F[f][1]][k];C[k]=raw[F[f][2]][k];}
+    for(int i=0;i<4;i++)for(int j=0;j<4-i;j++)for(int up=0;up<2;up++){
+      if(up&&j==3-i)continue;
+      double P[3][3];const int idx[2][3][2]={{{i,j},{i+1,j},{i,j+1}},{{i+1,j},{i+1,j+1},{i,j+1}}};
+      for(int q=0;q<3;q++){const double u=idx[up][q][0]/4.0,v=idx[up][q][1]/4.0,w=1-u-v;double x=A[0]*w+B[0]*u+C[0]*v,y=A[1]*w+B[1]*u+C[1]*v,z=A[2]*w+B[2]*u+C[2]*v;const double l=hyp3(x,y,z);x/=l;y/=l;z/=l;
+        const double k=26*(1+0.09*(hash2((int)jsround(x*1000),(int)jsround(y*1000)*7+(int)jsround(z*1000)*131,361)-0.5));P[q][0]=x*k;P[q][1]=y*k;P[q][2]=z*k;}
+      const V3 nh=V(P[0][0]+P[1][0]+P[2][0],P[0][1]+P[1][1]+P[2][1],P[0][2]+P[1][2]+P[2][2]);
+      mbTri(&b,V(P[0][0],P[0][1],P[0][2]),V(P[1][0],P[1][1],P[1][2]),V(P[2][0],P[2][1],P[2][2]),TX_CONC,CL(0.8,0.76,0.7),7,0,&nh,NULL);}
+  }
+  M_CERES=mbMesh(&b);mbFree(&b);
+}
+
 static void render3D(void){
+  if(gstate==GS_ESCAPE){renderEscape();return;}
   double cx,cy,cz,yaw,pit;
   if(gstate==GS_MENU){const double a=menuT*0.045;cx=96+sin(a)*46;cz=96+cos(a)*46;cy=terrainH(cx,cz)+17;yaw=atan2(96-cx,96-cz);pit=-0.26;}
   else{
@@ -2726,14 +3085,54 @@ static void tri2(double x,double y,double s,double a,uint32_t col){const double 
 static int projectPt(double x,double y,double z,double*o){const double dx=x-CX,dy=y-CY,dz=z-CZ,px=dx*M00+dz*M02,py=dx*M10+dy*M11+dz*M12,pz=dx*M20+dy*M21+dz*M22;
   if(pz<0.3)return 0;
   o[0]=HW+px*FOC/pz;o[1]=HH-py*FOC/pz;o[2]=pz;return 1;}
+/* ---- escape HUD ---- */
+static void vignette(int r,int g,int b,double a){const int A=(int)(mind(0.75,a)*256);const uint32_t c=((uint32_t)r<<16)|((uint32_t)g<<8)|(uint32_t)b;
+  for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const int t=vigMap[i];if(t)blendPx(fb+i,c,(A*t)/255);}}
+static void drawEscapeHUD(void){
+  const double s=UI,w=CW,h=CH;char b[160];const int blink=((int)(ES.gt*6))%2;
+  if(ES.burn>0.02)vignette(255,90,0,ES.burn*0.7);
+  if(ES.hurt>0.02)vignette(160,0,0,ES.hurt*0.7);
+  if(ES.flash>0.01)fillRect(0,0,w,h,ES.ph==EP_OUT?RGBA(255,255,255,mind(0.9,ES.flash)):RGBA(120,220,255,mind(0.9,ES.flash)));
+  const int outro=ES.ph==EP_OUT||(ES.ph==EP_DONE&&ES.res==ER_ESCAPED);
+  if(outro){
+    const double t=ES.st;if(t>1.7){const double a=clampd(1-(t-1.7)*1.1,0,1);if(a>0)fillRect(0,0,w,h,RGBA(255,250,235,a));}
+    if(ES.ph==EP_OUT)txt(t<1.7?"YOU MADE IT OUT":"CERES IS GONE",w/2,h*0.22,HEX(0xffd400),30*s,AL_CENTER);
+  }else if(ES.ph==EP_BOOM||(ES.ph==EP_DONE&&ES.res==ER_BOOM)){
+    const double a=ES.ph==EP_BOOM?clampd(ES.pt/0.9,0,1):1;fillRect(0,0,w,h,RGBA(255,248,230,a*0.92));
+    if(ES.ph==EP_BOOM)txt("CERES DETONATED",w/2,h*0.4,HEX(0xff3b30),34*s,AL_CENTER);
+  }else if(ES.ph==EP_WRECK)txt("HULL BREACHED",w/2,h*0.4,HEX(0xff3b30),34*s,AL_CENTER);
+  if(ES.ph==EP_INTRO){
+    if(ES.pt<0.8)fillRect(0,0,w,h,RGBA(0,0,0,1-ES.pt/0.8));
+    txt("ESCAPE CERES",w/2,h*0.26,HEX(0xffd400),44*s,AL_CENTER);
+    snprintf(b,sizeof b,"The core blows in %d seconds. Race the lava tubes to the surface.",(int)CE_TIME);txt(b,w/2,h*0.26+30*s,HEX(0xe8e4d2),15*s,AL_CENTER);
+    const int n=3-(int)floor(ES.pt/0.8);if(n>0){snprintf(b,sizeof b,"%d",n);txt(b,w/2,h*0.5,HEX(0xffffff),64*s,AL_CENTER);}
+  }
+  if(ES.ph==EP_RACE||ES.ph==EP_INTRO){
+    const double left=ES.left;const uint32_t col=left<15?(blink?HEX(0xff3b30):HEX(0xffffff)):left<30?HEX(0xff9a1f):HEX(0xffd400);
+    snprintf(b,sizeof b,"CORE BREACH %.1f",left);txt(b,w/2,40*s,col,26*s,AL_CENTER);
+    const double bw=mind(w*0.5,420*s),fr=clampd(ES.z/CE_LEN,0,1);bar(w/2-bw/2,52*s,bw,8*s,fr,HEX(0x7dff8a));
+    snprintf(b,sizeof b,"%d%% TO THE SURFACE \xc2\xb7 %s",(int)jsround(fr*100),CEZ[zoneOf(ES.z)].n);txt(b,w/2,78*s,HEX(0xcfc8a8),13*s,AL_CENTER);
+    snprintf(b,sizeof b,"%d KM/H",(int)jsround(ES.spd*3.6));txt(b,16*s,34*s,ES.boost||ES.pad>2?HEX(0x9fd8ff):HEX(0xe8e4d2),22*s,AL_LEFT);
+    txt("HULL",16*s,h-56*s,HEX(0xe8e4d2),12*s,AL_LEFT);bar(64*s,h-66*s,200*s,12*s,ES.hull/100,ES.hull>35?HEX(0x5fd35f):HEX(0xff4433));
+    txt("BOOST",16*s,h-32*s,HEX(0xe8e4d2),12*s,AL_LEFT);bar(64*s,h-41*s,200*s,8*s,ES.en/100,HEX(0x3aa0ff));
+    if(ES.ph==EP_RACE&&ES.pt<6)txt("A/D steer \xc2\xb7 W/S climb and dive \xc2\xb7 SHIFT or SPACE boost \xc2\xb7 blue rings boost \xc2\xb7 ESC skip",w/2,h*0.8,HEX(0xe8e4d2),14*s,AL_CENTER);
+  }
+  for(int i=0;i<nToasts;i++){const Toast*t=&toasts[i];gAlpha=mind(1,t->t/0.4);txt(t->s,w/2,h*0.64+i*24*s,t->c,17*s,AL_CENTER);gAlpha=1;}
+  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-8*s,RGBA(230,226,200,.5),11*s,AL_CENTER);
+}
+
 static void drawHUD(void){
   const double s=UI,w=CW,h=CH;char b[160];
+  if(gstate==GS_ESCAPE){drawEscapeHUD();return;}
   if(gstate==GS_MENU){snprintf(b,sizeof b,"%s \xc2\xb7 %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-12*s,RGBA(230,226,200,.6),12*s,AL_CENTER);return;}
   const double hv=PL.hurt+(PL.alive&&PL.hp<30?0.25+0.15*sin(gameT*7):0);
   if(hv>0.02){const int A=(int)(mind(0.75,hv*0.7)*256);
     for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const int t=vigMap[i];if(t)blendPx(fb+i,(uint32_t)(150+t*10/255)<<16,(A*t)/255);}}
   if(flashT>0.01)fillRect(0,0,w,h,RGBA(255,238,205,mind(0.8,flashT)));
-  if(gstate==GS_DEAD){fillRect(0,0,w,h,RGBA(0,0,0,mind(0.5,PL.deathT*0.4)));return;}
+  if(gstate==GS_DEAD){fillRect(0,0,w,h,RGBA(0,0,0,PL.deathT<1.5?mind(0.5,PL.deathT*0.4):mind(1,0.5+(PL.deathT-1.5)*0.75)));
+    if(PL.deathT>0.5)txt("DRONED.",w/2,h*0.42,HEX(0xff5a3c),40*s,AL_CENTER);
+    if(PL.deathT>1.3)txt("signal lost\xe2\x80\xa6",w/2,h*0.42+30*s,HEX(0x9fd8ff),16*s,AL_CENTER);
+    return;}
   /* drone detector brackets */
   for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead||d->state==DS_FALL)continue;const double dist=hyp3(d->x-CX,d->y-CY,d->z-CZ);if(dist>80)continue;double pp[3];if(!projectPt(d->x,d->y,d->z,pp))continue;
     const double X=pp[0]/W*w,Y=pp[1]/H*h;if(X<0||X>w||Y<0||Y>h)continue;const double r=maxd(9*s,d->cfg->rad*d->cfg->scale*1.6*FOC/pp[2]*(w/W));
@@ -2785,7 +3184,6 @@ static void drawHUD(void){
 }
 
 /* ---------------- menu / pause / death card (the HTML overlay) ---------------- */
-enum{OV_MENU,OV_PAUSE,OV_DEAD};
 static int ovVisible=1,ovKind=OV_MENU;
 enum{B_MODE0,B_MODE1,B_MODE2,B_MODE3,B_MODE4,B_MODE5,B_RESM,B_RESP,B_GO,B_COUNT};
 static struct{double x,y,w,h;int on;}btn[B_COUNT];
@@ -2830,12 +3228,17 @@ static double menuLayout(double m,int draw){
     if(draw){textBold=0;drawText(sub,cx-tw/2+ls/2,by+y+fs*0.95,HEX(0xcfc8a8),fs,ls);textBold=1;}y+=fs*1.15;}
   if(ovKind==OV_MENU)y+=14*m;
   else{
-    y+=14*m;const double big=clampd(CW/m*0.07,32,46)*m,lh=big*1.7,ls=3*m;const char*t=ovKind==OV_PAUSE?"PAUSED":"DRONED.";const uint32_t c=ovKind==OV_PAUSE?HEX(0xffd400):HEX(0xff5a3c);
+    y+=14*m;const double big=clampd(CW/m*0.07,32,46)*m,lh=big*1.7,ls=3*m;const int esc=ovKind==OV_DEAD&&ES.res==ER_ESCAPED;const char*t=ovKind==OV_PAUSE?"PAUSED":esc?"ESCAPED.":"DRONED.";const uint32_t c=ovKind==OV_PAUSE?HEX(0xffd400):esc?HEX(0x7dff8a):HEX(0xff5a3c);
     if(draw){const double tw=textW(t,big,ls),x=cx-tw/2+ls/2,base=by+y+lh/2+big*0.32;drawText(t,x+3*m,base+3*m,HEX(0x000000),big,ls);drawText(t,x,base,c,big,ls);}
     y+=lh;
     if(ovKind==OV_DEAD){const double fs=16*m,lh2=fs*1.7;char t1[16];fmtTime(t1,sizeof t1,gameT);
       snprintf(b,sizeof b,"Survived *%s* \xc2\xb7 Checkpoints *%d* \xc2\xb7 Drones downed *%d*",t1,cps,kills);y+=richText(b,cx,by+y,fs,lh2,innerW,HEX(0xf2efe4),HEX(0xffd400),draw);
-      snprintf(b,sizeof b,"Score *%d* \xc2\xb7 Best *%d*",(int)floor(score),best);y+=richText(b,cx,by+y,fs,lh2,innerW,HEX(0xf2efe4),HEX(0xffd400),draw);}
+      snprintf(b,sizeof b,"Score *%d* \xc2\xb7 Best *%d*",(int)floor(score),best);y+=richText(b,cx,by+y,fs,lh2,innerW,HEX(0xf2efe4),HEX(0xffd400),draw);
+      b[0]=0;char z2[40];snprintf(z2,sizeof z2,"%s",CEZ[zoneOf(ES.z)].n);for(char*q=z2;*q;q++)if(*q>='A'&&*q<='Z')*q=(char)(*q+32);
+      if(ES.res==ER_ESCAPED)snprintf(b,sizeof b,"Escaped Ceres with *%.1fs* to spare \xc2\xb7 +%d",ES.left,ES.bonus);
+      else if(ES.res==ER_BOOM)snprintf(b,sizeof b,"Ceres blew with you *%d%%* of the way out \xc2\xb7 +%d",(int)jsround(ES.frac*100),ES.bonus);
+      else if(ES.res==ER_WRECK)snprintf(b,sizeof b,"Wrecked in the %s, *%d%%* of the way out \xc2\xb7 +%d",z2,(int)jsround(ES.frac*100),ES.bonus);
+      if(b[0])y+=richText(b,cx,by+y,fs,lh2,innerW,ES.res==ER_ESCAPED?HEX(0x7dff8a):HEX(0xff9a1f),HEX(0xffd400),draw);}
     y+=8*m;
   }
   /* renderer row */
@@ -2986,7 +3389,7 @@ static int ctrlDown=0;
 static void keyEvent(xcb_keysym_t ks,int down,int rep){
   int k=-1;
   switch(ks){case 'w':k=KC_W;break;case 'a':k=KC_A;break;case 's':k=KC_S;break;case 'd':k=KC_D;break;case 'q':k=KC_Q;break;case 'e':k=KC_E;break;case 'f':k=KC_F;break;
-    case XK_Up:k=KC_UP;break;case XK_Down:k=KC_DOWN;break;case XK_Left:k=KC_LEFT;break;case XK_Right:k=KC_RIGHT;break;case XK_Shift_L:k=KC_LSHIFT;break;case XK_Shift_R:k=KC_RSHIFT;break;}
+    case XK_Up:k=KC_UP;break;case XK_Down:k=KC_DOWN;break;case XK_Left:k=KC_LEFT;break;case XK_Right:k=KC_RIGHT;break;case XK_Shift_L:k=KC_LSHIFT;break;case XK_Shift_R:k=KC_RSHIFT;break;case ' ':k=KC_SPACE;break;}
   if(ks==XK_Control_L||ks==XK_Control_R)ctrlDown=down;
   if(k>=0)K[k]=down;
   if(!down)return;
@@ -3000,7 +3403,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case 'r':if(gstate==GS_PLAY)startReload();break;
     case ' ':if(!rep)PL.jumpBuf=0.18;break;
     case XK_Return:case XK_KP_Enter:if(gstate!=GS_PLAY&&ovVisible)goAction();break;
-    case 'p':case XK_Escape:if(gstate==GS_PLAY)pauseGame();break;
+    case 'p':case XK_Escape:if(gstate==GS_PLAY)pauseGame();else if(gstate==GS_ESCAPE)ceSkip();break;
     case XK_F11:if(!rep)toggleFullscreen();break;
   }
 }
@@ -3102,12 +3505,13 @@ static void saveBest(void){for(int alt=0;alt<2;alt++){char p[512];bestPath(p,siz
 
 static void update(double dt){
   if(gstate==GS_PAUSE)return;
+  if(gstate==GS_ESCAPE){updateEscape(dt);int j=0;for(int i=0;i<nToasts;i++){toasts[i].t-=dt;if(toasts[i].t>0)toasts[j++]=toasts[i];}nToasts=j;return;}
   if(gstate==GS_PLAY){
     gameT+=dt;updateConceal();updatePlayer(dt);weapon(dt);director(dt);
     if(PL.alive)score+=dt*wave;
     if(PL.alive&&PL.hp<30){hbT-=dt;if(hbT<=0){hbT=0.85;sndTone(0,0.12,OSC_SINE,60,45,0.2,0,0);sndTone(0.18,0.12,OSC_SINE,55,40,0.14,0,0);}}
     ambT-=dt;if(ambT<=0){ambT=rnd(5,13);sndExplosion(rnd(300,900),rnd(-1,1),rnd(0.8,1.6));}
-  }else if(gstate==GS_DEAD){PL.deathT+=dt;if(PL.deathT>1.2)releaseMouse();if(PL.deathT>1.7&&!deadShown){deadShown=1;showOverlay(OV_DEAD);}}
+  }else if(gstate==GS_DEAD){PL.deathT+=dt;if(PL.deathT>1.2)releaseMouse();if(PL.deathT>2.2&&!deadShown){deadShown=1;startEscape();}}
   else if(gstate==GS_MENU){menuT+=dt;menuDemo(dt);}
   updateDrones(dt);updateMunis(dt);updateParts(dt);updateObjective(dt);
   shake=maxd(0,shake-dt*2.2);flashT=maxd(0,flashT-dt*2.5);PL.hurt=maxd(0,PL.hurt-dt*0.9);PL.hitT=maxd(0,PL.hitT-dt);PL.landDip=maxd(0,PL.landDip-dt*1.5);
