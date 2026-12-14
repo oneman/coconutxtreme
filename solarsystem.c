@@ -25,7 +25,7 @@
  *           Arch           libxcb gmp
  * Run:
  *   ./solarsystem [--fullscreen] [--size WxH] [--res 160..1280] [--renderer 1-2]
- *                 [--date "YYYY-MM-DD HH:MM"] [--go BODY] [--tour [STOP[.VIEW]]] [--fps N, 0 = uncapped]
+ *                 [--date "YYYY-MM-DD HH:MM"] [--go BODY|ISS] [--tour [STOP[.VIEW]]] [--fps N, 0 = uncapped]
  *
  * Controls: click to grab the mouse and look around (Esc lets go), W/S forward
  * and back, A/D sideways, R/F up and down, Q/E roll, arrows look too. Speed
@@ -45,6 +45,12 @@
  * in AU and light-minutes, and a to-scale line-up, with a few camera views per
  * stop (above, following; edge on; riding along; face on) that it swaps
  * between. V swaps view, Left/Right change stop, Space holds, P or Esc leaves.
+ * The copies laid along each measurement are the real bodies, mapped and lit
+ * by the Sun, and every distance is given in the diameters of both ends.
+ *
+ * The ISS is there too (Horizons, see THE ISS below): a 109 m flat-shaded
+ * model with its arrays turned to the Sun, its orbit line, and a tour stop.
+ * I rides along with it (or start with --go ISS).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -892,6 +898,109 @@ static void drawGlare(void){
     const double g=(1.4*exp(-(q-rs)/r1)+0.2*exp(-q/r2)+0.05*exp(-q/r3))*v;if(g<0.004)continue;
     addPx(x,y,255*g,240*g,210*g);}
 }
+/* =====================================================================
+ *  THE ISS: JPL Horizons -125544 (TLE based), Earth-centred, ecliptic J2000,
+ *  one state a day at 00:00 TDB from 2026-11-13 to 2027-01-11 (as far as
+ *  Horizons predicts). Too small and fast for the 10-minute n-body steps,
+ *  so it gets its own orbit: Earth's GM and J2, RK4 in 10-second steps from
+ *  the nearest daily state (a few km at worst). Past either end it keeps
+ *  going from the last state with a checkpoint every simulated hour; with
+ *  no drag or reboosts that is good for days, not for years.
+ * ===================================================================== */
+#define ISS_D0 (-30)  /* first daily state, days from the epoch */
+static const double ISSD[][6]={
+  {-3.693674952416450E+03,-4.238201651196023E+03,-3.829001586483232E+03,2.716942218072768E+00,-5.946289047730010E+00,3.971592102725860E+00},
+  {3.824410543167547E+03,4.078539162690875E+03,3.851159910637168E+03,-2.214316210080284E+00,6.032951348155088E+00,-4.175737433774826E+00},
+  {-3.977843298099385E+03,-3.891581374263130E+03,-3.911848738476798E+03,1.685468343415433E+00,-6.071436371006103E+00,4.336773566652152E+00},
+  {4.098795788409882E+03,3.727366426529228E+03,3.923436705025716E+03,-1.182697391981208E+00,6.075091889466265E+00,-4.520986000736568E+00},
+  {-4.239874582373532E+03,-3.532064675608298E+03,-3.977582117470495E+03,6.630358893572548E-01,-6.030382794951898E+00,4.658729767834412E+00},
+  {4.355300738918957E+03,3.359340024434994E+03,3.978553055286090E+03,-1.743566522666027E-01,5.955504645313477E+00,-4.822235842619951E+00},
+  {-4.486953493798161E+03,-3.154645910888415E+03,-4.023743247270275E+03,-3.193749298863640E-01,-5.832057414393879E+00,4.939047539842036E+00},
+  {4.599858451781680E+03,2.974273803532732E+03,4.009331165196259E+03,7.745431221670889E-01,5.681562736482503E+00,-5.087159962626316E+00},
+  {-4.724795602507374E+03,-2.757536554103607E+03,-4.043305334702185E+03,-1.226574684677880E+00,-5.487285519431129E+00,5.186230204563681E+00},
+  {4.836792877814526E+03,2.561108485493344E+03,4.015550153541556E+03,1.637288488358815E+00,5.272773563741198E+00,-5.318095027221183E+00},
+  {-4.954352081924246E+03,-2.324139216906009E+03,-4.040966218219721E+03,-2.038945055821663E+00,-5.021314927620582E+00,5.398610849092472E+00},
+  {5.062294541123931E+03,2.102655923004717E+03,4.003869543633109E+03,2.398415903342733E+00,4.756886517303855E+00,-5.512713202431915E+00},
+  {-5.167016745902680E+03,-1.837455759513551E+03,-4.025315172862663E+03,-2.745862991901317E+00,-4.463291642924191E+00,5.573188889355607E+00},
+  {5.263979417460220E+03,1.584859074943796E+03,3.982341220698454E+03,3.049771118972704E+00,4.163217353983594E+00,-5.669376072194948E+00},
+  {-5.352051534316392E+03,-1.292971119414440E+03,-3.995022996140453E+03,-3.331694408687801E+00,-3.839273681179049E+00,5.717360445270425E+00},
+  {5.436624000844985E+03,1.013777157653104E+03,3.936749999243337E+03,3.563646981316011E+00,3.515379055395098E+00,-5.807086701321365E+00},
+  {-5.500953087802674E+03,-6.926597888205530E+02,-3.941464759566523E+03,-3.778896074392111E+00,-3.177741157967351E+00,5.844650035470091E+00},
+  {5.560226757598477E+03,3.804399748437952E+02,3.876334677980934E+03,3.948342295896159E+00,2.848788370176031E+00,-5.922607481629989E+00},
+  {-5.590939853170989E+03,-3.035712404960827E+01,-3.874866648345883E+03,-4.101564326120404E+00,-2.513142363923623E+00,5.950574522132269E+00},
+  {5.617404956436919E+03,-3.107123646431348E+02,3.800031942152103E+03,4.208975962730286E+00,2.193908420678451E+00,-6.021263906101188E+00},
+  {-5.607799959647662E+03,6.846150063760342E+02,-3.788839172030125E+03,-4.303082710757076E+00,-1.874439045353615E+00,6.043951688825401E+00},
+  {5.594003591075890E+03,-1.048864054110226E+03,3.701887906083160E+03,4.354121687795717E+00,1.579738375644626E+00,-6.109995828720729E+00},
+  {-5.538593471899171E+03,1.439472270763347E+03,-3.676864503531805E+03,-4.395516198239195E+00,-1.289959539680229E+00,6.130936754168900E+00},
+  {5.480978977360854E+03,-1.818389398320469E+03,3.571568613805136E+03,4.395673599697925E+00,1.033929860211503E+00,-6.196297599457066E+00},
+  {-5.377253506828806E+03,2.216717809164477E+03,-3.526171437082705E+03,-4.391942656072492E+00,-7.869894912398059E-01,6.219156158077410E+00},
+  {5.273073311550059E+03,-2.600797033516214E+03,3.397268872947971E+03,4.352191259368624E+00,5.828148707763408E-01,-6.285060605082779E+00},
+  {-5.119361697158887E+03,2.996995797863510E+03,-3.326641374012848E+03,-4.316526675691887E+00,-3.895928804241708E-01,6.310059214528912E+00},
+  {4.966388765829970E+03,-3.375322398239315E+03,3.171758198733349E+03,4.253818532971176E+00,2.459036416937832E-01,-6.373755163731235E+00},
+  {-4.761243802973918E+03,3.758048887910518E+03,-3.075195496892655E+03,-4.205495542079907E+00,-1.109285298282159E-01,6.396639161598352E+00},
+  {4.560577743574759E+03,-4.118115712371494E+03,2.892889964888379E+03,4.138604300207978E+00,3.104175152041533E-02,-6.453271036017317E+00},
+  {-4.308222243003223E+03,4.474900072108707E+03,-2.766801300780587E+03,-4.093995514943721E+00,4.396320148650235E-02,6.470490294389229E+00},
+  {4.064546170510875E+03,-4.804128569025897E+03,2.556241033753312E+03,4.041518684204332E+00,-6.216905369570114E-02,-6.513697938123688E+00},
+  {-3.771118712055782E+03,5.123070047941334E+03,-2.401049851094531E+03,-4.018503638420922E+00,8.294236485523232E-02,6.518200739268543E+00},
+  {3.493882248097411E+03,-5.409323221940313E+03,2.161968145716295E+03,3.996230925089395E+00,-4.628099290503318E-02,-6.540980780356845E+00},
+  {-3.171183790747267E+03,5.679754662887191E+03,-1.976517261844747E+03,-4.007611775145778E+00,2.042501631916105E-02,6.526241171554276E+00},
+  {2.873648956379864E+03,-5.913465860544704E+03,1.709484614530857E+03,4.027547924084051E+00,6.081899145277703E-02,-6.520717845032697E+00},
+  {-2.536143846767325E+03,6.127506802301350E+03,-1.494545728611807E+03,-4.082926724356135E+00,-1.221485329327106E-01,6.479003732379010E+00},
+  {2.234067492606890E+03,-6.302350041447807E+03,1.202186781975566E+03,4.152851424085453E+00,2.344244533554583E-01,-6.436574719461606E+00},
+  {-1.898213908197321E+03,6.455574227069787E+03,-9.606698367727436E+02,-4.257423468766973E+00,-3.176120587328963E-01,6.359558568027877E+00},
+  {1.608701935218251E+03,-6.569185172048859E+03,6.479255144028950E+02,4.379947762179443E+00,4.452700933890776E-01,-6.271566246443511E+00},
+  {-1.291755794975935E+03,6.661189064162360E+03,-3.850988541374977E+02,-4.533796687690017E+00,-5.354310618675502E-01,6.150979980315712E+00},
+  {1.031873751713918E+03,-6.715570584939302E+03,5.932305117561782E+01,4.705839752201148E+00,6.621613186972617E-01,-6.009492690667858E+00},
+  {-7.504957243754998E+02,6.750215813880772E+03,2.171350149366226E+02,-4.903642437419155E+00,-7.445292913913830E-01,5.837876922495646E+00},
+  {5.357467099215434E+02,-6.751753372609177E+03,-5.462792425137600E+02,5.116422225170586E+00,8.549526897928270E-01,-5.636521272180038E+00},
+  {-3.045236529124747E+02,6.737021725132001E+03,8.264253860991853E+02,-5.347633571621727E+00,-9.163482771088931E-01,5.408017685252056E+00},
+  {1.473313655031283E+02,-6.696065598842773E+03,-1.147283760125531E+03,5.587222505988918E+00,9.976045372022084E-01,-5.142791009177620E+00},
+  {2.265200181978273E+01,6.643498364317170E+03,1.419260768666117E+03,-5.836776498975313E+00,-1.027845290608934E+00,4.853914870588848E+00},
+  {-1.142977937202648E+02,-6.573513445769327E+03,-1.718716947782984E+03,6.085222312376346E+00,1.071010963484438E+00,-4.523897773780218E+00},
+  {2.166853422745288E+02,6.497248642715906E+03,1.969311062808119E+03,-6.334739442346490E+00,-1.064118165180905E+00,4.174217803916566E+00},
+  {-2.402612206436800E+02,-6.413579332725913E+03,-2.233510938848432E+03,6.571685826190457E+00,1.065293594206340E+00,-3.782106717961027E+00},
+  {2.743015085211474E+02,6.329042897326496E+03,2.448897966539987E+03,-6.801118520961055E+00,-1.020352409757109E+00,3.374760125470081E+00},
+  {-2.333202124897484E+02,-6.247386221620318E+03,-2.664127030905083E+03,7.005795519069556E+00,9.812712361605612E-01,-2.927152807746173E+00},
+  {2.042633434104715E+02,6.169737470115322E+03,2.830761880020652E+03,-7.195389546896050E+00,-9.028123545284796E-01,2.469131617332694E+00},
+  {-1.082745576875471E+02,-6.104461656327587E+03,-2.984408740695700E+03,7.348793107808911E+00,8.308635202213572E-01,-1.976517457515919E+00},
+  {2.719432159568930E+01,6.046935272052853E+03,3.089993068652477E+03,-7.481196193388181E+00,-7.286695340950822E-01,1.478674459786718E+00},
+  {1.088405937351632E+02,-6.009414979061788E+03,-3.171519117969542E+03,7.568239413026288E+00,6.362797316186974E-01,-9.551056805022439E-01},
+  {-2.258446754951086E+02,5.981732793748076E+03,3.205968784591889E+03,-7.630549705582197E+00,-5.245715264344668E-01,4.318477493378057E-01},
+  {3.827979547234802E+02,-5.978889773443450E+03,-3.207796609031941E+03,7.641950803014602E+00,4.279635439452948E-01,1.057027247031891E-01},
+  {-5.160006196726958E+02,5.985931209774513E+03,3.164121393306609E+03,-7.627475798310841E+00,-3.239852159522632E-01,-6.370403969474001E-01},
+  {6.723672927326905E+02,-6.019167079323375E+03,-3.082354354156719E+03,7.561155278606483E+00,2.413991769573923E-01,1.169597531561034E+00}};
+#define ISS_ND ((int)(sizeof ISSD/sizeof ISSD[0]))
+#define ISS_CK 3600.0
+#define ISS_DAYS 400
+#define ISS_NCK (ISS_DAYS*24)
+static double issCk[2][ISS_NCK+1][6];static int issN[2]={0,0}; /* hourly chains past the last [0] and before the first [1] state */
+static double issP[3],issV[3];static int issOK=0; /* ISS minus Earth's centre, km and km/s */
+static void issDeriv(const double*s,double*d){
+  const double*r=s,*k=POLE[EARTH],mu=GM[EARTH],R=BD[EARTH].RJ2,J2=BD[EARTH].J2;
+  const double r2=dot3(r,r),rl=sqrt(r2),ir3=1/(r2*rl),z=dot3(r,k),q=1.5*J2*mu*R*R/(r2*r2*rl),f=5*z*z/r2-1;
+  for(int i=0;i<3;i++){d[i]=s[3+i];d[3+i]=-mu*r[i]*ir3+q*(f*r[i]-2*z*k[i]);}}
+static void issStep(double*s,double h){
+  double k1[6],k2[6],k3[6],k4[6],t[6];
+  issDeriv(s,k1);for(int i=0;i<6;i++)t[i]=s[i]+k1[i]*h/2;issDeriv(t,k2);for(int i=0;i<6;i++)t[i]=s[i]+k2[i]*h/2;issDeriv(t,k3);
+  for(int i=0;i<6;i++)t[i]=s[i]+k3[i]*h;issDeriv(t,k4);for(int i=0;i<6;i++)s[i]+=(k1[i]+2*k2[i]+2*k3[i]+k4[i])*h/6;}
+static void issRun(double*s,double dt){const int n=(int)ceil(fabs(dt)/10);for(int i=0;i<n;i++)issStep(s,dt/n);}
+static void issAt(double t){
+  const double d=t/86400;double s[6];
+  if(d>=ISS_D0-0.5&&d<=ISS_D0+ISS_ND-0.5){const int j=clampi((int)floor(d+0.5)-ISS_D0,0,ISS_ND-1);memcpy(s,ISSD[j],sizeof s);issRun(s,t-(j+ISS_D0)*86400.0);}
+  else{const int fw=d>0,c=fw?0:1;const double base=(fw?ISS_D0+ISS_ND-1:ISS_D0)*86400.0,u=fabs(t-base);const int i=(int)floor(u/ISS_CK);
+    if(i>=ISS_NCK){issOK=0;return;}
+    if(issN[c]==0){memcpy(issCk[c][0],ISSD[fw?ISS_ND-1:0],sizeof s);issN[c]=1;}
+    while(issN[c]<=i){memcpy(issCk[c][issN[c]],issCk[c][issN[c]-1],sizeof s);issRun(issCk[c][issN[c]],fw?ISS_CK:-ISS_CK);issN[c]++;}
+    memcpy(s,issCk[c][i],sizeof s);issRun(s,(fw?1:-1)*(u-i*ISS_CK));}
+  issOK=1;memcpy(issP,s,sizeof issP);memcpy(issV,s+3,sizeof issV);}
+static void issRel(double*o){for(int k=0;k<3;k++)o[k]=REL[EARTH][k]+issP[k];} /* ISS minus camera */
+/* the station's own axes: x along its velocity, y to starboard, z down to Earth (how it flies) */
+static void issAxes(double*X,double*Y,double*Z){
+  for(int k=0;k<3;k++)Z[k]=-issP[k];norm3(Z);double h[3];cross3(issP,issV,h);norm3(h);
+  for(int k=0;k<3;k++)Y[k]=-h[k];cross3(Y,Z,X);norm3(X);}
+static double issAlt(void){ /* above the ellipsoid, near enough */
+  const double r=len3(issP),s=dot3(issP,POLE[EARTH])/r,c2=1-s*s,a=BD[EARTH].Req,b=BD[EARTH].Rpol;return r-a*b/sqrt(b*b*c2+a*a*s*s);}
+
 /* ---------------- orbits: osculating ellipses from the live state, faint lines behind the bodies ---------------- */
 static void lineAdd(double x0,double y0,double x1,double y1,uint32_t c){
   const double a=((c>>24)&255)/255.0,r=((c>>16)&255)*a,g=((c>>8)&255)*a,b=(c&255)*a;
@@ -912,9 +1021,21 @@ static void drawOrbits(void){
       if(len3(dq)<trim||project(q,&X,&Y)<len3(q)*0.02){have=0;continue;}
       if(have&&hyp2(X-px,Y-py)<W)lineAdd(px,py,X,Y,col);px=X;py=Y;have=1;}}
 }
+static int issHidden(const double*P);
+/* the ISS orbit: drawn after the planets, so the half in front of Earth shows and the half behind it does not */
+static void drawISSOrbit(void){
+  if(!issOK)return;const double mu=GM[EARTH];double r[3],v[3],h[3],e[3],vh[3];memcpy(r,issP,sizeof r);memcpy(v,issV,sizeof v);const double rl=len3(r);
+  cross3(r,v,h);cross3(v,h,vh);for(int k=0;k<3;k++)e[k]=vh[k]/mu-r[k]/rl;const double ec=len3(e),a=1/(2/rl-dot3(v,v)/mu);if(!(ec<0.9)||a<=0)return;
+  const double bb=a*sqrt(1-ec*ec);double P[3],Q[3];if(ec>1e-7){for(int k=0;k<3;k++)P[k]=e[k]/ec;}else{for(int k=0;k<3;k++)P[k]=r[k]/rl;}
+  norm3(h);cross3(h,P,Q);double px=0,py=0;int have=0;const int N=720;
+  for(int i=0;i<=N;i++){const double E=TAU*i/N;double q[3];for(int k=0;k<3;k++)q[k]=REL[EARTH][k]+P[k]*a*(cos(E)-ec)+Q[k]*bb*sin(E);
+    double X,Y;if(issHidden(q)||project(q,&X,&Y)<len3(q)*0.02){have=0;continue;}
+    if(have&&hyp2(X-px,Y-py)<W)lineAdd(px,py,X,Y,0x58ffffff);px=X;py=Y;have=1;}
+}
 static void renderScene(void){
   drawStars();if(showOrbits)drawOrbits();buildVisList();
   if(MODE==1)renderRT();else for(int v=0;v<nVis;v++)polyBody(&vis[v]);
+  if(showOrbits)drawISSOrbit();
   drawDots();drawGlare();
 }
 
@@ -1366,6 +1487,7 @@ static void advanceTime(double dt){
 enum{KW,KA,KS,KD,KR,KF,KQ,KE,KUP,KDOWN,KLEFT,KRIGHT,KSHIFT,KCOUNT};
 static int K[KCOUNT];
 static int target=EARTH,showLabels=1,showHelp=1,lightLock=0;
+static int issRide=0;
 static double speedK=1,vel[3]={0,0,0},curSpeed=0,nearAlt=0;static int nearBody=EARTH;
 static int jumping=0,cruising=0,faceTarget=0,goT=EARTH; /* goT: where the current jump or cruise is headed */static double jumpT=0,jumpDur=4,jOff0[3],jOff1[3];
 static void orthoCam(void){norm3(CF);cross3(CF,CU,CR);norm3(CR);cross3(CR,CF,CU);norm3(CU);}
@@ -1376,7 +1498,8 @@ static void setFrame(int f){camOff[0]=-REL[f][0];camOff[1]=-REL[f][1];camOff[2]=
 static double surfAlt(int b,const double*relCamToBody /* body - camera */){
   double mo[3]={-relCamToBody[0],-relCamToBody[1],-relCamToBody[2]},q[3];toBody(b,mo,q);const double k=BD[b].Req/BD[b].Rpol,l=len3(q),ls=hyp3(q[0],q[1],q[2]*k);
   return l*(1-BD[b].Req/ls);}
-static void nearestSurface(void){nearAlt=1e30;for(int b=0;b<NB;b++)if(shown(b)){const double a=surfAlt(b,REL[b]);if(a<nearAlt){nearAlt=a;nearBody=b;}}}
+static void nearestSurface(void){nearAlt=1e30;for(int b=0;b<NB;b++)if(shown(b)){const double a=surfAlt(b,REL[b]);if(a<nearAlt){nearAlt=a;nearBody=b;}}
+  if(issOK){double P[3];issRel(P);const double a=len3(P)-0.06;if(a<nearAlt){nearAlt=a;nearBody=-1;}}} /* -1: the ISS */
 static double parkDist(int t){return BD[t].Req*(t==SATURN?5.2:t==SUN?7:3.2);}
 static void parkOffset(int t,double*o){
   double s[3],cur[3]={-REL[t][0],-REL[t][1],-REL[t][2]};if(len3(cur)<1e-9)sub3(REL[EARTH],REL[t],cur);norm3(cur);
@@ -1432,13 +1555,14 @@ static void fmtDist(double km,char*o,size_t n){char a[64];
   else if(km<1e9){commas(km,a,sizeof a);if(km>=0.01*AU)snprintf(o,n,"%s km (%.3f AU)",a,km/AU);else snprintf(o,n,"%s km",a);}
   else snprintf(o,n,"%.3f billion km (%.2f AU)",km/1e9,km/AU);}
 static void fmtShortDist(double km,char*o,size_t n){
-  if(km<1e4)snprintf(o,n,"%.0f km",km);else if(km<1e6)snprintf(o,n,"%.0f thousand km",km/1e3);else if(km<0.05*AU)snprintf(o,n,"%.2f million km",km/1e6);else snprintf(o,n,"%.2f AU",km/AU);}
+  if(km<1)snprintf(o,n,"%.0f m",km*1e3);else if(km<10)snprintf(o,n,"%.2f km",km);else if(km<1e4)snprintf(o,n,"%.0f km",km);else if(km<1e6)snprintf(o,n,"%.0f thousand km",km/1e3);else if(km<0.05*AU)snprintf(o,n,"%.2f million km",km/1e6);else snprintf(o,n,"%.2f AU",km/AU);}
 static void fmtDur(double s,char*o,size_t n){
   if(s<1)snprintf(o,n,"%.3f s",s);else if(s<60)snprintf(o,n,"%.2f s",s);else if(s<3600)snprintf(o,n,"%d min %02d s",(int)(s/60),(int)fmod(s,60));
   else if(s<86400*2)snprintf(o,n,"%d h %02d min %02d s",(int)(s/3600),(int)fmod(s/60,60),(int)fmod(s,60));else snprintf(o,n,"%.1f days",s/86400);}
 static void fmtAngle(double rad,char*o,size_t n){const double d=rad/DEG;
   if(d>=1)snprintf(o,n,"%.2f deg",d);else if(d*60>=1)snprintf(o,n,"%.2f arcmin",d*60);else snprintf(o,n,"%.2f arcsec",d*3600);}
 static int toScreen(const double*p,double*X,double*Y){double x,y;if(project(p,&x,&y)<=0)return 0;*X=x*CW/W;*Y=y*CH/H;return 1;}
+static int tourShowsISS(void);static int tourTagged(int b); /* tour draws its own measurements under this label */
 static void drawLabels(void){
   const double sc=(double)CW/W;
   for(int b=0;b<NB;b++){if(!shown(b))continue;double X,Y;if(!toScreen(REL[b],&X,&Y))continue;const double r=rpxOf[b]*sc;
@@ -1449,7 +1573,11 @@ static void drawLabels(void){
     if(r<5*UI){const double q=5*UI;thickLine(X-q-4*UI,Y,X-q,Y,1.4,col);thickLine(X+q,Y,X+q+4*UI,Y,1.4,col);thickLine(X,Y-q-4*UI,X,Y-q,1.4,col);thickLine(X,Y+q,X,Y+q+4*UI,1.4,col);}
     char d[64];fmtShortDist(len3(REL[b]),d,sizeof d);
     const double lx=X+maxd(r,9*UI)+4*UI,ly=Y-2*UI;
-    txt(BD[b].name,lx,ly,col,13*UI,AL_LEFT);txt(d,lx,ly+14*UI,(col&0xffffff)|0x90000000u,10*UI,AL_LEFT);}
+    txt(BD[b].name,lx,ly,col,13*UI,AL_LEFT);if(!tourTagged(b))txt(d,lx,ly+14*UI,(col&0xffffff)|0x90000000u,10*UI,AL_LEFT);}
+  if(issOK){double P[3],X,Y,Xe,Ye;issRel(P);const double d=len3(P),sz=0.109*FOC/d*sc;
+    if(!issHidden(P)&&sz<8*UI&&toScreen(P,&X,&Y)&&X>0&&Y>0&&X<CW&&Y<CH&&!tourShowsISS()&&(issRide||!toScreen(REL[EARTH],&Xe,&Ye)||hyp2(X-Xe,Y-Ye)>=34*UI)){
+      char dd[64];fmtShortDist(d,dd,sizeof dd);const uint32_t col=0xd0f4f0e8;const double lx=X+9*UI+4*UI,ly=Y-2*UI;
+      txt("ISS",lx,ly,col,13*UI,AL_LEFT);txt(dd,lx,ly+14*UI,0x90f4f0e8,10*UI,AL_LEFT);}}
   /* target: bracket on screen, arrow on the edge when it is not */
   double X,Y;const uint32_t tc=0xffffe14a;
   if(touring){}else if(toScreen(REL[target],&X,&Y)&&X>0&&Y>0&&X<CW&&Y<CH){const double r=rpxOf[target]*sc;if(r<CH*0.3)bracket(X,Y,maxd(r+7*UI,13*UI),tc);}
@@ -1480,14 +1608,15 @@ static void drawHUD(void){
   /* status panel */
   const double rx=CW-16*UI;y=26*UI;
   {time_t u=(time_t)floor(tToUnix(simT));struct tm g;gmtime_r(&u,&g);strftime(a,sizeof a,"%Y-%m-%d %H:%M:%S UTC",&g);txt(a,rx,y,hi,18*UI,AL_RIGHT);y+=lh*1.3;}
-  if(paused)snprintf(s,sizeof s,"TIME PAUSED");else if(touring){const double r=tourRate();snprintf(s,sizeof s,"TIME %s/s%s",r>=86400?(r>=604800?(r>=2592000?"30 days":"1 week"):"1 day"):r>=21600?"6 hours":r>=10800?"3 hours":"1 hour",lagging?" (catching up)":"");}
+  if(paused)snprintf(s,sizeof s,"TIME PAUSED");else if(touring){const double r=tourRate();char q[32];if(r<3600)snprintf(q,sizeof q,"%g min",r/60);else if(r<86400)snprintf(q,sizeof q,"%g hour%s",r/3600,r>3600?"s":"");
+    else if(r==604800)snprintf(q,sizeof q,"1 week");else snprintf(q,sizeof q,"%g day%s",r/86400,r>86400?"s":"");snprintf(s,sizeof s,"TIME %s/s%s",q,lagging?" (catching up)":"");}
   else snprintf(s,sizeof s,"TIME %s%s%s",rateSign<0?"BACKWARDS ":"",RATEN[rateIdx],lagging?" (catching up)":"");
   txt(s,rx,y,lo,fs,AL_RIGHT);y+=lh;
   if(!touring){
   if(curSpeed>=1)commas(curSpeed,a,sizeof a);else snprintf(a,sizeof a,"%.3f",curSpeed);
   snprintf(s,sizeof s,"SPEED %s km/s = %.4g c  %s",a,curSpeed/CLIGHT,lightLock?"[LIGHT SPEED]":"");if(!lightLock&&!jumping&&!cruising){char q[32];snprintf(q,sizeof q,"[auto x%.3g]",speedK);strcat(s,q);}
   txt(s,rx,y,lightLock?hi:lo,fs,AL_RIGHT);y+=lh;
-  fmtShortDist(maxd(0,nearAlt),a,sizeof a);snprintf(s,sizeof s,"%s above %s, riding with %s",a,BD[nearBody].name,BD[camFrame].name);txt(s,rx,y,lo,fs,AL_RIGHT);y+=lh;
+  fmtShortDist(maxd(0,nearAlt),a,sizeof a);snprintf(s,sizeof s,"%s from %s, riding with %s",a,nearBody<0?"the ISS":BD[nearBody].name,issRide?"the ISS":BD[camFrame].name);txt(s,rx,y,lo,fs,AL_RIGHT);y+=lh;
   snprintf(s,sizeof s,"%s %dx%d  fov %.3g deg  %d fps",MODES[MODE],W,H,fovNow(),fps);txt(s,rx,y,dim,fs,AL_RIGHT);y+=lh;
   }
   if(jumping){snprintf(s,sizeof s,"JUMPING TO %s",BD[goT].name);txt(s,CW/2,CH*0.78,hi,22*UI,AL_CENTER);}
@@ -1497,7 +1626,7 @@ static void drawHUD(void){
       "CLICK mouse look (Esc lets go)   W/S A/D R/F fly   Q/E roll   arrows look",
       "WHEEL or +/- speed   SHIFT x10   L light speed   Z/X zoom",
       "0 Sun 1 Mercury 2 Venus 3 Earth 4 Moon 5 Mars 6 Ceres 7 Jupiter 8 Saturn 9 Jupiter's moons   TAB every body",
-      "G or ENTER go to target   C face it   T ride with it / the Sun",
+      "G or ENTER go to target   C face it   T ride with it / the Sun   I ride with the ISS",
       ", . time slower/faster   / backwards   SPACE pause   N now",
       "P measurement tour   O orbits   B labels   H this help   F1 POLY  F2 RAYTRACE   [ ] resolution   F11 fullscreen   CTRL+Q quit"};
     double yy=CH-12*UI-6*lh*0.95;for(int i=0;i<6;i++){txt(HL[i],16*UI,yy,dim,12*UI,AL_LEFT);yy+=lh*0.95;}}
@@ -1607,8 +1736,8 @@ static void cycleTarget(int d){int t=target;do{t=(t+d+NB)%NB;}while(!shown(t));t
  *  things move. V swaps view, Left/Right change stop, Space holds, P leaves.
  *  Every number is worked out live from the simulation.
  * ===================================================================== */
-enum{V_FACE,V_TOPFOLLOW,V_TOP,V_SIDE,V_CHASE};
-enum{O_NONE,O_ACROSS,O_BETWEEN,O_LINES,O_LINEUP};
+enum{V_FACE,V_TOPFOLLOW,V_TOP,V_SIDE,V_CHASE,V_ISSNEAR,V_ISSTOP};
+enum{O_NONE,O_ACROSS,O_BETWEEN,O_LINES,O_LINEUP,O_ISS};
 typedef struct{int kind,anchor,other;double fill;int ov,ovA,ovB,ovS,rings;}TView;
 typedef struct{const char*title;double rate;int nv;TView v[3];int lines[5];}TStop;
 static const TStop TOUR[]={
@@ -1623,6 +1752,9 @@ static const TStop TOUR[]={
     {V_TOPFOLLOW,EARTH,MOON,0,O_BETWEEN,EARTH,MOON,EARTH,0},
     {V_SIDE,EARTH,MOON,0,O_BETWEEN,EARTH,MOON,EARTH,0},
     {V_CHASE,MOON,EARTH,0,O_BETWEEN,EARTH,MOON,EARTH,0}},{-1}},
+  {"THE SPACE STATION, MEASURED",120,2,{
+    {V_ISSNEAR,EARTH,0,0,O_ISS,0,0,0,0},
+    {V_ISSTOP,EARTH,0,0,O_ISS,0,0,0,0}},{-1}},
   {"JUPITER'S MOONS, MEASURED IN JUPITERS",10800,3,{
     {V_TOP,JUPITER,CALLISTO,0,O_LINES,JUPITER,0,JUPITER,0},
     {V_TOPFOLLOW,JUPITER,CALLISTO,0,O_BETWEEN,JUPITER,CALLISTO,JUPITER,0},
@@ -1680,6 +1812,12 @@ static void tourCamera(const TView*v,double*off,double*F,double*U){
     const double dist=ext/tan(hw);const double ctr=TOUR[tStop].lines[0]>=0?0:0.5;
     for(int k=0;k<3;k++){off[k]=r[k]*ctr+p[k]*dist+n[k]*dist*0.16;look[k]=r[k]*ctr-off[k];}
     memcpy(F,look,sizeof look);norm3(F);memcpy(U,n,sizeof(double)*3);return;}
+  case V_ISSNEAR:case V_ISSTOP:{double X[3],Y[3],Z[3],L[3];issAxes(X,Y,Z);double P[3];issRel(P);sub3(REL[SUN],P,L);norm3(L);
+    if(v->kind==V_ISSNEAR){const double sg=dot3(L,Y)<0?-1:1,dl[3]={-0.62,0.62*sg,-0.48};double dw[3];for(int k=0;k<3;k++)dw[k]=(dl[0]*X[k]+dl[1]*Y[k]+dl[2]*Z[k]);norm3(dw);
+      for(int k=0;k<3;k++){off[k]=issP[k]+dw[k]*0.19;F[k]=-dw[k]+Z[k]*0.22;U[k]=-Z[k];}norm3(F);return;}
+    double n[3];cross3(issP,issV,n);norm3(n);if(dot3(n,L)<0)for(int k=0;k<3;k++)n[k]=-n[k]; /* look down on the day side */
+    const double h=len3(issP)*1.22/tan(hh);
+    for(int k=0;k<3;k++){off[k]=n[k]*h;F[k]=-n[k];U[k]=issP[k];}norm3(U);return;}
   case V_CHASE:{const int o=v->other;double b[3],n[3],side[3],u[3];sub3(REL[a],REL[o],b);const double L=len3(b);for(int k=0;k<3;k++)b[k]/=L;
     planeNormal(o==SUN?SUN:o,a,n);if(o==SUN)set3(n,0,0,1);cross3(b,n,side);norm3(side);
     if(o!=SUN){double s[3];sub3(REL[SUN],REL[o],s);norm3(s);if(dot3(side,s)<0)for(int k=0;k<3;k++)side[k]=-side[k];} /* swing round to where the big one is lit */
@@ -1709,21 +1847,32 @@ static void ring2D(double x,double y,double r,double lw,uint32_t c){
 static int scr2(const double*p,double*X,double*Y,double*k){double x,y;const double z=project(p,&x,&y);if(z<=0)return 0;*X=x*CW/W;*Y=y*CH/H;if(k)*k=FOC/z*CW/W;return 1;}
 static void label2(const char*s,double x,double y,uint32_t c,double sz){txt(s,x,y,c,sz,AL_CENTER);}
 /* beads: copies of body s (true size) laid along the segment p0->p1 (camera-relative), as many as fit */
-static int beads(const double*p0,const double*p1,int s,uint32_t col){
+static void disc2Dl(int b,double cx,double cy,double r,double spin,const double*Lv,int rings);
+/* beads: copies of body s (true size, real map, lit by the real Sun) laid along p0->p1 (camera-relative),
+   as many as fit; side shifts the row sideways (camera-relative km) */
+static int beads(const double*p0,const double*p1,int s,uint32_t col,const double*side){
   double d[3];sub3(p1,p0,d);const double L=len3(d),D=2*BD[s].Req;const int n=(int)floor(L/D+1e-9);if(n<1||n>3000)return n;
-  for(int i=0;i<n;i++){double c[3];for(int k=0;k<3;k++)c[k]=p0[k]+d[k]/L*D*(i+0.5)+(L-n*D)/2*d[k]/L;double X,Y,K;if(!scr2(c,&X,&Y,&K))continue;
-    ring2D(X,Y,BD[s].Req*K,maxd(1,1.1*UI),col);}
+  for(int i=0;i<n;i++){double c[3];for(int k=0;k<3;k++)c[k]=p0[k]+d[k]/L*D*(i+0.5)+(L-n*D)/2*d[k]/L+(side?side[k]:0);double X,Y,K;if(!scr2(c,&X,&Y,&K))continue;
+    const double r=BD[s].Req*K;if(X+r<0||X-r>CW||Y+r<0||Y-r>CH)continue;
+    if(r<1.4){const double q=maxd(0.7,r);fillPoly((double[]){X-q,Y-q,X+q,Y-q,X+q,Y+q,X-q,Y+q},4,(BCOL[s]&0xffffff)|0xff000000u);continue;}
+    double ls[3],Lv[3];sub3(REL[SUN],c,ls);norm3(ls);Lv[0]=dot3(ls,CR);Lv[1]=dot3(ls,CU);Lv[2]=-dot3(ls,CF);
+    if(Lv[2]<-0.35){Lv[0]=-0.55;Lv[1]=0.45;Lv[2]=0.70;} /* lit from behind: show the face anyway */
+    disc2Dl(s,X,Y,r,0.9*i,Lv,0);if(s!=SUN&&r>8)ring2D(X,Y,r,maxd(1,0.8*UI),(col&0xffffff)|0x38000000u);}
   return n;}
-static double lineLabelAt=0.5;
+static double lineLabelAt=0.5,lineLabelPad=0;static int lineLabelsOnly=0;
 static void measureLine(const double*p0,const double*p1,uint32_t col,const char*l1,const char*l2){
   double X0,Y0,X1,Y1;if(!scr2(p0,&X0,&Y0,NULL)||!scr2(p1,&X1,&Y1,NULL))return;
-  thickLine(X0,Y0,X1,Y1,maxd(1.2,1.4*UI),col);const double dx=X1-X0,dy=Y1-Y0,l=maxd(1,hyp2(dx,dy)),nx=-dy/l*7*UI,ny=dx/l*7*UI;
-  thickLine(X0-nx,Y0-ny,X0+nx,Y0+ny,maxd(1.2,1.4*UI),col);thickLine(X1-nx,Y1-ny,X1+nx,Y1+ny,maxd(1.2,1.4*UI),col);
-  const double mx=lerp(X0,X1,lineLabelAt),my=lerp(Y0,Y1,lineLabelAt),sg=ny>0?-1:1;
-  if(l1)label2(l1,mx+nx*2.6*sg,my+ny*2.6*sg,col|0xff000000u,13*UI);if(l2)label2(l2,mx+nx*2.6*sg,my+ny*2.6*sg+15*UI,(col&0xffffff)|0xc0000000u,11*UI);}
+  const double dx=X1-X0,dy=Y1-Y0,l=maxd(1,hyp2(dx,dy)),nx=-dy/l*7*UI,ny=dx/l*7*UI;
+  if(!lineLabelsOnly){thickLine(X0,Y0,X1,Y1,maxd(1.2,1.4*UI),col);
+    thickLine(X0-nx,Y0-ny,X0+nx,Y0+ny,maxd(1.2,1.4*UI),col);thickLine(X1-nx,Y1-ny,X1+nx,Y1+ny,maxd(1.2,1.4*UI),col);}
+  /* labels stack outward on the upper side, clear of the bead rows */
+  const double mx=lerp(X0,X1,lineLabelAt),my=lerp(Y0,Y1,lineLabelAt),sg=ny>0?-1:1,ux=nx*sg/(7*UI),uy=ny*sg/(7*UI),o1=(l2?32:20)*UI+lineLabelPad,o2=17*UI+lineLabelPad;
+  if(fabs(uy)<0.5){const int al=ux>0?AL_LEFT:AL_RIGHT;const double x=mx+ux*12*UI; /* a steep line: labels beside it, one under the other */
+    if(l1)txt(l1,x,my-2*UI,col|0xff000000u,13*UI,al);if(l2)txt(l2,x,my+13*UI,(col&0xffffff)|0xd0000000u,11*UI,al);return;}
+  if(l1)label2(l1,mx+ux*o1,my+uy*o1,col|0xff000000u,13*UI);if(l2)label2(l2,mx+ux*o2,my+uy*o2,(col&0xffffff)|0xd0000000u,11*UI);}
 /* a body drawn flat on the screen, lit from the upper left, with its real map; Saturn gets its rings */
-static void disc2D(int b,double cx,double cy,double r,double spin){
-  const double L[3]={-0.55,0.45,0.70},tilt=22*DEG;const double ext=b==SATURN?r*RING_OUT/BD[b].Req:r;
+static void disc2Dl(int b,double cx,double cy,double r,double spin,const double*L,int rings){
+  const double tilt=22*DEG;const double ext=rings?r*RING_OUT/BD[b].Req:r;
   const int x0=(int)floor(cx-ext),x1=(int)ceil(cx+ext),y0=(int)floor(cy-ext),y1=(int)ceil(cy+ext);
   for(int y=maxd(0,y0);y<=y1&&y<CH;y++)for(int x=maxd(0,x0);x<=x1&&x<CW;x++){
     const double nx=(x+0.5-cx)/r,ny=-(y+0.5-cy)/r,q=nx*nx+ny*ny;double col[3];int have=0;double zp=-1e9;
@@ -1731,14 +1880,15 @@ static void disc2D(int b,double cx,double cy,double r,double spin){
       /* body frame: spin axis tipped toward the viewer by tilt */
       const double by=ny*cos(tilt)+nz*sin(tilt),bz=-ny*sin(tilt)+nz*cos(tilt);
       const double lat=asin(clampd(by,-1,1)),lon=atan2(nx,bz)+spin;double c[3],sp;mapSample(b,lat,remainder(lon,TAU),c,&sp);
-      double k;if(b==SUN)k=0.5+0.6*sqrt(nz);else k=maxd(0,nx*L[0]+ny*L[1]+nz*L[2])*1.12+0.05;
+      double k;if(b==SUN)k=0.5+0.6*sqrt(nz);else k=maxd(0,nx*L[0]+ny*L[1]+nz*L[2])*1.12+0.07;
       for(int i=0;i<3;i++)col[i]=c[i]*k;have=1;}
-    if(b==SATURN){ /* ring plane through the centre, tipped toward us by tilt: ny*cos(t) + z*sin(t) = 0 */
+    if(rings){ /* ring plane through the centre, tipped toward us by tilt: ny*cos(t) + z*sin(t) = 0 */
       const double z=-ny*cos(tilt)/sin(tilt),rr=hyp3(nx,ny,z)*BD[b].Req;double rc[3];const double al=ringAt(rr,rc);
       if(al>0&&(!have||z>zp)){double bg[3];if(have)memcpy(bg,col,sizeof bg);else{const uint32_t p=fb[(size_t)y*CW+x];set3(bg,(p>>16)&255,(p>>8)&255,p&255);}
         for(int i=0;i<3;i++)col[i]=bg[i]*(1-al)+rc[i]*0.95*al;have=1;}}
     if(have)fb[(size_t)y*CW+x]=PACK(clampd(col[0],0,255),clampd(col[1],0,255),clampd(col[2],0,255));}
 }
+static void disc2D(int b,double cx,double cy,double r,double spin){const double L[3]={-0.55,0.45,0.70};disc2Dl(b,cx,cy,r,spin,L,b==SATURN);}
 static void drawLineup(void){
   for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const uint32_t p=fb[i];fb[i]=((p>>3)&0x1f1f1f);} /* dim the sky */
   const double k=0.075*CW/BD[JUPITER].Req,cy=CH*0.5,sunR=BD[SUN].Req*k;
@@ -1754,64 +1904,140 @@ static void drawLineup(void){
     x+=ext+space;}
   txt("Sun",CW*0.06,cy-CH*0.3,0xffffd27a,16*UI,AL_CENTER);{char s[96],c[64];commas(2*BD[SUN].Req,c,sizeof c);snprintf(s,sizeof s,"%s km",c);txt(s,CW*0.06,cy-CH*0.3+15*UI,0xc0d8e0ea,11*UI,AL_CENTER);}
 }
+static int tourTagged(int b){if(!touring||curView()->ov!=O_LINES)return 0;for(int i=0;i<5&&TOUR[tStop].lines[i]>=0;i++)if(TOUR[tStop].lines[i]==b)return 1;return 0;}
+static int tourShowsISS(void){return touring&&curView()->ov==O_ISS;}
 static const char*nm(int b){return b==SUN?"The Sun":b==MOON?"The Moon":BD[b].name;}
-static void tourOverlay(char lines[][160],int*nl){
+static void tourOverlay(char lines[][200],int*nl){
   const TStop*S=&TOUR[tStop];const TView*v=curView();char a[96],b[96];*nl=0;
   const uint32_t bc=0xb8ffe14a;
   switch(v->ov){
   case O_ACROSS:{const int A=v->ovA,s=v->ovS;const double R=v->rings?RING_OUT:BD[A].Req;double p0[3],p1[3];
     for(int k=0;k<3;k++){p0[k]=REL[A][k]-CR[k]*R;p1[k]=REL[A][k]+CR[k]*R;}
-    beads(p0,p1,s,bc);const double nAcross=2*R/(2*BD[s].Req),vol=pow(BD[A].Req/BD[s].Req,2)*BD[A].Rpol/BD[s].Rpol;
-    snprintf(a,sizeof a,"%.1f %s across",nAcross,BD[s].name);measureLine(p0,p1,0xffffe14a,NULL,NULL);
-    if(v->rings){commas(2*RING_OUT,b,sizeof b);snprintf(lines[(*nl)++],160,"Saturn's main rings are %s km across: %.1f Earths side by side.",b,nAcross);
-      snprintf(lines[(*nl)++],160,"Yet most of the ring sheet is only about 10 to 100 metres thick.");}
-    else{commas(2*BD[A].Req,b,sizeof b);snprintf(lines[(*nl)++],160,"%s is %s km wide at the equator: %.1f %ss side by side.",nm(A),b,nAcross,BD[s].name);
-      if(vol>1.5){commas(vol,b,sizeof b);snprintf(lines[(*nl)++],160,"By volume about %s %ss would fit inside.",b,BD[s].name);}
+    measureLine(p0,p1,0xffffe14a,NULL,NULL);beads(p0,p1,s,bc,NULL);const double nAcross=2*R/(2*BD[s].Req),vol=pow(BD[A].Req/BD[s].Req,2)*BD[A].Rpol/BD[s].Rpol;
+    if(v->rings){commas(2*RING_OUT,b,sizeof b);snprintf(lines[(*nl)++],200,"Saturn's main rings are %s km across: %.1f Earths side by side.",b,nAcross);
+      snprintf(lines[(*nl)++],200,"Yet most of the ring sheet is only about 10 to 100 metres thick.");}
+    else{commas(2*BD[A].Req,b,sizeof b);snprintf(lines[(*nl)++],200,"%s is %s km wide at the equator: %.1f %ss side by side.",nm(A),b,nAcross,BD[s].name);
+      if(vol>1.5){commas(vol,b,sizeof b);snprintf(lines[(*nl)++],200,"By volume about %s %ss would fit inside.",b,BD[s].name);}
       if(A==SUN&&s==EARTH){fmtAngle(2*asin(BD[SUN].Req/len3((double[]){REL[EARTH][0]-REL[SUN][0],REL[EARTH][1]-REL[SUN][1],REL[EARTH][2]-REL[SUN][2]})),b,sizeof b);
-        snprintf(lines[(*nl)++],160,"From Earth it looks %s wide, about the same as the Moon.",b);}
-      if(A==SATURN){snprintf(lines[(*nl)++],160,"Saturn spins so fast it is %.0f%% wider at the equator than pole to pole.",(BD[SATURN].Req/BD[SATURN].Rpol-1)*100);}}
+        snprintf(lines[(*nl)++],200,"From Earth it looks %s wide, about the same as the Moon.",b);}
+      if(A==SATURN){snprintf(lines[(*nl)++],200,"Saturn spins so fast it is %.0f%% wider at the equator than pole to pole.",(BD[SATURN].Req/BD[SATURN].Rpol-1)*100);}}
     break;}
   case O_BETWEEN:{const int A=v->ovA,B=v->ovB,s=v->ovS;double d[3],p0[3],p1[3];sub3(REL[B],REL[A],d);const double L=len3(d);
     for(int k=0;k<3;k++){p0[k]=REL[A][k]+d[k]/L*BD[A].Req;p1[k]=REL[B][k]-d[k]/L*BD[B].Req;}
-    const int n=v->kind==V_CHASE?(int)floor(hyp3(p1[0]-p0[0],p1[1]-p0[1],p1[2]-p0[2])/(2*BD[s].Req)):beads(p0,p1,s,bc);const double cc=L/(2*BD[s].Req);
-    commas(L,a,sizeof a);char l1[128],l2[128];snprintf(l1,sizeof l1,"%s km",a);snprintf(l2,sizeof l2,"%.1f %s diameters",cc,BD[s].name);
-    measureLine(REL[A],REL[B],0xffffe14a,l1,l2);
-    snprintf(lines[(*nl)++],160,"%s to %s: %s km centre to centre = %.1f %s diameters.",nm(A),B==MOON?"the Moon":B==SUN?"the Sun":BD[B].name,a,cc,BD[s].name);
-    snprintf(lines[(*nl)++],160,"%d %ss fit in the gap between them.",n,BD[s].name);
+    const int o=s==A?B:A;const double gap=hyp3(p1[0]-p0[0],p1[1]-p0[1],p1[2]-p0[2]);
+    measureLine(REL[A],REL[B],0xffffe14a,NULL,NULL);
+    const int n=v->kind==V_CHASE?(int)floor(gap/(2*BD[s].Req)):beads(p0,p1,s,bc,NULL);
+    int no=(int)floor(gap/(2*BD[o].Req));
+    if(v->kind!=V_CHASE&&no<=3000){double sd[3];cross3(d,CF,sd);if(len3(sd)<1e-9)memcpy(sd,CU,sizeof sd);norm3(sd);if(dot3(sd,CU)>0)for(int k=0;k<3;k++)sd[k]=-sd[k];
+      for(int k=0;k<3;k++)sd[k]*=(BD[s].Req+BD[o].Req)*1.25;no=beads(p0,p1,o,0xb8a0d8ff,sd);}
+    const double cc=L/(2*BD[s].Req),co=L/(2*BD[o].Req);
+    commas(L,a,sizeof a);char l1[128],l2[128],co_s[64];commas(co,co_s,sizeof co_s);snprintf(l1,sizeof l1,"%s km",a);
+    snprintf(l2,sizeof l2,"%.1f %s or %s %s diameters",cc,BD[s].name,co<100?(snprintf(co_s,sizeof co_s,"%.1f",co),co_s):co_s,BD[o].name);
+    {double m[3],X,Y,K;for(int k=0;k<3;k++)m[k]=(REL[A][k]+REL[B][k])/2;if(v->kind!=V_CHASE&&scr2(m,&X,&Y,&K))lineLabelPad=mind(BD[s].Req*K,60*UI);}
+    lineLabelsOnly=1;measureLine(REL[A],REL[B],0xffffe14a,l1,l2);lineLabelsOnly=0;lineLabelPad=0;
+    snprintf(lines[(*nl)++],200,"%s to %s: %s km centre to centre = %.1f %s diameters = %s %s diameters.",nm(A),B==MOON?"the Moon":B==SUN?"the Sun":BD[B].name,a,cc,BD[s].name,co_s,BD[o].name);
+    {char nos[64];commas(no,nos,sizeof nos);snprintf(lines[(*nl)++],200,"%d %ss, or %s %ss, would fill the gap between them.",n,BD[s].name,nos,BD[o].name);}
     fmtDur(L/CLIGHT,b,sizeof b);
-    if(A==SUN&&B==EARTH){snprintf(lines[(*nl)++],160,"That is %.4f AU; sunlight takes %s, and it is %.0f Earth diameters.",L/AU,b,L/(2*BD[EARTH].Req));}
-    else{double rv[3];sub3(BVEL[B],BVEL[A],rv);snprintf(lines[(*nl)++],160,"Light crosses it in %s. %s moves along at %.2f km/s.",b,nm(B),len3(rv));}
+    if(A==SUN&&B==EARTH){snprintf(lines[(*nl)++],200,"That is %.4f AU, and sunlight takes %s to cross it.",L/AU,b);}
+    else{double rv[3];sub3(BVEL[B],BVEL[A],rv);snprintf(lines[(*nl)++],200,"Light crosses it in %s. %s moves along at %.2f km/s.",b,nm(B),len3(rv));}
     break;}
   case O_LINES:{const int A=v->ovA;int any=0;
     for(int i=0;i<5&&S->lines[i]>=0;i++){const int B=S->lines[i];double d[3];sub3(REL[B],REL[A],d);const double L=len3(d);char l1[128],l2[128];
       const uint32_t col=(BCOL[B]&0xffffff)|0xe0000000u;
-      if(A==SUN){fmtDur(L/CLIGHT,b,sizeof b);snprintf(l1,sizeof l1,"%.2f AU",L/AU);snprintf(l2,sizeof l2,"light %s",b);}
-      else{snprintf(l1,sizeof l1,"%.1f %s diameters",L/(2*BD[A].Req),BD[A].name);fmtShortDist(L,b,sizeof b);snprintf(l2,sizeof l2,"%s",b);}
-      lineLabelAt=0.72;measureLine(REL[A],REL[B],col,l1,l2);lineLabelAt=0.5;any=1;}
+      char cb[64];commas(L/(2*BD[B].Req),cb,sizeof cb);
+      if(A==SUN){fmtDur(L/CLIGHT,b,sizeof b);snprintf(l1,sizeof l1,"%.2f AU, light %s",L/AU,b);snprintf(l2,sizeof l2,"%.0f Sun or %s %s diameters",L/(2*BD[A].Req),cb,BD[B].name);}
+      else{fmtShortDist(L,b,sizeof b);snprintf(l1,sizeof l1,"%.1f %s or %s %s diameters",L/(2*BD[A].Req),BD[A].name,cb,BD[B].name);snprintf(l2,sizeof l2,"%s",b);}
+      measureLine(REL[A],REL[B],col,NULL,NULL);any=1;
+      double X,Y;if(scr2(REL[B],&X,&Y,NULL)){const double r=rpxOf[B]*CW/W;if(r<=40*UI){const double lx=X+maxd(r,9*UI)+4*UI,ly=Y-2*UI;
+        txt(l1,lx,ly+14*UI,col|0xff000000u,11*UI,AL_LEFT);txt(l2,lx,ly+27*UI,(col&0xffffff)|0xb0000000u,10*UI,AL_LEFT);}}}
     (void)any;
-    if(A==SUN&&S->lines[0]==MERCURY){snprintf(lines[(*nl)++],160,"1 AU is Earth's average distance from the Sun: 149,597,871 km.");
-      snprintf(lines[(*nl)++],160,"Sunlight reaches Mercury in about 3 minutes and Mars in about 13.");}
-    else if(A==SUN){snprintf(lines[(*nl)++],160,"Jupiter is about 5 AU out and Saturn about 9.5: past Mars the gaps get huge.");
-      snprintf(lines[(*nl)++],160,"Light from the Sun needs well over an hour to reach Saturn.");}
-    else{snprintf(lines[(*nl)++],160,"Io, Europa and Ganymede are locked in a 1:2:4 rhythm of orbits.");
-      double d[3];sub3(REL[CALLISTO],REL[JUPITER],d);snprintf(lines[(*nl)++],160,"Callisto circles %.1f Jupiter diameters out; Ganymede is bigger than Mercury.",len3(d)/(2*BD[JUPITER].Req));}
+    if(A==SUN&&S->lines[0]==MERCURY){snprintf(lines[(*nl)++],200,"1 AU is Earth's average distance from the Sun: 149,597,871 km.");
+      snprintf(lines[(*nl)++],200,"Sunlight reaches Mercury in about 3 minutes and Mars in about 13.");}
+    else if(A==SUN){snprintf(lines[(*nl)++],200,"Jupiter is about 5 AU out and Saturn about 9.5: past Mars the gaps get huge.");
+      snprintf(lines[(*nl)++],200,"Light from the Sun needs well over an hour to reach Saturn.");}
+    else{snprintf(lines[(*nl)++],200,"Io, Europa and Ganymede are locked in a 1:2:4 rhythm of orbits.");
+      double d[3];sub3(REL[CALLISTO],REL[JUPITER],d);snprintf(lines[(*nl)++],200,"Callisto circles %.1f Jupiter diameters out; Ganymede is bigger than Mercury.",len3(d)/(2*BD[JUPITER].Req));}
+    break;}
+  case O_ISS:{if(!issOK){snprintf(lines[(*nl)++],200,"No ISS orbit for this date.");break;}
+    double P[3],X[3],Y[3],Z[3];issRel(P);issAxes(X,Y,Z);const double alt=issAlt(),De=2*BD[EARTH].Req,sp=len3(issV),rl=len3(issP),
+      sma=1/(2/rl-sp*sp/GM[EARTH]),per=TAU*sqrt(sma*sma*sma/GM[EARTH]);double em[3];sub3(REL[MOON],REL[EARTH],em);
+    if(v->kind==V_ISSNEAR){double p0[3],p1[3];for(int k=0;k<3;k++){p0[k]=P[k]-Y[k]*0.0545+Z[k]*0.012;p1[k]=P[k]+Y[k]*0.0545+Z[k]*0.012;}
+      measureLine(p0,p1,0xffffe14a,"109 m","about a football field");
+      snprintf(lines[(*nl)++],200,"The ISS is 109 m across, about a football field, and weighs about 420 tonnes.");
+      snprintf(lines[(*nl)++],200,"It flies %.0f km up at %.2f km/s, round Earth every %.0f minutes, %.1f times a day.",alt,sp,per/60,86400/per);
+      snprintf(lines[(*nl)++],200,"Earth is %s ISS lengths across.",(commas(De/0.109,a,sizeof a),a));}
+    else{double s0[3],up[3];memcpy(up,issP,sizeof up);norm3(up);for(int k=0;k<3;k++)s0[k]=P[k]-up[k]*alt;
+      snprintf(a,sizeof a,"%.0f km up",alt);snprintf(b,sizeof b,"%.3f Earth diameters",alt/De);
+      char rr[64],r2[64];commas(rl-alt,r2,sizeof r2);snprintf(rr,sizeof rr,"%s km to the centre",r2);
+      measureLine(REL[EARTH],s0,0x90c8d0dc,rr,NULL);measureLine(s0,P,0xffffe14a,a,b);
+      snprintf(r2,sizeof r2,"ISS  %.2f km/s",sp);{double X,Y;if(scr2(P,&X,&Y,NULL))txt(r2,X,Y-14*UI,0xfff4f0e8,12*UI,AL_CENTER);}
+      snprintf(lines[(*nl)++],200,"From above, its orbit hugs Earth: %.0f km up is 1/%.0f of Earth's diameter.",alt,De/alt);
+      snprintf(lines[(*nl)++],200,"On a 30 cm globe the ISS would fly %.1f cm above the surface.",30*alt/De);
+      snprintf(lines[(*nl)++],200,"The Moon is %.0f times farther away than the ISS is high.",(len3(em)-BD[EARTH].Req)/alt);}
     break;}
   case O_LINEUP:drawLineup();
-    snprintf(lines[(*nl)++],160,"Sizes to scale. The Sun is 109 Earths wide, 9.7 Jupiters wide.");
-    snprintf(lines[(*nl)++],160,"Ceres, the biggest thing in the asteroid belt, is about a quarter of the Moon's width.");break;
+    snprintf(lines[(*nl)++],200,"Sizes to scale. The Sun is 109 Earths wide, 9.7 Jupiters wide.");
+    snprintf(lines[(*nl)++],200,"Ceres, the biggest thing in the asteroid belt, is about a quarter of the Moon's width.");break;
   }
 }
 static void drawTourHUD(void){
-  char lines[6][160];int nl=0;tourOverlay(lines,&nl);
+  char lines[6][200];int nl=0;tourOverlay(lines,&nl);
   const TStop*S=&TOUR[tStop];const double lh=19*UI,bw=mind(CW*0.9,900*UI),bh=(nl+2)*lh+26*UI,bx=(CW-bw)/2,by=CH-bh-16*UI;
   {const double p[8]={bx,by,bx+bw,by,bx+bw,by+bh,bx,by+bh};fillPoly(p,4,0xa0000000u);}
   double y=by+24*UI;txt(S->title,CW/2,y,0xffffe14a,20*UI,AL_CENTER);y+=lh*1.25;
   for(int i=0;i<nl;i++){txt(lines[i],CW/2,y,0xffd8e0ea,14*UI,AL_CENTER);y+=lh;}
-  static const char*VN[]={"face on","from above, following","from above","edge on","riding along"};
+  static const char*VN[]={"face on","from above, following","from above","edge on","riding along","flying alongside","from above"};
   char s[200];snprintf(s,sizeof s,"TOUR %d/%d   view %d/%d: %s   %s   V view   LEFT/RIGHT stop   SPACE %s   P leave",tStop+1,NSTOPS,tView+1,S->nv,VN[curView()->kind],
     tHold?"[HELD]":"",tHold?"go on":"hold");
   txt(s,CW/2,by+bh-8*UI,0xa0c8d0dc,11*UI,AL_CENTER);
 }
+/* ---- the ISS, drawn as a little flat-shaded model over the frame ---- */
+static int issHidden(const double*P){ /* behind Earth, seen from the camera? */
+  const double*E=REL[EARTH],dd=dot3(P,P);if(dd<=0)return 0;const double t=clampd(dot3(E,P)/dd,0,1);double c[3];for(int k=0;k<3;k++)c[k]=P[k]*t-E[k];return len3(c)<BD[EARTH].Rpol;}
+typedef struct{double p[4][3],n[3],z;double c[3];int two;}IQuad;
+static IQuad iq[64];static int niq;
+static void iqAdd(const double*P,const double*X,const double*Y,const double*Z,const double q[4][3],const double*nl,double r,double g,double b,int two){
+  if(niq>=64)return;IQuad*o=&iq[niq++];double cz[3]={0,0,0};
+  for(int i=0;i<4;i++){for(int k=0;k<3;k++){o->p[i][k]=P[k]+(q[i][0]*X[k]+q[i][1]*Y[k]+q[i][2]*Z[k])*1e-3;cz[k]+=o->p[i][k]/4;}}
+  for(int k=0;k<3;k++)o->n[k]=nl[0]*X[k]+nl[1]*Y[k]+nl[2]*Z[k];o->z=len3(cz);set3(o->c,r,g,b);o->two=two;
+  if(!two&&dot3(o->n,cz)>0)niq--;} /* faces away */
+static void iqBox(const double*P,const double*X,const double*Y,const double*Z,double cx,double cy,double cz,double hx,double hy,double hz,double r,double g,double b){
+  for(int a=0;a<3;a++)for(int sg=-1;sg<=1;sg+=2){double q[4][3],n[3]={0,0,0};n[a]=sg;const int u=(a+1)%3,v=(a+2)%3;const double h[3]={hx,hy,hz},c[3]={cx,cy,cz};
+    static const int UV[4][2]={{-1,-1},{1,-1},{1,1},{-1,1}};
+    for(int i=0;i<4;i++){q[i][a]=c[a]+sg*h[a];q[i][u]=c[u]+UV[i][0]*h[u];q[i][v]=c[v]+UV[i][1]*h[v];}
+    iqAdd(P,X,Y,Z,q,n,r,g,b,0);}}
+static int iqCmp(const void*a,const void*b){const double d=((const IQuad*)b)->z-((const IQuad*)a)->z;return d>0?1:d<0?-1:0;}
+static void drawISS(void){
+  if(!issOK)return;double P[3];issRel(P);const double d=len3(P);if(issHidden(P))return;
+  double X0,Y0,K;if(!scr2(P,&X0,&Y0,&K))return;const double sv=sunVisible(P,-1,-2),size=0.109*K;
+  if(X0<-size||Y0<-size||X0>CW+size||Y0>CH+size)return;
+  if(size<2.5){ /* a moving star: about magnitude -4 from the ground when it is in sunlight */
+    if(sv<0.05||d>60000)return;const double a=clampd(sv*(1.15-d/60000),0,1),q=1.1;
+    fillPoly((double[]){X0-q,Y0-q,X0+q,Y0-q,X0+q,Y0+q,X0-q,Y0+q},4,((uint32_t)(a*255)<<24)|0xfff4e8);return;}
+  double X[3],Y[3],Z[3],L[3];issAxes(X,Y,Z);sub3(REL[SUN],P,L);norm3(L);
+  const double sl[3]={dot3(L,X),dot3(L,Y),dot3(L,Z)};double w[3]={-sl[2],0,sl[0]},wn[3]={sl[0],0,sl[2]};
+  if(len3(w)<1e-6)set3(w,1,0,0);norm3(w);if(len3(wn)<1e-6)set3(wn,0,0,1);norm3(wn); /* arrays turn on the truss to face the Sun */
+  niq=0;
+  iqBox(P,X,Y,Z,0,0,0,1.6,54.5,1.6,170,170,176);                 /* integrated truss */
+  iqBox(P,X,Y,Z,3,0,4.6,15,2.2,2.2,226,226,220);                 /* US lab, nodes */
+  iqBox(P,X,Y,Z,-25,0,4.6,13,2.0,2.0,214,212,200);               /* Russian segment */
+  iqBox(P,X,Y,Z,16,-2,4.6,2.2,11,2.2,222,222,216);               /* Columbus and Kibo */
+  for(int sg=-1;sg<=1;sg+=2){ /* radiators */
+    const double q[4][3]={{0,sg*13,3},{0,sg*23,3},{0,sg*23,24},{0,sg*13,24}},n[3]={1,0,0};iqAdd(P,X,Y,Z,q,n,232,232,236,1);}
+  for(int sg=-1;sg<=1;sg+=2){ /* Zvezda's own small arrays */
+    const double q[4][3]={{-36,sg*2,4.6},{-40,sg*2,4.6},{-40,sg*16,4.6},{-36,sg*16,4.6}},n[3]={0,0,1};iqAdd(P,X,Y,Z,q,n,150,110,70,1);}
+  static const double YC[4]={-50,-35,35,50};
+  for(int i=0;i<4;i++)for(int sg=-1;sg<=1;sg+=2){double q[4][3];const double r0=2.5*sg,r1=37.5*sg,y0=YC[i]-5.8,y1=YC[i]+5.8;
+    double a[3]={w[0]*r0,y0,w[2]*r0},b[3]={w[0]*r1,y0,w[2]*r1};
+    for(int k=0;k<3;k++){q[0][k]=a[k];q[1][k]=b[k];q[2][k]=b[k];q[3][k]=a[k];}q[2][1]=y1;q[3][1]=y1;
+    iqAdd(P,X,Y,Z,q,wn,200,138,66,1);}
+  qsort(iq,niq,sizeof iq[0],iqCmp);
+  for(int i=0;i<niq;i++){const IQuad*o=&iq[i];double pts[8];int ok=1;
+    for(int j=0;j<4&&ok;j++)ok=scr2(o->p[j],&pts[j*2],&pts[j*2+1],NULL);if(!ok)continue;
+    const double lam=o->two?fabs(dot3(o->n,L)):maxd(0,dot3(o->n,L)),k=0.12+0.95*lam*sv;
+    fillPoly(pts,4,PACK(clampd(o->c[0]*k,0,255),clampd(o->c[1]*k,0,255),clampd(o->c[2]*k,0,255))|0xff000000u);}
+}
+static void rideStart(void);
 static int ctrlDown=0,shiftDown=0;
 static void keyEvent(xcb_keysym_t ks,int down,int rep){
   int k=-1;
@@ -1835,7 +2061,8 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case XK_Tab:cycleTarget(shiftDown?-1:1);break;case XK_ISO_Left_Tab:cycleTarget(-1);break;
     case 'g':case XK_Return:case XK_KP_Enter:if(!rep)startGo();break;
     case 'c':if(!rep)faceTarget=1;break;
-    case 't':if(!rep){if(camFrame!=SUN)setFrame(SUN);else setFrame(target);}break;
+    case 't':if(!rep){issRide=0;if(camFrame!=SUN)setFrame(SUN);else setFrame(target);}break;
+    case 'i':if(!rep){if(issRide)issRide=0;else rideStart();}break;
     case 'l':if(!rep){lightLock=!lightLock;if(!lightLock)cruising=0;}break;
     case 'z':setZoom(zoom*1.5);break;case 'x':setZoom(zoom/1.5);break;
     case '=':case '+':case XK_KP_Add:speedK=mind(speedK*1.5,1e4);break;case '-':case XK_KP_Subtract:speedK=maxd(speedK/1.5,1e-4);break;
@@ -1937,8 +2164,20 @@ static int initX(void){
  *  LOOP
  * ===================================================================== */
 static double nowS(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec*1e-9;}
+/* riding with the ISS: the camera keeps its place and heading in the station's own frame */
+static double rideL[3],rideF[3],rideU[3];
+static void toISS(const double*w,double*o){double X[3],Y[3],Z[3];issAxes(X,Y,Z);o[0]=dot3(w,X);o[1]=dot3(w,Y);o[2]=dot3(w,Z);}
+static void fromISS(const double*l,double*o){double X[3],Y[3],Z[3];issAxes(X,Y,Z);for(int k=0;k<3;k++)o[k]=l[0]*X[k]+l[1]*Y[k]+l[2]*Z[k];}
+static void rideSave(void){double r[3];sub3(camOff,issP,r);toISS(r,rideL);toISS(CF,rideF);toISS(CU,rideU);}
+static void rideApply(void){double r[3];fromISS(rideL,r);for(int k=0;k<3;k++)camOff[k]=issP[k]+r[k];fromISS(rideF,CF);fromISS(rideU,CU);orthoCam();}
+static void rideStart(void){
+  if(!issOK)return;setFrame(EARTH);double X[3],Y[3],Z[3],P[3],L[3];issAxes(X,Y,Z);issRel(P);sub3(REL[SUN],P,L);norm3(L);
+  const double sg=dot3(L,Y)<0?-1:1;double dw[3];for(int k=0;k<3;k++)dw[k]=-0.62*X[k]+0.62*sg*Y[k]-0.48*Z[k];norm3(dw);
+  for(int k=0;k<3;k++){camOff[k]=issP[k]+dw[k]*0.19;CF[k]=-dw[k]+Z[k]*0.22;CU[k]=-Z[k];}orthoCam();set3(vel,0,0,0);
+  jumping=cruising=0;faceTarget=0;issRide=1;target=EARTH;placeCamera();rideSave();}
 static void update(double dt){
-  advanceTime(dt);worldAt(simT);placeCamera();
+  if(issRide){if(jumping||cruising||camFrame!=EARTH||!issOK||touring)issRide=0;else rideSave();}
+  advanceTime(dt);worldAt(simT);issAt(simT);if(issRide)rideApply();placeCamera();
   if(!jumping&&!cruising){const double a=dt*1.3/sqrt(zoom);double u[3],r[3],f[3];memcpy(u,CU,sizeof u);memcpy(r,CR,sizeof r);memcpy(f,CF,sizeof f);
     if(K[KLEFT]||K[KRIGHT])turnCam(u,(K[KLEFT]-K[KRIGHT])*a);
     if(K[KUP]||K[KDOWN])turnCam(r,(K[KUP]-K[KDOWN])*a);
@@ -1949,19 +2188,20 @@ static void update(double dt){
 }
 static void usage(void){
   puts("usage: solarsystem [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800|960|1280] [--renderer 1-2]\n"
-       "                   [--date \"YYYY-MM-DD HH:MM\" (UTC)] [--go BODY] [--tour [STOP[.VIEW]]] [--fps N (0 = uncapped)] [--shot FILE.ppm [--wait SECONDS]]");
+       "                   [--date \"YYYY-MM-DD HH:MM\" (UTC)] [--go BODY|ISS] [--tour [STOP[.VIEW]]] [--fps N (0 = uncapped)] [--shot FILE.ppm [--wait SECONDS]]");
 }
 static int bodyByName(const char*n){for(int b=0;b<NB;b++)if(shown(b)&&!strcasecmp(n,BD[b].name))return b;return -1;}
 static void savePPM(const char*fn){FILE*f=fopen(fn,"wb");if(!f)return;fprintf(f,"P6\n%d %d\n255\n",CW,CH);
   for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const uint32_t p=fb[i];const unsigned char c[3]={(unsigned char)(p>>16),(unsigned char)(p>>8),(unsigned char)p};fwrite(c,1,3,f);}fclose(f);}
 int main(int argc,char**argv){
-  const char*shot=NULL;int go=-1,tourAt=-1,tourViewAt=0;double startT=1e300,shotWait=0;
+  const char*shot=NULL;int goISS=0,go=-1,tourAt=-1,tourViewAt=0;double startT=1e300,shotWait=0;
   for(int i=1;i<argc;i++){
     if(!strcmp(argv[i],"--fullscreen")||!strcmp(argv[i],"-f"))wantFullscreen=1;
     else if(!strcmp(argv[i],"--size")&&i+1<argc){int w,h;if(sscanf(argv[++i],"%dx%d",&w,&h)==2&&w>=160&&h>=120){CW=w;CH=h;}}
     else if(!strcmp(argv[i],"--res")&&i+1<argc){const int v=atoi(argv[++i]);for(int k=0;k<(int)(sizeof RES/sizeof RES[0]);k++)if(RES[k]==v)resIdx=k;}
     else if(!strcmp(argv[i],"--renderer")&&i+1<argc){MODE=clampi(atoi(argv[++i])-1,0,NMODES-1);}
     else if(!strcmp(argv[i],"--fps")&&i+1<argc){fpsCap=atof(argv[++i]);}
+    else if(!strcmp(argv[i],"--go")&&i+1<argc&&!strcasecmp(argv[i+1],"ISS")){i++;goISS=1;go=EARTH;}
     else if(!strcmp(argv[i],"--go")&&i+1<argc){go=bodyByName(argv[++i]);if(go<0){fprintf(stderr,"solarsystem: no body called %s\n",argv[i]);return 2;}}
     else if(!strcmp(argv[i],"--shot")&&i+1<argc){shot=argv[++i];}
     else if(!strcmp(argv[i],"--wait")&&i+1<argc){shotWait=atof(argv[++i]);}
@@ -1986,11 +2226,12 @@ int main(int argc,char**argv){
   fontInit();
   if(!initX())return 1;
   /* start parked at Earth (or --go), sunlit side, looking at it */
-  worldAt(simT);target=go>=0?go:EARTH;camFrame=target;set3(camOff,0,0,0);placeCamera();
+  worldAt(simT);issAt(simT);target=go>=0?go:EARTH;camFrame=target;set3(camOff,0,0,0);placeCamera();
   {double o[3];set3(camOff,1,0,0);placeCamera();set3(camOff,0,0,0);placeCamera();
    double s[3];sub3(REL[SUN],REL[target],s);norm3(s);for(int k=0;k<3;k++)camOff[k]=-s[k]*1000; /* seed a direction, then park */
    placeCamera();parkOffset(target,o);memcpy(camOff,o,sizeof o);placeCamera();
    memcpy(CF,REL[target],sizeof CF);norm3(CF);set3(CU,0,0,1);orthoCam();}
+  if(goISS)rideStart();
   if(tourAt>=0){tourStart(tourAt);tourGoto(tourAt,tourViewAt);if(shot)tHold=1;}
   double last=nowS(),fpsAcc=0,next=last,t0=last;int fpsN=0,frame=0;
   while(running){
@@ -2001,7 +2242,7 @@ int main(int argc,char**argv){
     renderScene();
     waitShm();
     for(int y=0;y<CH;y++){const uint32_t*src=pix+(size_t)upY[y]*W;uint32_t*dst=fb+(size_t)y*CW;for(int x=0;x<CW;x++)dst[x]=src[upX[x]];}
-    drawHUD();
+    drawISS();drawHUD();
     if(shot&&++frame>=3&&nowS()-t0>=shotWait){savePPM(shot);break;}
     present();
     if(fpsCap>0){next+=1.0/fpsCap;const double now=nowS();if(next<now-0.1)next=now;
