@@ -23,6 +23,8 @@
  * steppe, with fruit trees, berry bushes, vegetable beds, bees, hens, a cat, wells
  * and samovars, and off-duty soldiers gardening. F or click picks, waters, talks,
  * sits; R eats from your basket; gardeners trade honey for what they ask for.
+ * Herds roam the fields: mammoths (ride one), cows (milk), sheep (shear), llamas,
+ * emus (they follow you for sunflower seeds), dogs, cats and flocks of songbirds.
  *
  * Getting droned is not the end: you wake up as a racer deep inside Ceres and have
  * 66 seconds to fly the lava tubes out before the core blows (A/D or arrows steer,
@@ -552,7 +554,7 @@ static uint8_t ctype[N*N],ctype0[N*N],covered[N*N];
 typedef struct{float*P,*UV,*C,*Lt,*J;uint8_t*T,*E,*D;int n,tree;double cx,cy,cz,r;}Static;
 static Static*statics=NULL;static int nStatics=0,capStatics=0;
 static Static*PSTv=NULL;static int nPST=0,capPST=0;   /* PEACE mode: dachas and gardens */
-static int peace=0,pSit=0;
+static int peace=0,pSit=0,pRide=-1;   /* pRide: the mammoth you're on */
 typedef struct{double x,z,r,y0,y1;}Canopy;
 static Canopy canopies[1024];static int nCanopies=0;
 typedef struct{char n[40];double x,z;}Poi;
@@ -986,6 +988,7 @@ static void togglePeace(void);
 static void updatePeace(double dt);
 static void drawPeace(void);
 static void peaceReset(void);
+static void rideUpdate(double dt);
 
 enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_SPACE,KC_COUNT};
 static int K[KC_COUNT];
@@ -1071,6 +1074,7 @@ static void updateConceal(void){
 }
 static void updatePlayer(double dt){
   if(!PL.alive)return;
+  if(pRide>=0){rideUpdate(dt);return;}
   if(pSit){if(K[KC_W]||K[KC_A]||K[KC_S]||K[KC_D]||K[KC_UP]||K[KC_DOWN]||PL.jumpBuf>0){pSit=0;PL.crouch=0;PL.jumpBuf=0;}
     else{PL.vx=PL.vz=0;PL.ch+=(1-PL.ch)*mind(1,dt*10);PL.bobAmt=0;return;}}
   PL.yaw+=(((K[KC_RIGHT]||K[KC_E])?1:0)-((K[KC_LEFT]||K[KC_Q])?1:0))*2.2*dt;
@@ -2629,7 +2633,7 @@ static void buildEscapeMeshes(void){
  *  first use with its own seed), so the war world is untouched.
  * ===================================================================== */
 enum{IT_APPLE,IT_PEAR,IT_CHERRY,IT_PLUM,IT_APRICOT,IT_RASPB,IT_CURRANT,IT_GOOSEB,IT_STRAWB,IT_TOMATO,IT_CUKE,IT_CABBAGE,IT_CARROT,IT_BEET,
-  IT_POTATO,IT_PUMPKIN,IT_PEPPER,IT_CORN,IT_MELON,IT_SEEDS,IT_HONEY,IT_EGG,IT_COUNT};
+  IT_POTATO,IT_PUMPKIN,IT_PEPPER,IT_CORN,IT_MELON,IT_SEEDS,IT_HONEY,IT_EGG,IT_MILK,IT_WOOL,IT_COUNT};
 typedef struct{const char*one,*many,*dish;double c[3],g[3],sz,ay;int food;}ItemDef;
 static const ItemDef ITM[IT_COUNT]={
   {"APPLE","APPLES","a charlotka",{0.86,0.16,0.10},{0.55,0.75,0.25},0.085,1,8},
@@ -2654,6 +2658,8 @@ static const ItemDef ITM[IT_COUNT]={
   {"SUNFLOWER","SUNFLOWERS","seeds for the winter",{0.98,0.78,0.10},{0.50,0.70,0.20},0.3,1,4},
   {"HONEY JAR","HONEY JARS","medivnyk",{0.95,0.66,0.12},{0.95,0.66,0.12},0.08,1,12},
   {"EGG","EGGS","syrnyky",{0.96,0.92,0.82},{0.96,0.92,0.82},0.04,1.3,6},
+  {"JUG OF MILK","JUGS OF MILK","syrnyky",{0.97,0.97,0.95},{0.97,0.97,0.95},0.08,1.4,10},
+  {"BAG OF WOOL","BAGS OF WOOL","warm socks",{0.92,0.9,0.82},{0.92,0.9,0.82},0.1,1,0},
 };
 enum{PK_TREE,PK_BUSH,PK_BED,PK_HIVE,PK_COOP,PK_WELL,PK_TABLE,PK_BENCH,PK_CAT,PK_SWING};
 #define PSLOT 18
@@ -2963,6 +2969,7 @@ static int plotOK(double x,double z,double hx,double hz){
   double lo=1e9,hi=-1e9;for(double dz=-hz;dz<=hz;dz+=2)for(double dx=-hx;dx<=hx;dx+=2){const double h=terrainH(x+dx,z+dz);lo=mind(lo,h);hi=maxd(hi,h);}
   return hi-lo<1.8;
 }
+static void critterSpawn(void);
 static void peaceBuild(void){
   if(peaceBuilt){return;}peaceBuilt=1;
   const uint32_t saved=rngState;rngSeed(19910824);
@@ -3006,6 +3013,7 @@ static void peaceBuild(void){
       pStatic(&mb,0,0,0,0);} /* peaceSettle() seats these on the ground */
     const int ng=1+(int)(RNG()<0.6);for(int i=0;i<ng;i++)pGardener(rr(-2,3),rr(-3,2));
   }
+  critterSpawn();
   rngState=saved;
 }
 /* the plot-wide weed batch is placed at the plot centre's height: re-seat each triangle on the terrain */
@@ -3034,6 +3042,259 @@ static int basketTotal(void){int n=0;for(int i=0;i<IT_COUNT;i++)n+=basket[i];ret
 static void sndPluck(void){sndNoise(0,0.05,FT_BP,1900,3,0.12,0,0);sndTone(0,0.07,OSC_SINE,820,520,0.07,0,0);}
 static void sndChirp(double pan){const double f=rnd(2600,4200);const int n=2+(int)(frand()*3);for(int i=0;i<n;i++)sndTone(i*0.11,0.07,OSC_SINE,f,f*rnd(1.1,1.4),0.025,pan,0);}
 static void sndPour(void){sndNoise(0,0.7,FT_BP,2200,0.8,0.08,0,3200);}
+/* ---- animals (PEACE): mammoths, cows, sheep, llamas, emus, dogs, cats and songbirds ----
+ * Each one has a home and a roam radius, wanders between open spots (no
+ * trenches, wrecks, houses, tree lines or water), grazes or pecks when it
+ * stops, makes its noise now and then, and reacts to you. */
+enum{SP_MAMMOTH,SP_COW,SP_SHEEP,SP_LLAMA,SP_EMU,SP_DOG,SP_CAT,SP_BIRD,SP_COUNT};
+typedef struct{const char*n;double walk,run,fleeD,roam,rad,s0,s1;}SpDef;
+static const SpDef SPD[SP_COUNT]={
+  {"MAMMOTH",1.0,2.4,0,26,1.6,10,22},{"COW",0.7,2.2,0,14,0.7,8,18},{"SHEEP",0.8,3.2,2.6,12,0.45,4,11},{"LLAMA",1.0,3.0,0,14,0.5,10,22},
+  {"EMU",1.6,7.5,0,22,0.4,8,16},{"DOG",1.7,5.5,0,10,0.35,7,15},{"CAT",0.6,3.5,0,7,0.25,14,30},{"SONGBIRD",0.6,6.5,4.5,20,0.08,2,6}};
+typedef struct{int sp,col,st;double x,y,z,yaw,tx,tz,ty,t,walk,flee,head,hx,hz,cd,follow,snd,sc,shorn,wag,ph;}Critter;
+#define MAXC 220
+static Critter crit[MAXC];static int nCrit=0,pTgtC=-1;
+static int critOpen(double x,double z,double pad,int big){
+  if(x<2||z<2||x>WORLD-2||z>WORLD-2){return 0;}const int c=cellAt(x,z);if(c<0||ctype[c]==T_TRENCH||(big&&ctype[c]==T_FOREST))return 0;
+  if(waterLevelAt(x,z)>terrainH(x,z)-0.3)return 0;
+  const IList*l=colsNear(x,z);for(int i=0;i<l->n;i++)if(insideCol(&cols[l->v[i]],x,z,pad))return 0;return 1;}
+static int critPath(double x0,double z0,double x1,double z1,double pad,int big){for(int k=1;k<=4;k++){const double f=k/4.0;if(!critOpen(lerp(x0,x1,f),lerp(z0,z1,f),pad,big))return 0;}return 1;}
+static int critBig(const Critter*c){return c->sp<=SP_EMU;}
+static Critter*addCrit(int sp,double x,double z,int col){if(nCrit>=MAXC)return NULL;Critter*c=&crit[nCrit++];memset(c,0,sizeof*c);
+  c->sp=sp;c->col=col;c->x=c->tx=c->hx=x;c->z=c->tz=c->hz=z;c->y=terrainH(x,z);c->yaw=RNG()*TAU;c->sc=rr(0.92,1.08);c->t=RNG()*5;c->snd=rr(SPD[sp].s0,SPD[sp].s1);c->ph=RNG()*TAU;return c;}
+static int farFromPlots(double x,double z,double m){for(int i=0;i<nPlots;i++)if(hyp2(x-plots[i].x,z-plots[i].z)<11+m)return 0;return 1;}
+static int findOpen(double*x,double*z,double pad,double m){
+  for(int k=0;k<600;k++){const double px=rr(12,WORLD-12),pz=rr(12,WORLD-12);if(!farFromPlots(px,pz,m))continue;int ok=1;
+    for(int j=0;j<9&&ok;j++){const double a=j*TAU/8,r=j?6:0;ok=critOpen(px+sin(a)*r,pz+cos(a)*r,pad,1);}
+    if(ok){*x=px;*z=pz;return 1;}}
+  return 0;}
+static void herd(int sp,int groups,int n0,int n1,double pad,double m,int ncol){
+  for(int g=0;g<groups;g++){double x,z;if(!findOpen(&x,&z,pad,m))continue;const int n=n0+(int)floor(RNG()*(n1-n0+1));
+    for(int i=0;i<n;i++){double px=x+rr(-4,4),pz=z+rr(-4,4);if(!critOpen(px,pz,pad,1)){px=x;pz=z;}
+      Critter*c=addCrit(sp,px,pz,(int)floor(RNG()*ncol));if(!c)continue;c->hx=x;c->hz=z;if(i==n-1&&n>2&&sp!=SP_EMU)c->sc*=0.58; /* a calf / lamb / cria */}}}
+static void critterSpawn(void){
+  nCrit=0;
+  herd(SP_MAMMOTH,2,3,4,2.2,14,3);herd(SP_COW,4,2,3,1.0,3,3);herd(SP_SHEEP,3,5,8,0.6,3,1);herd(SP_LLAMA,2,2,3,0.7,4,3);herd(SP_EMU,2,3,4,0.6,6,1);
+  for(int i=0;i<nCrit;i++)if(crit[i].sp==SP_SHEEP&&RNG()<0.12)crit[i].col=1; /* the black sheep */
+  for(int pi=0;pi<nPlots;pi++){plotFrame(pi);
+    for(int k=0;k<20;k++){double x,z;lw(rr(-6,6),rr(-5,5),&x,&z);if(critOpen(x,z,0.4,0)){Critter*c=addCrit(SP_DOG,x,z,(int)floor(RNG()*4));if(c){c->hx=plots[pi].x;c->hz=plots[pi].z;}break;}}
+    if(pi%2)for(int k=0;k<20;k++){double x,z;lw(rr(-6,6),rr(-5,5),&x,&z);if(critOpen(x,z,0.3,0)){Critter*c=addCrit(SP_CAT,x,z,(int)floor(RNG()*4));if(c){c->hx=plots[pi].x;c->hz=plots[pi].z;}break;}}
+    /* a flock of songbirds around every dacha */
+    const int nb=4+(int)floor(RNG()*4),kind=(int)floor(RNG()*5);
+    for(int i=0;i<nb;i++){double x,z;lw(rr(-9,9),rr(-12,-7),&x,&z);Critter*c=addCrit(SP_BIRD,x,z,RNG()<0.75?kind:(int)floor(RNG()*5));if(c){c->hx=plots[pi].x;c->hz=plots[pi].z;}}}
+  for(int g=0;g<6;g++){double x,z;if(!findOpen(&x,&z,0.3,0))continue;const int nb=3+(int)floor(RNG()*4),kind=(int)floor(RNG()*5);for(int i=0;i<nb;i++)addCrit(SP_BIRD,x+rr(-3,3),z+rr(-3,3),kind);}
+}
+/* ---- behaviour ---- */
+static void critTarget(Critter*c){const SpDef*s=&SPD[c->sp];const int big=critBig(c);
+  for(int k=0;k<8;k++){const double a=frand()*TAU,r=sqrt(frand())*s->roam,tx=c->hx+sin(a)*r,tz=c->hz+cos(a)*r;
+    if(critOpen(tx,tz,s->rad*c->sc,big)&&critPath(c->x,c->z,tx,tz,s->rad*c->sc*0.6,big)){c->tx=tx;c->tz=tz;return;}}
+  c->tx=c->x;c->tz=c->z;}
+static void critFlee(Critter*c,double fx,double fz,double dist){const double ax=c->x-fx,az=c->z-fz;double l=hyp2(ax,az);if(l<0.01){l=1;}
+  const double tx=c->x+ax/l*dist,tz=c->z+az/l*dist;if(critOpen(tx,tz,SPD[c->sp].rad,critBig(c))){c->tx=tx;c->tz=tz;}c->flee=1.6;}
+static void critSound(const Critter*c,double d){
+  const double g=clampd(1-d/55,0,1),pan=panOf(c->x,c->z),k=c->sc<0.8?1.35:1;if(g<=0)return;
+  switch(c->sp){
+    case SP_MAMMOTH:sndTone(0,1.1,OSC_SAW,250*k,430*k,0.06*g,pan,1);sndTone(0.05,1.0,OSC_SAW,320*k,540*k,0.045*g,pan,1);sndNoise(0,1.0,FT_BP,700,2,0.05*g,pan,1300);break;
+    case SP_COW:sndTone(0,1.3,OSC_SAW,140*k,104*k,0.07*g,pan,1);break;
+    case SP_SHEEP:sndTone(0,0.5,OSC_SAW,380*k,330*k,0.04*g,pan,1);sndTone(0.12,0.4,OSC_SAW,384*k,336*k,0.03*g,pan,0);break;
+    case SP_LLAMA:sndTone(0,0.8,OSC_SINE,320*k,290*k,0.05*g,pan,1);break;
+    case SP_EMU:for(int i=0;i<4;i++)sndTone(i*0.18,0.15,OSC_SINE,78,62,0.12*g,pan,0);break;
+    case SP_DOG:for(int i=0;i<2;i++){sndNoise(i*0.22,0.1,FT_BP,950,2,0.07*g,pan,0);sndTone(i*0.22,0.12,OSC_SAW,540,360,0.05*g,pan,0);}break;
+    case SP_CAT:sndTone(0,0.25,OSC_SINE,650,900,0.03*g,pan,1);sndTone(0.25,0.35,OSC_SINE,900,600,0.03*g,pan,0);break;
+    default:if(d<25)sndChirp(pan);break;}}
+static void birdTakeOff(Critter*c,double fx,double fz){
+  c->st=1;double l=hyp2(c->x-fx,c->z-fz);if(l<0.01)l=1;
+  /* land somewhere else near home: the ground, or the top of a fruit tree */
+  const double a=frand()*TAU,r=rnd(4,SPD[SP_BIRD].roam);c->tx=c->hx+sin(a)*r;c->tz=c->hz+cos(a)*r;c->ty=0;
+  if(frand()<0.5)for(int i=0;i<nPth;i++){const PThing*t=&pth[(i*7+(int)(frand()*nPth))%nPth];if(t->k==PK_TREE&&hyp2(t->x-c->hx,t->z-c->hz)<25){c->tx=t->x;c->tz=t->z;
+      double top=0;for(int s=0;s<t->ns;s++)top=maxd(top,t->sp[s][1]);c->ty=top+0.25;break;}}
+  c->tx=clampd(c->tx,3,WORLD-3);c->tz=clampd(c->tz,3,WORLD-3);c->flee=0.5;}
+static void birdUpdate(Critter*c,double dt,double pd){
+  if(c->st==0){
+    c->y=terrainH(c->x,c->z)+c->ty;c->head=maxd(0,sin(peaceT*9+c->ph))*(c->ty>0?0:1);
+    if(c->t<=0){if(c->ty==0){const double a=frand()*TAU;c->x+=sin(a)*0.25;c->z+=cos(a)*0.25;c->yaw=a;}c->t=rnd(0.3,1.8);}
+    int scare=pd<SPD[SP_BIRD].fleeD+(hyp2(PL.vx,PL.vz)>5?3:0);
+    for(int i=0;i<nCrit&&!scare;i++){const Critter*o=&crit[i];if((o->sp==SP_DOG||o->sp==SP_CAT)&&hyp2(o->x-c->x,o->z-c->z)<2)scare=1;}
+    if(scare)birdTakeOff(c,PL.x,PL.z);else if(frand()<dt*0.03)birdTakeOff(c,c->x,c->z);
+    return;}
+  /* flying: cruise high, glide down to the landing spot */
+  const double dx=c->tx-c->x,dz=c->tz-c->z,d=hyp2(dx,dz),gy=terrainH(c->tx,c->tz)+c->ty,cruise=maxd(terrainH(c->x,c->z)+5,gy+2);
+  const double wantY=d<4?gy:cruise;c->yaw=atan2(dx,dz);
+  if(d>0.08){const double v=mind(d,6.5*dt*(d<4?0.6:1));c->x+=dx/d*v;c->z+=dz/d*v;}
+  c->y+=clampd(wantY-c->y,-4*dt,3.5*dt);c->walk+=dt*(d<4?14:26);
+  if(d<0.1&&fabs(c->y-gy)<0.08){c->st=0;c->t=rnd(0.5,2);c->y=gy;}}
+static void critUpdate(double dt){
+  for(int i=0;i<nCrit;i++){Critter*c=&crit[i];const SpDef*s=&SPD[c->sp];
+    c->t-=dt;c->flee=maxd(0,c->flee-dt);c->cd=maxd(0,c->cd-dt);c->wag=maxd(0,c->wag-dt);c->follow=maxd(0,c->follow-dt);c->shorn=maxd(0,c->shorn-dt);
+    const double pd=hyp2(PL.x-c->x,PL.z-c->z);
+    c->snd-=dt;if(c->snd<=0){c->snd=rnd(s->s0,s->s1);if(pd<55&&(c->sp!=SP_BIRD||c->st==0))critSound(c,pd);}
+    if(c->sp==SP_BIRD){birdUpdate(c,dt,pd);continue;}
+    if(i==pRide){c->y=terrainH(c->x,c->z);continue;}
+    double spd=s->walk;int loose=0;
+    if(s->fleeD>0&&pd<s->fleeD&&c->flee<=0)critFlee(c,PL.x,PL.z,6);
+    if(c->sp==SP_EMU&&c->follow<=0){if(hyp2(PL.vx,PL.vz)>6&&pd<6&&c->flee<=0)critFlee(c,PL.x,PL.z,12);
+      else if(pd<12&&pd>3&&c->flee<=0&&frand()<dt*0.4){const double a=atan2(c->x-PL.x,c->z-PL.z);c->tx=PL.x+sin(a)*2.2;c->tz=PL.z+cos(a)*2.2;c->t=4;}}
+    if((c->sp==SP_DOG||c->sp==SP_EMU)&&c->follow>0){const double bx=PL.x-sin(PL.yaw+0.7)*1.6,bz=PL.z-cos(PL.yaw+0.7)*1.6;
+      if(hyp2(bx-c->x,bz-c->z)>1.2){c->tx=bx;c->tz=bz;}spd=pd>4?s->run:s->walk*1.6;loose=1;}
+    else if(c->sp==SP_DOG&&pd<7&&pd>1.6&&c->cd<=0&&frand()<dt*0.5){const double a=atan2(c->x-PL.x,c->z-PL.z);c->tx=PL.x+sin(a)*1.3;c->tz=PL.z+cos(a)*1.3;c->wag=4;c->cd=12;spd=s->run;}
+    if(c->flee>0)spd=s->run;
+    const double dx=c->tx-c->x,dz=c->tz-c->z,d=hyp2(dx,dz);
+    if(d>0.15){const double want=atan2(dx,dz),turn=wrapA(want-c->yaw);c->yaw+=turn*mind(1,dt*(c->sp==SP_MAMMOTH?1.4:4.5));
+      const double v=spd*clampd(cos(turn),0.15,1)*(c->sc<0.8&&c->sp!=SP_DOG?1.15:1),nx=c->x+sin(c->yaw)*v*dt,nz=c->z+cos(c->yaw)*v*dt;
+      if(loose||critOpen(nx,nz,s->rad*c->sc*0.5,critBig(c))){c->x=nx;c->z=nz;}else critTarget(c);
+      c->walk+=dt*v*(c->sp==SP_MAMMOTH?1.3:c->sp==SP_EMU?2.6:3.4)/maxd(0.45,c->sc);c->head=maxd(0,c->head-dt*2);}
+    else{c->head=mind(1,c->head+dt*1.2);if(c->t<=0){critTarget(c);c->t=rnd(3,11);}}
+    c->y=terrainH(c->x,c->z);
+    if(s->rad>=0.45){const double rr2=s->rad*c->sc+0.32;if(pd<rr2&&pd>0.001&&pRide<0){PL.x=c->x+(PL.x-c->x)/pd*rr2;PL.z=c->z+(PL.z-c->z)/pd*rr2;}}
+  }
+}
+/* ---- riding a mammoth ---- */
+static void rideUpdate(double dt){
+  Critter*c=&crit[pRide];
+  const double turn=((K[KC_D]||K[KC_RIGHT])?1:0)-((K[KC_A]||K[KC_LEFT])?1:0),go=((K[KC_W]||K[KC_UP])?1:0)-((K[KC_S]||K[KC_DOWN])?0.5:0);
+  c->yaw+=turn*0.8*dt;PL.yaw+=turn*0.8*dt;
+  const double sp=go*((K[KC_LSHIFT]||K[KC_RSHIFT])?2.6:1.2),nx=c->x+sin(c->yaw)*sp*dt,nz=c->z+cos(c->yaw)*sp*dt;
+  if(critOpen(nx,nz,1.0,0)){c->x=nx;c->z=nz;}
+  c->walk+=dt*fabs(sp)*1.3;c->tx=c->x;c->tz=c->z;c->hx=c->x;c->hz=c->z;c->t=6;c->head=0;
+  const double bob=fabs(sin(c->walk))*0.08*mind(1,fabs(sp));
+  PL.x=c->x-sin(c->yaw)*0.3*c->sc;PL.z=c->z-cos(c->yaw)*0.3*c->sc;PL.y=terrainH(c->x,c->z)+3.45*c->sc+bob;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.crouch=1;PL.ch=1;
+}
+static void critDismount(void){Critter*c=&crit[pRide];pRide=-1;PL.crouch=0;
+  for(int k=0;k<8;k++){const double a=c->yaw+M_PI/2+k*M_PI/4,x=c->x+sin(a)*2.6*c->sc,z=c->z+cos(a)*2.6*c->sc;if(critOpen(x,z,0.4,0)||k==7){PL.x=x;PL.z=z;break;}}
+  PL.y=groundAt(PL.x,PL.z,1e9);PL.grounded=1;toast("YOU SLIDE DOWN THE MAMMOTH",0xffe8e4d2,1.4);}
+static void critUse(int i){
+  Critter*c=&crit[i];const double pan=panOf(c->x,c->z);
+  switch(c->sp){
+    case SP_MAMMOTH:if(c->sc>0.8){pRide=i;pSit=0;score+=10;critSound(c,0);toast("YOU CLIMB ONTO THE MAMMOTH",0xff7dff8a,2.4);toast("W/S walk \xc2\xb7 A/D turn \xc2\xb7 SHIFT hurry \xc2\xb7 F get off",0xffe8e4d2,3.5);}
+      else{score+=5;critSound(c,0);toast("THE MAMMOTH CALF WRAPS ITS TRUNK AROUND YOUR ARM",0xffffd27a,2);}break;
+    case SP_COW:if(c->cd<=0&&c->sc>0.8){c->cd=60;basket[IT_MILK]++;pHarv++;score+=10;sndPour();toast("+1 JUG OF MILK",0xfff4f4ee,1.6);}
+      else{score+=3;critSound(c,0);toast("THE COW CHEWS AND CONSIDERS YOU",0xffe8e4d2,1.6);}break;
+    case SP_SHEEP:if(c->shorn<=0&&c->sc>0.8){c->shorn=150;basket[IT_WOOL]++;pHarv++;score+=10;sndNoise(0,0.6,FT_HP,3000,1,0.08,pan,0);critSound(c,0);toast("+1 BAG OF WOOL \xc2\xb7 THE SHEEP LOOKS SURPRISED",0xfff4ecd2,2);}
+      else{score+=3;critSound(c,0);toast("THE SHEEP LEANS INTO YOU",0xffe8e4d2,1.4);}break;
+    case SP_LLAMA:score+=5;if(frand()<0.25){PL.hurt=mind(1,PL.hurt+0.25);sndNoise(0,0.15,FT_BP,1800,1,0.12,pan,0);toast("THE LLAMA SPAT ON YOU",0xffffc040,1.8);}
+      else{critSound(c,0);toast("THE LLAMA HUMS AT YOU",0xffffd27a,1.6);}break;
+    case SP_EMU:if(basket[IT_SEEDS]>0){basket[IT_SEEDS]--;c->follow=45;score+=10;critSound(c,0);toast("THE EMU LOVES SUNFLOWER SEEDS. IT FOLLOWS YOU NOW.",0xff7dff8a,2.4);}
+      else{score+=3;toast("THE EMU STARES INTO YOUR SOUL \xc2\xb7 (IT WANTS SUNFLOWER SEEDS)",0xffe8e4d2,2.2);}break;
+    case SP_DOG:c->follow=120;c->wag=5;score+=5;critSound(c,0);toast(c->col==1?"GOOD BOY. HE FOLLOWS YOU NOW.":"GOOD DOG. IT FOLLOWS YOU NOW.",0xff7dff8a,2);break;
+    case SP_CAT:score+=5;c->wag=3;sndNoise(0,1.4,FT_LP,110,3,0.22,0,0);c->tx=c->x;c->tz=c->z;c->t=6;toast(c->col==2?"THE CAT ALLOWS IT":"THE CAT PURRS",0xffffd27a,1.4);break;
+    default:break;}
+}
+static void critPrompt(const Critter*c){
+  switch(c->sp){
+    case SP_MAMMOTH:snprintf(pPrompt,sizeof pPrompt,c->sc>0.8?"*F* ride the mammoth":"*F* pat the mammoth calf");break;
+    case SP_COW:snprintf(pPrompt,sizeof pPrompt,c->cd<=0&&c->sc>0.8?"*F* milk the cow":"*F* pat the cow");break;
+    case SP_SHEEP:snprintf(pPrompt,sizeof pPrompt,c->shorn<=0&&c->sc>0.8?"*F* shear the sheep":"*F* pat the sheep");break;
+    case SP_LLAMA:snprintf(pPrompt,sizeof pPrompt,"*F* pet the llama");break;
+    case SP_EMU:snprintf(pPrompt,sizeof pPrompt,basket[IT_SEEDS]>0?"*F* feed the emu a sunflower":"*F* pat the emu");break;
+    case SP_DOG:snprintf(pPrompt,sizeof pPrompt,c->follow>0?"*F* pet the dog \xc2\xb7 it's with you":"*F* pet the dog");break;
+    case SP_CAT:snprintf(pPrompt,sizeof pPrompt,"*F* pet the cat");break;
+    default:break;}}
+/* ---- drawing: blocky bodies like the gardeners, legs swinging in diagonal pairs ---- */
+static void legs4(M34 b,double hx,double hy,double fz,double bz,double len,double w,double ph,double amp,int tex,const double*col){
+  for(int k=0;k<4;k++){const double x=(k&1)?hx:-hx,z=k<2?fz:bz,a=sin(ph+((k==0||k==3)?0:M_PI))*amp;
+    const M34 l=mMul(b,mC(2,mT(x,hy,z),mRX(a)));part3(l,0,-len/2,0,w,len,w,tex,col);}}
+static void drawMammoth(const Critter*c){
+  static const double FUR[3][3]={{0.46,0.3,0.18},{0.54,0.38,0.22},{0.34,0.24,0.17}},IV[3]={0.96,0.92,0.8};
+  const double*f=FUR[c->col%3];const double dk[3]={f[0]*0.72,f[1]*0.72,f[2]*0.72},sw=sin(peaceT*1.2+c->ph)*0.22,mv=c->head<0.5?1:0;
+  const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));
+  legs4(root,0.62,1.95,1.0,-1.0,1.95,0.6,c->walk,0.32*mv,TX_FLAT,dk);
+  part3(root,0,2.45,0,1.9,1.6,3.0,TX_FLAT,f);part3(root,0,3.2,0.5,1.45,0.55,1.5,TX_FLAT,f);part3(root,0,2.95,-0.9,1.6,0.75,1.3,TX_FLAT,f);
+  part3(root,0,1.55,0,2.0,0.35,2.9,TX_FLAT,dk);part3(root,0,1.85,1.2,1.6,0.6,0.5,TX_FLAT,dk);
+  const M34 tail=mMul(root,mC(2,mT(0,2.6,-1.5),mRX(0.3+sin(peaceT*2+c->ph)*0.2)));part3(tail,0,-0.35,-0.05,0.12,0.7,0.12,TX_FLAT,dk);
+  const M34 head=mMul(root,mC(2,mT(0,2.95,1.6),mRX(c->head*0.35)));
+  part3(head,0,0,0.25,1.1,1.25,0.8,TX_FLAT,f);part3(head,0,0.7,0.1,0.8,0.4,0.6,TX_FLAT,f);
+  for(int s=-1;s<=1;s+=2)part3(head,s*0.6,0.1,0.05,0.12,0.5,0.4,TX_FLAT,dk);
+  const M34 t1=mMul(head,mC(2,mT(0,-0.35,0.62),mRX(-0.25-sw*0.4)));part3(t1,0,-0.42,0,0.34,0.85,0.34,TX_FLAT,f);
+  const M34 t2=mMul(t1,mC(2,mT(0,-0.82,0),mRX(0.15+sw*0.6+c->head*0.3)));part3(t2,0,-0.36,0,0.27,0.72,0.27,TX_FLAT,f);
+  const M34 t3=mMul(t2,mC(2,mT(0,-0.7,0),mRX(0.55+sw)));part3(t3,0,-0.22,0,0.2,0.45,0.2,TX_FLAT,dk);
+  for(int s=-1;s<=1;s+=2){const M34 s1=mMul(head,mC(3,mT(s*0.33,-0.45,0.55),mRY(s*0.3),mRX(-1.0)));part3(s1,0,-0.45,0,0.13,0.9,0.13,TX_FLAT,IV);
+    const M34 s2=mMul(s1,mC(2,mT(0,-0.88,0),mRX(-0.8)));part3(s2,0,-0.4,0,0.11,0.8,0.11,TX_FLAT,IV);
+    const M34 s3=mMul(s2,mC(2,mT(0,-0.78,0),mRX(-0.9)));part3(s3,0,-0.25,0,0.09,0.5,0.09,TX_FLAT,IV);}
+}
+static void drawCow(const Critter*c){
+  static const double BASE[3][3]={{0.95,0.94,0.9},{0.55,0.36,0.2},{0.95,0.92,0.88}},PATCH[3][3]={{0.12,0.11,0.11},{0.48,0.3,0.17},{0.62,0.26,0.16}},PK[3]={0.92,0.62,0.62},HN[3]={0.92,0.88,0.76};
+  const double*b=BASE[c->col%3],*p=PATCH[c->col%3];const double mv=c->head<0.5?1:0;
+  const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));
+  legs4(root,0.26,0.86,0.62,-0.62,0.86,0.17,c->walk,0.42*mv,TX_FLAT,b);
+  part3(root,0,1.12,0,0.76,0.66,1.62,TX_FLAT,b);part3(root,0.02,1.18,0.3,0.79,0.42,0.48,TX_FLAT,p);part3(root,-0.02,1.06,-0.42,0.79,0.38,0.42,TX_FLAT,p);
+  part3(root,0,0.74,-0.42,0.3,0.14,0.3,TX_FLAT,PK);
+  const M34 tail=mMul(root,mC(2,mT(0,1.38,-0.8),mRZ(sin(peaceT*2.4+c->ph)*0.35)));part3(tail,0,-0.4,-0.02,0.05,0.8,0.05,TX_FLAT,b);
+  const M34 head=mMul(root,mC(2,mT(0,1.28,0.8),mRX(c->head*1.05)));
+  part3(head,0,-0.05,0.28,0.36,0.42,0.55,TX_FLAT,b);part3(head,0,-0.2,0.58,0.32,0.2,0.12,TX_FLAT,PK);
+  for(int s=-1;s<=1;s+=2){part3(head,s*0.2,0.2,0.18,0.06,0.16,0.06,TX_FLAT,HN);part3(head,s*0.26,0.06,0.18,0.18,0.06,0.1,TX_FLAT,p);}
+}
+static void drawSheep(const Critter*c){
+  static const double WOOL[2][3]={{0.95,0.93,0.86},{0.22,0.2,0.2}},SKIN[3]={0.78,0.7,0.68},FACE[2][3]={{0.2,0.18,0.17},{0.12,0.11,0.11}};
+  const double*w=WOOL[c->col&1],*fc=FACE[c->col&1];const double mv=c->head<0.5?1:0,sh=c->shorn>0?0.62:1;
+  const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));
+  legs4(root,0.14,0.52,0.28,-0.28,0.52,0.08,c->walk,0.5*mv,TX_FLAT,fc);
+  drawMeshO(&M_ICO,mMul(root,mC(2,mT(0,0.78,0),mS(0.42*sh,0.36*sh,0.58*sh))),DO(.tint=c->shorn>0?SKIN:w));
+  if(c->shorn<=0)drawMeshO(&M_ICO,mMul(root,mC(2,mT(0,0.98,0.05),mS(0.3,0.2,0.4))),DO(.tint=w));
+  const M34 head=mMul(root,mC(2,mT(0,0.92,0.5),mRX(c->head*1.0)));part3(head,0,-0.05,0.12,0.18,0.22,0.3,TX_FLAT,fc);
+  if(c->shorn<=0)part3(head,0,0.08,0.02,0.22,0.1,0.2,TX_FLAT,w);
+  for(int s=-1;s<=1;s+=2)part3(head,s*0.13,0.02,0.04,0.14,0.05,0.07,TX_FLAT,fc);
+}
+static void drawLlama(const Critter*c){
+  static const double FUR[3][3]={{0.95,0.93,0.88},{0.55,0.38,0.24},{0.84,0.68,0.46}},BL[3][3]={{0.85,0.18,0.22},{0.2,0.5,0.8},{0.95,0.7,0.1}};
+  const double*f=FUR[c->col%3];const double mv=c->head<0.5?1:0;
+  const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));
+  legs4(root,0.17,0.98,0.4,-0.4,0.98,0.12,c->walk,0.38*mv,TX_FLAT,f);
+  part3(root,0,1.18,0,0.46,0.46,1.02,TX_FLAT,f);if(c->sc>0.8)part3(root,0,1.42,-0.05,0.48,0.05,0.55,TX_FLAT,BL[(c->col+(int)(c->ph*3))%3]);
+  part3(root,0,1.32,-0.52,0.12,0.2,0.12,TX_FLAT,f);
+  const M34 neck=mMul(root,mC(2,mT(0,1.3,0.45),mRX(-0.12+c->head*1.25)));part3(neck,0,0.38,0,0.2,0.76,0.22,TX_FLAT,f);
+  part3(neck,0,0.82,0.12,0.22,0.22,0.4,TX_FLAT,f);for(int s=-1;s<=1;s+=2)part3(neck,s*0.07,1.02,0.04,0.05,0.22,0.05,TX_FLAT,f);
+}
+static void drawEmu(const Critter*c){
+  static const double BODY[3]={0.38,0.32,0.27},NECK[3]={0.4,0.46,0.56},LEG[3]={0.45,0.42,0.38},BK[3]={0.2,0.18,0.16};
+  const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));const double mv=c->head<0.5?1:0;
+  for(int s=-1;s<=1;s+=2){const double a=sin(c->walk+(s>0?0:M_PI))*0.7*mv;const M34 hip=mMul(root,mC(2,mT(s*0.1,0.98,0),mRX(a)));part3(hip,0,-0.48,0,0.07,0.96,0.07,TX_FLAT,LEG);part3(hip,0,-0.96,0.06,0.12,0.04,0.18,TX_FLAT,LEG);}
+  drawMeshO(&M_ICO,mMul(root,mC(2,mT(0,1.15,0),mS(0.33,0.3,0.46))),DO(.tint=BODY));
+  const M34 neck=mMul(root,mC(2,mT(0,1.3,0.32),mRX(-0.25+c->head*1.7)));part3(neck,0,0.32,0,0.08,0.66,0.08,TX_FLAT,NECK);
+  part3(neck,0,0.68,0.04,0.11,0.1,0.15,TX_FLAT,NECK);part3(neck,0,0.66,0.15,0.05,0.04,0.08,TX_FLAT,BK);
+}
+static void drawDog(const Critter*c){
+  static const double FUR[4][3]={{0.86,0.64,0.32},{0.15,0.13,0.12},{0.9,0.88,0.84},{0.45,0.3,0.18}},NOSE[3]={0.06,0.05,0.05};
+  const double*f=FUR[c->col&3];const double dk[3]={f[0]*0.7,f[1]*0.7,f[2]*0.7};const int moving=hyp2(c->tx-c->x,c->tz-c->z)>0.15;
+  const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));
+  legs4(root,0.1,0.33,0.22,-0.22,0.33,0.08,c->walk,moving?0.6:0,TX_FLAT,f);
+  part3(root,0,0.46,0,0.26,0.26,0.62,TX_FLAT,f);
+  const M34 head=mMul(root,mC(2,mT(0,0.6,0.36),mRX(moving?0:-0.15)));part3(head,0,0.03,0.02,0.22,0.22,0.22,TX_FLAT,f);part3(head,0,-0.02,0.17,0.12,0.1,0.14,TX_FLAT,f);
+  part3(head,0,0.0,0.25,0.05,0.04,0.03,TX_FLAT,NOSE);for(int s=-1;s<=1;s+=2)part3(head,s*0.12,0.06,-0.02,0.04,0.15,0.08,TX_FLAT,dk);
+  const M34 tail=mMul(root,mC(3,mT(0,0.55,-0.3),mRY(sin(peaceT*(c->wag>0||c->follow>0?20:4)+c->ph)*0.6),mRX(-0.7)));part3(tail,0,0.12,0,0.05,0.25,0.05,TX_FLAT,f);
+}
+static void drawWalkCat(const Critter*c){
+  static const double FUR[4][3]={{0.95,0.6,0.25},{0.45,0.45,0.48},{0.12,0.1,0.1},{0.95,0.94,0.9}};const double*f=FUR[c->col&3];
+  const int moving=hyp2(c->tx-c->x,c->tz-c->z)>0.15;const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));
+  legs4(root,0.06,0.16,0.13,-0.13,0.16,0.05,c->walk,moving?0.6:0,TX_FLAT,f);
+  part3(root,0,0.23,0,0.17,0.17,0.38,TX_FLAT,f);const M34 hd=mMul(root,mT(0,0.33,0.22));part3(hd,0,0,0,0.16,0.14,0.13,TX_FLAT,f);
+  part3(hd,-0.05,0.09,0,0.04,0.06,0.03,TX_FLAT,f);part3(hd,0.05,0.09,0,0.04,0.06,0.03,TX_FLAT,f);
+  const M34 tl=mMul(root,mC(2,mT(0,0.28,-0.18),mRX(-0.9+sin(peaceT*2+c->ph)*0.2)));part3(tl,0,0.17,0,0.04,0.34,0.04,TX_FLAT,f);
+}
+static void drawBird(const Critter*c){
+  static const double BODY[5][3]={{0.98,0.84,0.12},{0.5,0.38,0.26},{0.25,0.5,0.86},{1.0,0.72,0.08},{0.56,0.46,0.36}},
+    WING[5][3]={{0.12,0.12,0.12},{0.42,0.32,0.22},{0.2,0.32,0.6},{0.1,0.1,0.1},{0.42,0.34,0.26}},
+    BREAST[5][3]={{0.98,0.88,0.3},{0.95,0.42,0.12},{0.98,0.88,0.25},{1.0,0.76,0.12},{0.76,0.7,0.6}},BEAK[3]={0.95,0.6,0.2};
+  const int k=c->col%5;const M34 root=mC(2,mT(c->x,c->y,c->z),mRY(c->yaw));
+  drawMeshO(&M_ICO,mMul(root,mC(2,mT(0,0.06,0),mS(0.045,0.042,0.07))),DO(.tint=BODY[k]));
+  drawMeshO(&M_OCTA,mMul(root,mC(2,mT(0,0.05,0.03),mS(0.038,0.035,0.04))),DO(.tint=BREAST[k]));
+  const M34 hd=mMul(root,mC(2,mT(0,0.1,0.055),mRX(c->head*0.8)));drawMeshO(&M_ICO,mMul(hd,mS(0.03,0.03,0.03)),DO(.tint=BODY[k]));
+  drawMeshO(&M_OCTA,mMul(hd,mC(2,mT(0,-0.005,0.035),mS(0.01,0.01,0.02))),DO(.tint=BEAK));
+  part3(root,0,0.07,-0.08,0.02,0.01,0.06,TX_FLAT,WING[k]);
+  const double fl=c->st?0.25+sin(c->walk)*0.9:0.05;
+  for(int s=-1;s<=1;s+=2){const M34 w=mMul(root,mC(2,mT(s*0.03,0.075,-0.005),mRZ(s*fl)));part3(w,s*0.045,0,0,0.09,0.008,0.055,TX_FLAT,WING[k]);}
+}
+static void drawCritters(void){
+  for(int i=0;i<nCrit;i++){const Critter*c=&crit[i];const double d=hyp2(c->x-CX,c->z-CZ);
+    switch(c->sp){
+      case SP_MAMMOTH:if(d<80){setWire(220,170,110);drawMammoth(c);}break;
+      case SP_COW:if(d<60){setWire(255,255,255);drawCow(c);}break;
+      case SP_SHEEP:if(d<55){setWire(240,240,220);drawSheep(c);}break;
+      case SP_LLAMA:if(d<55){setWire(255,220,170);drawLlama(c);}break;
+      case SP_EMU:if(d<55){setWire(170,190,220);drawEmu(c);}break;
+      case SP_DOG:if(d<45){setWire(255,200,120);drawDog(c);}break;
+      case SP_CAT:if(d<35){setWire(255,200,120);drawWalkCat(c);}break;
+      default:if(d<(c->st?45:28)){setWire(255,255,120);drawBird(c);}break;}}
+}
 static void gWant(Gard*g){
   /* ask for something this plot or a neighbour grows */
   int cand[32],nc=0;for(int i=0;i<nPth&&nc<32;i++){const PThing*t=&pth[i];if((t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED||t->k==PK_HIVE||t->k==PK_COOP)&&hyp2(t->x-g->x,t->z-g->z)<45)cand[nc++]=t->k==PK_HIVE?IT_HONEY:t->k==PK_COOP?IT_EGG:t->it;}
@@ -3041,7 +3302,9 @@ static void gWant(Gard*g){
   g->want=cand[(int)floor(frand()*nc)];const int big=ITM[g->want].sz>0.2||g->want==IT_HONEY;g->wantN=big?1+(int)floor(frand()*2):g->want==IT_EGG?2+(int)floor(frand()*3):3+(int)floor(frand()*5);
 }
 static void peaceUse(void){
+  if(pRide>=0){critDismount();return;}
   if(pSit){pSit=0;PL.crouch=0;return;}
+  if(pTgtC>=0){critUse(pTgtC);return;}
   if(pTgtG>=0){Gard*g=&gard[pTgtG];g->st=3;g->t=0;g->talkYaw=atan2(PL.x-g->x,PL.z-g->z);char b[160];
     if(!g->met){g->met=1;snprintf(b,sizeof b,"They call me \"%s\". %s",GNAME[g->name],GLINES[(int)floor(frand()*NGL)]);pSay(g,b);if(g->want<0)gWant(g);return;}
     if(g->want>=0&&basket[g->want]>=g->wantN){basket[g->want]-=g->wantN;const int pts=60+g->wantN*15+(int)(ITM[g->want].sz*200);score+=pts;pGifts++;g->gifts++;
@@ -3078,20 +3341,24 @@ static void peaceUse(void){
 }
 static int peaceCanRepeat(void){if(pTgt<0||pTgtG>=0)return 0;const PThing*t=&pth[pTgt];return (t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED)&&ripeCount(t)>0;}
 static void peaceEat(void){
-  int best=-1;for(int i=0;i<IT_COUNT;i++)if(basket[i]>0&&i!=IT_HONEY&&(best<0||ITM[i].food<ITM[best].food))best=i;
+  int best=-1;for(int i=0;i<IT_COUNT;i++)if(basket[i]>0&&i!=IT_HONEY&&ITM[i].food>0&&(best<0||ITM[i].food<ITM[best].food))best=i;
   if(best<0&&basket[IT_HONEY]>0)best=IT_HONEY;
   if(best<0){toast("THE BASKET IS EMPTY",0xffb9b39a,1.2);return;}
   basket[best]--;PL.hp=mind(100,PL.hp+ITM[best].food*2);PL.stam=mind(100,PL.stam+ITM[best].food*4);sndNoise(0,0.12,FT_BP,1300,1.5,0.12,0,0);sndNoise(0.16,0.1,FT_BP,1100,1.5,0.1,0,0);
-  char b[64];snprintf(b,sizeof b,best==IT_HONEY?"A SPOON OF HONEY":"ATE %s %s",best==IT_EGG?"AN":"A",ITM[best].one);toast(b,0xffffe08a,1.4);
+  char b[64];if(best==IT_MILK)snprintf(b,sizeof b,"DRANK A JUG OF MILK");else snprintf(b,sizeof b,best==IT_HONEY?"A SPOON OF HONEY":"ATE %s %s",best==IT_EGG?"AN":"A",ITM[best].one);toast(b,0xffffe08a,1.4);
 }
 static void peaceTarget(void){
-  pTgt=-1;pTgtG=-1;pPrompt[0]=0;if(!PL.alive)return;
+  pTgt=-1;pTgtG=-1;pTgtC=-1;pPrompt[0]=0;if(!PL.alive)return;
+  if(pRide>=0){snprintf(pPrompt,sizeof pPrompt,"*F* get off \xc2\xb7 W/S walk \xc2\xb7 A/D turn");return;}
   double best=1e9;const double fx=sin(PL.yaw),fz=cos(PL.yaw);
   for(int i=0;i<nPth;i++){const PThing*t=&pth[i];const double dx=t->x-PL.x,dz=t->z-PL.z,d=hyp2(dx,dz),e=d-t->r;if(e>1.7||fabs(t->y-PL.y)>2.5)continue;
     const double al=d>0.01?(dx*fx+dz*fz)/d:1;if(al<0.2&&e>0.4)continue;const double sc=e+(1-al)*1.2;if(sc<best){best=sc;pTgt=i;}}
   for(int i=0;i<nGard;i++){const Gard*g=&gard[i];const double dx=g->x-PL.x,dz=g->z-PL.z,d=hyp2(dx,dz);if(d>2.4)continue;const double al=d>0.01?(dx*fx+dz*fz)/d:1;if(al<0.3)continue;
     const double sc=d-0.6+(1-al)*1.2;if(sc<best){best=sc;pTgtG=i;pTgt=-1;}}
+  for(int i=0;i<nCrit;i++){const Critter*c=&crit[i];if(c->sp==SP_BIRD)continue;const double dx=c->x-PL.x,dz=c->z-PL.z,d=hyp2(dx,dz),e=d-SPD[c->sp].rad*c->sc;if(e>1.5)continue;
+    const double al=d>0.01?(dx*fx+dz*fz)/d:1;if(al<0.3&&e>0.3)continue;const double sc=e+(1-al)*1.2;if(sc<best){best=sc;pTgtC=i;pTgt=-1;pTgtG=-1;}}
   if(pSit){snprintf(pPrompt,sizeof pPrompt,"*F* stand up");return;}
+  if(pTgtC>=0){critPrompt(&crit[pTgtC]);return;}
   if(pTgtG>=0){const Gard*g=&gard[pTgtG];
     if(g->want>=0&&basket[g->want]>=g->wantN)snprintf(pPrompt,sizeof pPrompt,"*F* give \"%s\" %d %s",GNAME[g->name],g->wantN,g->wantN>1?ITM[g->want].many:ITM[g->want].one);
     else{snprintf(pPrompt,sizeof pPrompt,"*F* talk to \"%s\"",GNAME[g->name]);}return;}
@@ -3157,6 +3424,7 @@ static void updatePeace(double dt){
   if(pSit){PL.stam=mind(100,PL.stam+dt*30);PL.hp=mind(100,PL.hp+dt*4);swingT+=dt;}
   for(int i=0;i<nPth;i++){const PThing*t=&pth[i];if(t->k!=PK_TABLE)continue;if(hyp2(t->x-PL.x,t->z-PL.z)<30&&frand()<dt*2.5)
     addPart((Part){.k=1,.x=t->x+t->sp[0][0],.y=t->y+1.3,.z=t->z+t->sp[0][2],.vx=rnd(-.05,.05),.vy=rnd(.3,.5),.vz=rnd(-.05,.05),.life=2,.max=2,.size=rnd(.04,.07),.rot=rnd(0,TAU),.rv=.3,.grow=0.6});}
+  critUpdate(dt);
   peaceTarget();
 }
 
@@ -3234,6 +3502,7 @@ static void drawPeace(void){
       const M34 piv=mC(3,mT(t->x,t->y+2.2,t->z),mRY(t->aux),mRX(sw));part3(piv,0,-1.75,0,1.6,0.06,0.45,TX_PLANK,WD);part3(piv,0,-1.45,0.2,1.6,0.6,0.06,TX_PLANK,WD);part3(piv,0,-1.68,-0.02,1.5,0.06,0.4,TX_FLAT,CU);
       for(int s=-1;s<=1;s+=2)part3(piv,s*0.78,-0.88,0,0.02,1.75,0.02,TX_FLAT,WD);}
   }
+  drawCritters();
   for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<70)drawGardener(&gard[i]);
   setWire(255,240,200);for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<50)drawHen(&hens[i]);
 }
@@ -3245,15 +3514,15 @@ static void togglePeace(void){
   if(peace){
     if(!peaceBuilt){peaceBuild();peaceSettle();}
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=0.5;pSit=0;
-    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,3);toast("Visit the dachas \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,4);
+    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,3);toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,4);
     sndTone(0,0.5,OSC_SINE,523,523,0.06,0,1);sndTone(0.25,0.5,OSC_SINE,659,659,0.06,0,1);sndTone(0.5,0.9,OSC_SINE,784,784,0.06,0,1);
   }else{
-    pSit=0;PL.crouch=0;spawnT=6;fpvT=18;nextObjective();
+    if(pRide>=0){critDismount();}pSit=0;PL.crouch=0;spawnT=6;fpvT=18;nextObjective();
     toast("WAR. DRONES INBOUND.",0xffff5a3c,3);sndTone(0,0.4,OSC_SQUARE,330,220,0.06,0,0);
   }
 }
 
-static void peaceReset(void){peace=0;pSit=0;pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){peace=0;pSit=0;pRide=-1;for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   if(gstate==GS_ESCAPE){renderEscape();return;}
@@ -3802,7 +4071,7 @@ static void drawPeaceHUD(double c0,double y0,double cw,double span){
   snprintf(b,sizeof b,"HARVEST %d \xc2\xb7 GIFTS %d \xc2\xb7 DACHAS %d/%d",pHarv,pGifts,nv,nPlots);txt(b,16*s,52*s,HEX(0xe8e4d2),13*s,AL_LEFT);
   txt("P back to war",16*s,70*s,HEX(0xb9b39a),12*s,AL_LEFT);
   /* bars */
-  txt(pSit?"RESTING":"PEACEFUL",16*s,h-78*s,HEX(0x7dff8a),16*s,AL_LEFT);
+  txt(pRide>=0?"ON A MAMMOTH":pSit?"RESTING":"PEACEFUL",16*s,h-78*s,HEX(0x7dff8a),16*s,AL_LEFT);
   bar(16*s,h-62*s,220*s,14*s,PL.hp/100,HEX(0x5fd35f));snprintf(b,sizeof b,"%d",(int)ceil(PL.hp));txt(b,246*s,h-50*s,HEX(0xe8e4d2),14*s,AL_LEFT);
   bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
   /* basket */
