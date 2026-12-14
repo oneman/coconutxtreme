@@ -25,6 +25,9 @@
  * sits; R eats from your basket; gardeners trade honey for what they ask for.
  * Herds roam the fields: mammoths (ride one), cows (milk), sheep (shear), llamas,
  * emus (they follow you for sunflower seeds), dogs, cats and flocks of songbirds.
+ * North of the fields there is a beach now, with surf rolling in, coconut palms,
+ * a beach party (DJ Kokos, a lit dance floor, a bonfire, a drum and bass soundtrack),
+ * the Coconut Funworld fort with its tiki bar and dancers, and a drum and bass race.
  *
  * Getting droned is not the end: you wake up as a racer deep inside Ceres and have
  * 66 seconds to fly the lava tubes out before the core blows (A/D or arrows steer,
@@ -555,6 +558,7 @@ typedef struct{float*P,*UV,*C,*Lt,*J;uint8_t*T,*E,*D;int n,tree;double cx,cy,cz,
 static Static*statics=NULL;static int nStatics=0,capStatics=0;
 static Static*PSTv=NULL;static int nPST=0,capPST=0;   /* PEACE mode: dachas and gardens */
 static int peace=0,pSit=0,pRide=-1;   /* pRide: the mammoth you're on */
+static int bBuild=0;static double beachH(double x,double z);   /* the beach south of the map (PEACE) */
 typedef struct{double x,z,r,y0,y1;}Canopy;
 static Canopy canopies[1024];static int nCanopies=0;
 typedef struct{char n[40];double x,z;}Poi;
@@ -571,6 +575,7 @@ static IP trenchMain[400],trenchSouth[400];static int nTrenchMain=0,nTrenchSouth
 static int roadX=0,roadZ=0;static double spawnX=96,spawnZ=20;
 static int cellAt(double x,double z){const int cx=(int)floor(x/CELL),cz=(int)floor(z/CELL);if(cx<0||cz<0||cx>=N||cz>=N)return -1;return cz*N+cx;}
 static double terrainH(double x,double z){
+  if(z>=WORLD&&(peace||bBuild))return beachH(x,z);
   x=clampd(x,0,WORLD-0.001);z=clampd(z,0,WORLD-0.001);
   const double gx=x/CELL,gz=z/CELL;const int ix=(int)floor(gx),iz=(int)floor(gz);const double fx=gx-ix,fz=gz-iz;const int i=iz*NV+ix;
   const double h00=hgt[i],h10=hgt[i+1],h01=hgt[i+NV],h11=hgt[i+NV+1];
@@ -582,7 +587,7 @@ static double surfaceH(double x,double z){const int c=cellAt(x,z);if(c>=0&&ctype
 
 /* ---- colliders (circles + oriented boxes, extruded from ground to 'top') ---- */
 #define CG 8
-#define CGN (WORLD/CG+1)
+#define CGN ((WORLD+48)/CG+1)   /* the rows past the south edge hold the beach (PEACE) */
 typedef struct{int k,pc;double x,z,hx,hz,c,s,r,top;}Coll;   /* pc: only solid in PEACE mode */
 static Coll*cols=NULL;static int nCols=0,capCols=0;
 typedef struct{int*v;int n,cap;}IList;
@@ -972,6 +977,7 @@ enum{FT_LP,FT_BP,FT_HP};
 enum{OSC_SINE,OSC_SQUARE,OSC_SAW};
 static void sndNoise(double delay,double dur,int type,double freq,double q,double gain,double pan,double f2);
 static void sndTone(double delay,double dur,int wave,double f0,double f1,double gain,double pan,int slowAttack);
+static int64_t sndAt=-1;   /* when set, delays count from this sample instead of now (the beach sequencer) */
 static void sndExplosion(double dist,double pan,double s);
 static void sndShot(void);
 static void sndStep(void);
@@ -989,6 +995,8 @@ static void updatePeace(double dt);
 static void drawPeace(void);
 static void peaceReset(void);
 static void rideUpdate(double dt);
+static int pTgtB=-1;static int beachTarget(double best);static void beachUse(int k);static void beachUpdate(double dt);static void drawBeach(void);
+static void beachBuild(void);static void beachOff(void);static void beachReset(void);
 
 enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_SPACE,KC_COUNT};
 static int K[KC_COUNT];
@@ -1054,7 +1062,7 @@ static double pushOut(double x,double z,double feet,double*ox,double*oz){
   *ox=bx;*oz=bz;return top;
 }
 static void moveH(double dx,double dz){
-  double nx=clampd(PL.x+dx,1,WORLD-1),nzz=clampd(PL.z+dz,1,WORLD-1);
+  double nx=clampd(PL.x+dx,1,WORLD-1),nzz=clampd(PL.z+dz,1,peace?WORLD+36:WORLD-1);
   double l=hyp2(dx,dz);if(l==0)l=1;
   const double top=pushOut(nx,nzz,PL.y,&nx,&nzz);
   if(top>-1e8){PL.ledgeTop=top;PL.ledgeT=gameT;PL.ledgeDir[0]=dx/l;PL.ledgeDir[1]=dz/l;}
@@ -1086,6 +1094,7 @@ static void updatePlayer(double dt){
   const int sprint=wantSprint&&PL.stam>1&&!PL.exhausted;
   double spd=PL.crouch?2.3:sprint?7.3:4.5;
   const int t=PL.surface;if(t==T_WHEAT||t==T_SUN)spd*=0.88;else if(t==T_PLOW||t==T_MUD||t==T_SCORCH)spd*=0.85;else if(t==T_ROAD)spd*=1.06;
+  if(peace&&PL.z>WORLD){const double dp=-beachH(PL.x,PL.z);if(dp>0.12)spd*=dp>0.6?0.55:0.72;} /* wading */
   if(sprint&&il>0.1){PL.stam-=24*dt;PL.stamCD=0.9;if(PL.stam<=0){PL.stam=0;PL.exhausted=1;}}
   else{PL.stamCD-=dt;if(PL.stamCD<=0)PL.stam=mind(100,PL.stam+16*dt);if(PL.stam>30)PL.exhausted=0;}
   const double acc=(PL.grounded?32:7)*dt;double ddx=wx*spd-PL.vx,ddz=wz*spd-PL.vz;const double dl=hyp2(ddx,ddz);if(dl>acc){ddx*=acc/dl;ddz*=acc/dl;}PL.vx+=ddx;PL.vz+=ddz;
@@ -1472,7 +1481,7 @@ static OneShot*voiceSlot(void){for(int k=0;k<MAXV;k++)if(!AU.v[k].on)return &AU.
 static void sndNoise(double delay,double dur,int type,double freq,double q,double gain,double pan,double f2){
   if(!auLive()||muted)return;
   pthread_mutex_lock(&AU.mu);OneShot*v=voiceSlot();
-  if(v){memset(v,0,sizeof*v);v->on=1;v->noise=1;v->ftype=type;v->start=AU.t+(int64_t)(delay*SR);
+  if(v){memset(v,0,sizeof*v);v->on=1;v->noise=1;v->ftype=type;v->start=(sndAt>=0?sndAt:AU.t)+(int64_t)(delay*SR);
     const int64_t att=(int64_t)(0.005*SR),len=(int64_t)(dur*SR);
     v->attEnd=v->start+att;v->decEnd=v->start+(len>att?len:att+1);v->stop=v->start+len+(int64_t)(0.05*SR);
     v->peak=maxd(0.0002,gain);v->g=0.0001;v->gmul=pow(v->peak/0.0001,1.0/(double)att);
@@ -1483,7 +1492,7 @@ static void sndNoise(double delay,double dur,int type,double freq,double q,doubl
 static void sndTone(double delay,double dur,int wave,double f0,double f1,double gain,double pan,int slowAttack){
   if(!auLive()||muted)return;
   pthread_mutex_lock(&AU.mu);OneShot*v=voiceSlot();
-  if(v){memset(v,0,sizeof*v);v->on=1;v->noise=0;v->wave=wave;v->ftype=FT_LP;v->start=AU.t+(int64_t)(delay*SR);
+  if(v){memset(v,0,sizeof*v);v->on=1;v->noise=0;v->wave=wave;v->ftype=FT_LP;v->start=(sndAt>=0?sndAt:AU.t)+(int64_t)(delay*SR);
     int64_t att=(int64_t)((slowAttack?dur*0.9:0.01)*SR);if(att<1)att=1;const int64_t len=(int64_t)(dur*SR);
     v->attEnd=v->start+att;v->decEnd=v->start+(len>att?len:att+1);v->stop=v->start+len+(int64_t)(0.05*SR);
     v->peak=maxd(0.0002,gain);v->g=0.0001;v->gmul=pow(v->peak/0.0001,1.0/(double)att);
@@ -2633,7 +2642,7 @@ static void buildEscapeMeshes(void){
  *  first use with its own seed), so the war world is untouched.
  * ===================================================================== */
 enum{IT_APPLE,IT_PEAR,IT_CHERRY,IT_PLUM,IT_APRICOT,IT_RASPB,IT_CURRANT,IT_GOOSEB,IT_STRAWB,IT_TOMATO,IT_CUKE,IT_CABBAGE,IT_CARROT,IT_BEET,
-  IT_POTATO,IT_PUMPKIN,IT_PEPPER,IT_CORN,IT_MELON,IT_SEEDS,IT_HONEY,IT_EGG,IT_MILK,IT_WOOL,IT_COUNT};
+  IT_POTATO,IT_PUMPKIN,IT_PEPPER,IT_CORN,IT_MELON,IT_SEEDS,IT_HONEY,IT_EGG,IT_MILK,IT_WOOL,IT_COCONUT,IT_COUNT};
 typedef struct{const char*one,*many,*dish;double c[3],g[3],sz,ay;int food;}ItemDef;
 static const ItemDef ITM[IT_COUNT]={
   {"APPLE","APPLES","a charlotka",{0.86,0.16,0.10},{0.55,0.75,0.25},0.085,1,8},
@@ -2660,6 +2669,7 @@ static const ItemDef ITM[IT_COUNT]={
   {"EGG","EGGS","syrnyky",{0.96,0.92,0.82},{0.96,0.92,0.82},0.04,1.3,6},
   {"JUG OF MILK","JUGS OF MILK","syrnyky",{0.97,0.97,0.95},{0.97,0.97,0.95},0.08,1.4,10},
   {"BAG OF WOOL","BAGS OF WOOL","warm socks",{0.92,0.9,0.82},{0.92,0.9,0.82},0.1,1,0},
+  {"COCONUT","COCONUTS","pina coladas",{0.46,0.3,0.16},{0.42,0.58,0.22},0.13,1.08,9},
 };
 enum{PK_TREE,PK_BUSH,PK_BED,PK_HIVE,PK_COOP,PK_WELL,PK_TABLE,PK_BENCH,PK_CAT,PK_SWING};
 #define PSLOT 18
@@ -3304,6 +3314,7 @@ static void gWant(Gard*g){
 static void peaceUse(void){
   if(pRide>=0){critDismount();return;}
   if(pSit){pSit=0;PL.crouch=0;return;}
+  if(pTgtB>=0){beachUse(pTgtB);return;}
   if(pTgtC>=0){critUse(pTgtC);return;}
   if(pTgtG>=0){Gard*g=&gard[pTgtG];g->st=3;g->t=0;g->talkYaw=atan2(PL.x-g->x,PL.z-g->z);char b[160];
     if(!g->met){g->met=1;snprintf(b,sizeof b,"They call me \"%s\". %s",GNAME[g->name],GLINES[(int)floor(frand()*NGL)]);pSay(g,b);if(g->want<0)gWant(g);return;}
@@ -3348,7 +3359,7 @@ static void peaceEat(void){
   char b[64];if(best==IT_MILK)snprintf(b,sizeof b,"DRANK A JUG OF MILK");else snprintf(b,sizeof b,best==IT_HONEY?"A SPOON OF HONEY":"ATE %s %s",best==IT_EGG?"AN":"A",ITM[best].one);toast(b,0xffffe08a,1.4);
 }
 static void peaceTarget(void){
-  pTgt=-1;pTgtG=-1;pTgtC=-1;pPrompt[0]=0;if(!PL.alive)return;
+  pTgt=-1;pTgtG=-1;pTgtC=-1;pTgtB=-1;pPrompt[0]=0;if(!PL.alive)return;
   if(pRide>=0){snprintf(pPrompt,sizeof pPrompt,"*F* get off \xc2\xb7 W/S walk \xc2\xb7 A/D turn");return;}
   double best=1e9;const double fx=sin(PL.yaw),fz=cos(PL.yaw);
   for(int i=0;i<nPth;i++){const PThing*t=&pth[i];const double dx=t->x-PL.x,dz=t->z-PL.z,d=hyp2(dx,dz),e=d-t->r;if(e>1.7||fabs(t->y-PL.y)>2.5)continue;
@@ -3358,6 +3369,7 @@ static void peaceTarget(void){
   for(int i=0;i<nCrit;i++){const Critter*c=&crit[i];if(c->sp==SP_BIRD)continue;const double dx=c->x-PL.x,dz=c->z-PL.z,d=hyp2(dx,dz),e=d-SPD[c->sp].rad*c->sc;if(e>1.5)continue;
     const double al=d>0.01?(dx*fx+dz*fz)/d:1;if(al<0.3&&e>0.3)continue;const double sc=e+(1-al)*1.2;if(sc<best){best=sc;pTgtC=i;pTgt=-1;pTgtG=-1;}}
   if(pSit){snprintf(pPrompt,sizeof pPrompt,"*F* stand up");return;}
+  if(beachTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;return;}
   if(pTgtC>=0){critPrompt(&crit[pTgtC]);return;}
   if(pTgtG>=0){const Gard*g=&gard[pTgtG];
     if(g->want>=0&&basket[g->want]>=g->wantN)snprintf(pPrompt,sizeof pPrompt,"*F* give \"%s\" %d %s",GNAME[g->name],g->wantN,g->wantN>1?ITM[g->want].many:ITM[g->want].one);
@@ -3377,6 +3389,467 @@ static void peaceTarget(void){
     case PK_SWING:snprintf(pPrompt,sizeof pPrompt,"*F* swing");break;
     case PK_CAT:snprintf(pPrompt,sizeof pPrompt,"*F* pet the cat");break;
   }
+}
+/* ---- the beach (PEACE): sand and surf past the north edge (z > WORLD), a beach party with DJ Kokos,
+ *      the Coconut Funworld fort, dancers, a drum and bass soundtrack and a D&B race ---- */
+#define BPLEV 1.3     /* party pad: stage, dance floor, bonfire */
+#define BFLEV 2.7     /* fort pad */
+#define BFX0 121.0
+#define BFX1 137.0
+#define BFZ0 195.5
+#define BFZ1 204.5
+#define NGATE 20
+static const double GATE[NGATE][2]={{80,209},{64,205},{48,212},{32,206},{18,210},{10,203},{26,214},{46,207},{66,213},{88,211},
+  {110,209},{122,208},{142,210},{160,206},{178,211},{186,204},{166,216},{144,214},{124,215},{104,207.5}};
+static double bSS(double a,double b,double x){const double t=clampd((x-a)/(b-a),0,1);return t*t*(3-2*t);}
+static double bPad(double x,double z,double x0,double x1,double z0,double z1){return bSS(x0-3,x0,x)*(1-bSS(x1,x1+3,x))*bSS(z0-3,z0,z)*(1-bSS(z1,z1+3,z));}
+/* sand height south of the map edge: the land's own edge, a low dune, then a gentle slope into the sea (shore near z 212) */
+static double beachH(double x,double z){
+  const double u=z-WORLD,e=terrainH(clampd(x,0,WORLD-0.001),WORLD-0.001);
+  const double dune=0.5*sin(clampd(u/6,0,1)*M_PI)*(0.65+0.35*sin(x*0.21)+0.2*sin(x*0.57+1.3));
+  const double plane=0.9-0.075*(u-8)+0.1*sin(x*0.13)+0.05*sin(x*0.41+z*0.2);
+  double h=lerp(e+dune,plane,bSS(3,16,u));
+  h=lerp(h,BPLEV,bPad(x,z,84,108,195,204));
+  h=lerp(h,BFLEV,bPad(x,z,BFX0-1,BFX1+1,195,205));
+  return h<-3.2?-3.2:h;
+}
+static double sandAt(double x,double z){return x<0||x>WORLD?-3.2:beachH(x,z);}
+static int beachBuilt=0,bRace=0,bGate=0,bDance=0,bSeen=0;
+static double bT=0,bBeat=0,bRaceT=0,bCount=0,bBest=0,bBarCd=0,bFireCd=0,bDanceN=0;
+static int64_t mT0=-1;static long mStep=0;
+static Mesh M_BSKIRT,M_BLEI;
+typedef struct{double x,y,z,yaw,ph,lineT;int style,skin,hair,flw,name;char line[100];}Dancer;
+#define BMAXD 16
+static Dancer dnc[BMAXD];static int nDnc=0;
+static const char*DNAME[16]={"KOKOSKA","PALMA","MANGO","LAGUNA","HVYLIA","SONECHKO","PERLYNA","MALYNKA","ZORIA","CHAIKA","KORAL","LILIA","IRIS","BRIZ","VISHNIA","DJ KOKOS"};
+static const char*DLINES[]={"Welcome to Coconut Funworld!","174 BPM. Keep up, soldier!","The bass is louder than the drones ever were.",
+  "Talk to DJ Kokos and race the beach!","Peace tastes like coconut.","Sand in my shoes, bass in my bones.","High five! Now dance!",
+  "The sea came back. So did we.","Grab a cocktail at the fort bar!","Last summer we hid. This summer we dance.","Shake the palms, the coconuts are ripe!"};
+#define NDL ((int)(sizeof DLINES/sizeof DLINES[0]))
+static void dSay(Dancer*d,const char*s){snprintf(d->line,sizeof d->line,"%s",s);d->lineT=4;}
+enum{BS_DJ,BS_BAR,BS_FIRE,BS_FLOOR,BS_DANCE,BS_DANCER=16};
+
+/* ---- building ---- */
+static void bAdd(MB*mb){addStaticTo(mb,I3,&PSTv,&nPST,&capPST);}
+static void bBoxCol(double x0,double z0,double x1,double z1,double top){addCol((Coll){.k=1,.pc=1,.x=(x0+x1)/2,.z=(z0+z1)/2,.hx=(x1-x0)/2,.hz=(z1-z0)/2,.c=1,.s=0,.top=top});}
+static void bMeshes(void){
+  MB b;mbInit(&b,32);
+  for(int i=0;i<16;i++){const double a0=i*TAU/16,a1=(i+1)*TAU/16,rb=(i&1)?0.25:0.23,yb=(i&1)?-0.42:-0.38;const Col3 c=(i&1)?CL(0.82,0.7,0.38):CL(0.46,0.66,0.26);
+    mbQuadN(&b,V(sin(a0)*0.16,0,cos(a0)*0.16),V(sin(a1)*0.16,0,cos(a1)*0.16),V(sin(a1)*rb,yb,cos(a1)*rb),V(sin(a0)*rb,yb,cos(a0)*rb),TX_HAY,c,V(sin((a0+a1)/2),0.3,cos((a0+a1)/2)),1);}
+  mbCyl(&b,0,0,-0.03,0.04,0.165,0.165,10,TX_FLAT,CL(1,0.42,0.7),0);M_BSKIRT=mbMesh(&b);
+  mbInit(&b,32);static const double LC[4][3]={{1,0.4,0.7},{1,0.85,0.2},{1,1,0.95},{1,0.55,0.2}};
+  for(int i=0;i<12;i++){const double a=i*TAU/12;const int st=b.n;mbOcta(&b,0.045,TX_FLAT,CL(LC[i&3][0],LC[i&3][1],LC[i&3][2]));mbXf(&b,st,mT(sin(a)*0.13,-0.02*cos(a),cos(a)*0.12));}
+  M_BLEI=mbMesh(&b);
+}
+static void bPalm(double x,double z,double lean,double lyaw){
+  MB mb;mbInit(&mb,32);const double h=rr(5.2,7.8),g=beachH(x,z),sx=sin(lyaw),sz=cos(lyaw);
+  for(int k=0;k<8;k++){const double t0=k/8.0,t1=(k+1)/8.0,ax=sx*lean*t0*t0,az=sz*lean*t0*t0,bx=sx*lean*t1*t1,bz=sz*lean*t1*t1,ya=h*t0,yb=h*t1;
+    const double dx=bx-ax,dz=bz-az,dy=yb-ya,len=hyp3(dx,dy,dz),tilt=atan2(hyp2(dx,dz),dy);const int st=mb.n;
+    mbCyl(&mb,0,0,-0.05,len,0.2-0.06*t0,0.2-0.06*t1,6,TX_BARK,k&1?CL(0.86,0.76,0.6):CL(0.74,0.64,0.5),0);mbXf(&mb,st,mC(3,mT(ax,ya,az),mRY(atan2(dx,dz)),mRX(tilt)));}
+  const double tx=sx*lean,tz=sz*lean;
+  for(int f=0;f<9;f++){const double a=f*TAU/9+rr(-0.2,0.2),ca=sin(a),cz=cos(a),L=rr(2.4,3.2),droop=rr(0.6,1.2);
+    double px=tx,py=h,pz=tz;const Col3 c=cjit(0.3,0.6,0.22,0.12);
+    for(int s=1;s<=5;s++){const double t=s/5.0,nx=tx+ca*L*t,nz=tz+cz*L*t,ny=h+0.5*t-droop*t*t*1.6,w=0.42*sin(t*M_PI)+0.08;
+      const double qx=cz*w,qz=-ca*w;
+      mbTri(&mb,V(px,py,pz),V(nx+qx,ny-0.12,nz+qz),V(nx,ny,nz),TX_LEAF,c,0,1,NULL,NULL);
+      mbTri(&mb,V(px,py,pz),V(nx,ny,nz),V(nx-qx,ny-0.12,nz-qz),TX_LEAF,c,0,1,NULL,NULL);
+      mbTri(&mb,V(px,py,pz),V(nx,ny,nz),V(px,py+0.02,pz),TX_LEAF,c,3,1,NULL,NULL);
+      px=nx;py=ny;pz=nz;}}
+  {const int st=mb.n;mbIco(&mb,0.3,TX_BARK,CL(0.55,0.42,0.28));mbXf(&mb,st,mT(tx,h-0.1,tz));}
+  addStaticTo(&mb,mT(x,g-0.1,z),&PSTv,&nPST,&capPST);pCirc(x,z,0.25,h);
+  PThing*t=pThing(PK_TREE,IT_COCONUT,x,z,0.9);if(!t)return;t->y=g-0.1;
+  for(int i=0;i<6;i++){const double a=i*TAU/6+rr(-0.3,0.3);pSlot(t,tx+sin(a)*0.33,h-0.32-rr(0,0.12),tz+cos(a)*0.33);}
+}
+static void bUmbrella(double x,double z){
+  MB mb;mbInit(&mb,32);static const double UC[5][3]={{0.95,0.25,0.35},{0.2,0.6,0.95},{1,0.8,0.15},{0.3,0.8,0.5},{1,0.5,0.75}};
+  const double*c1=UC[(int)floor(RNG()*5)];const double tl=rr(-0.15,0.15),g=beachH(x,z);
+  {const int st=mb.n;mbCyl(&mb,0,0,-0.4,2.4,0.035,0.035,5,TX_FLAT,CL(0.95,0.95,0.92),0);
+    for(int i=0;i<10;i++){const double a0=i*TAU/10,a1=(i+1)*TAU/10;const Col3 c=(i&1)?CL(0.98,0.98,0.95):CL(c1[0],c1[1],c1[2]);
+      mbTri(&mb,V(0,2.55,0),V(sin(a0)*1.5,2.05,cos(a0)*1.5),V(sin(a1)*1.5,2.05,cos(a1)*1.5),TX_FLAT,c,2,1,NULL,NULL);}
+    mbXf(&mb,st,mRX(tl));}
+  for(int k=-1;k<=1;k+=2){const double lx=k*0.9;const Col3 cu=CL(c1[0]*0.9,c1[1]*0.9,c1[2]*0.9);
+    mbBox(&mb,lx-0.32,0.18,-0.9,lx+0.32,0.3,0.6,TX_PLANK,CL(0.9,0.86,0.8),NULL);
+    {const int st=mb.n;mbBox(&mb,lx-0.32,0,-0.02,lx+0.32,0.7,0.1,TX_PLANK,CL(0.9,0.86,0.8),NULL);mbXf(&mb,st,mC(2,mT(0,0.25,0.6),mRX(-0.5)));}
+    mbBox(&mb,lx-0.28,0.3,-0.85,lx+0.28,0.36,0.55,TX_FLAT,cu,NULL);}
+  if(RNG()<0.6){const double tx=rr(-0.5,0.5);mbBox(&mb,tx+1.4,0.01,-0.9,tx+2.2,0.03,0.9,TX_FLAT,RNG()<0.5?CL(0.2,0.75,0.85):CL(1,0.55,0.3),NULL);}
+  addStaticTo(&mb,mC(2,mT(x,g,z),mRY(rr(-0.4,0.4))),&PSTv,&nPST,&capPST);
+  pCirc(x,z,0.12,2.4);
+}
+static void bSurfboard(double x,double z){
+  MB mb;mbInit(&mb,32);const Col3 c=RNG()<0.5?CL(1,0.45,0.2):CL(0.3,0.85,0.95);
+  mbBox(&mb,-0.26,0,-0.04,0.26,2.0,0.04,TX_FLAT,c,NULL);mbBox(&mb,-0.08,0.1,-0.05,0.08,1.9,0.05,TX_FLAT,CL(0.98,0.98,0.95),NULL);
+  {const int st=mb.n;mbOcta(&mb,0.27,TX_FLAT,c);mbXf(&mb,st,mC(2,mT(0,2.0,0),mS(1,0.9,0.15)));}
+  addStaticTo(&mb,mC(3,mT(x,beachH(x,z)-0.4,z),mRY(rr(0,TAU)),mRZ(rr(-0.15,0.15))),&PSTv,&nPST,&capPST);pCirc(x,z,0.2,1.8);
+}
+static void bTorch(MB*mb,double x,double z,double y){mbCyl(mb,x,z,y-0.4,y+1.9,0.05,0.045,5,TX_BARK,CL(0.85,0.75,0.55),0);mbCyl(mb,x,z,y+1.75,y+2.05,0.09,0.12,6,TX_HAY,W1,1);}
+static void bStage(void){
+  const double L=BPLEV;const Col3 dk=CL(0.16,0.16,0.18),sil=CL(0.78,0.8,0.84),pk=CL(1,0.35,0.7),bm=CL(0.86,0.8,0.55);
+  MB mb;mbInit(&mb,32);
+  mbBox(&mb,91,L-1,193.2,101,L+0.9,196.6,TX_PLANK,CL(0.5,0.42,0.36),"b");mbBox(&mb,91.1,L-0.3,196.6,100.9,L+0.88,196.64,TX_FLAT,dk,NULL);
+  mbBox(&mb,94.2,L+0.9,194.7,97.8,L+1.9,195.6,TX_FLAT,dk,"b");mbBox(&mb,94.2,L+1.0,195.6,97.8,L+1.8,195.64,TX_FLAT,pk,NULL);
+  for(int s=-1;s<=1;s+=2){mbCyl(&mb,96+s*1.1,195.1,L+1.9,L+1.95,0.3,0.3,10,TX_FLAT,CL(0.1,0.1,0.1),1);}
+  mbBox(&mb,95.6,L+1.9,194.85,96.4,L+1.98,195.4,TX_FLAT,CL(0.3,0.3,0.34),NULL);
+  /* truss frame */
+  for(int sx=-1;sx<=1;sx+=2)for(int sz=0;sz<2;sz++){const double px=96+sx*4.7,pz=sz?196.3:193.5;mbBox(&mb,px-0.15,L-0.5,pz-0.15,px+0.15,L+5.5,pz+0.15,TX_FLAT,sil,NULL);}
+  mbBox(&mb,91.15,L+5.2,196.15,100.85,L+5.5,196.45,TX_FLAT,sil,NULL);mbBox(&mb,91.15,L+5.2,193.35,100.85,L+5.5,193.65,TX_FLAT,sil,NULL);
+  for(int sx=-1;sx<=1;sx+=2)mbBox(&mb,96+sx*4.7-0.15,L+5.2,193.5,96+sx*4.7+0.15,L+5.5,196.3,TX_FLAT,sil,NULL);
+  /* banner over the stage */
+  mbBox(&mb,92.5,L+4.3,196.2,99.5,L+5.15,196.26,TX_FLAT,pk,NULL);
+  /* speaker stacks */
+  for(int s=-1;s<=1;s+=2){const double cx=96+s*6.8;mbBox(&mb,cx-0.8,L-0.3,194.6,cx+0.8,L+3.0,196.0,TX_FLAT,dk,"b");
+    for(int k=0;k<3;k++){const double y=L+0.55+k*0.95;const int st=mb.n;mbCyl(&mb,0,0,0,0.06,k==0?0.55:0.32,k==0?0.45:0.25,10,TX_FLAT,CL(0.32,0.32,0.36),1);mbXf(&mb,st,mC(2,mT(cx,y,196.0),mRX(M_PI/2)));}}
+  /* dance floor deck */
+  mbBox(&mb,91.8,L-0.6,197,100.2,L+0.22,203.2,TX_PLANK,CL(0.36,0.34,0.38),"b");
+  addStaticTo(&mb,I3,&PSTv,&nPST,&capPST);
+  bBoxCol(91,193.2,101,196.6,L+0.9);bBoxCol(91.8,197,100.2,203.2,L+0.22);
+  for(int s=-1;s<=1;s+=2){bBoxCol(96+s*6.8-0.8,194.6,96+s*6.8+0.8,196.0,L+3);}
+  /* bonfire with log benches, torches and string-light poles */
+  mbInit(&mb,32);
+  for(int i=0;i<10;i++){const double a=i*TAU/10;const int st=mb.n;mbIco(&mb,0.22,TX_CONC,CL(0.6,0.58,0.55));mbXf(&mb,st,mT(86+sin(a)*0.9,L+0.05,201.5+cos(a)*0.9));}
+  for(int i=0;i<4;i++){const int st=mb.n;mbCyl(&mb,0,0,-0.6,0.6,0.09,0.09,5,TX_BARK,W1,1);mbXf(&mb,st,mC(4,mT(86,L+0.3,201.5),mRY(i*M_PI/4),mRX(M_PI/2-0.6),mT(0,0,0)));}
+  for(int i=0;i<3;i++){const double a=0.9+i*1.5;const int st=mb.n;mbCyl(&mb,0,0,-1,1,0.22,0.22,7,TX_BARK,bm,1);mbXf(&mb,st,mC(3,mT(86+sin(a)*2.6,L+0.2,201.5+cos(a)*2.6),mRY(a+M_PI/2),mRX(M_PI/2)));
+    addCol((Coll){.k=1,.pc=1,.x=86+sin(a)*2.6,.z=201.5+cos(a)*2.6,.hx=1,.hz=0.22,.c=cos(a+M_PI/2),.s=sin(a+M_PI/2),.top=L+0.42});}
+  static const double TP[6][2]={{84.6,196.2},{84.6,204.6},{107.4,196.2},{107.4,204.6},{90,206},{102,206}};
+  for(int i=0;i<6;i++)bTorch(&mb,TP[i][0],TP[i][1],beachH(TP[i][0],TP[i][1]));
+  static const double LP[5][2]={{84.5,198},{84.5,205.4},{96,206.4},{107.5,205.4},{107.5,198}};
+  for(int i=0;i<5;i++){const double g=beachH(LP[i][0],LP[i][1]);mbCyl(&mb,LP[i][0],LP[i][1],g-0.4,BPLEV+3.6,0.07,0.06,5,TX_BARK,CL(0.85,0.78,0.5),0);pCirc(LP[i][0],LP[i][1],0.1,3);}
+  addStaticTo(&mb,I3,&PSTv,&nPST,&capPST);
+}
+static void bFort(void){
+  const double L=BFLEV;const Col3 lg=CL(0.86,0.74,0.56),pk=CL(1,0.38,0.72),tq=CL(0.2,0.82,0.84);
+  /* palisade, one static per side; the gate faces the party (west) */
+  for(int side=0;side<4;side++){MB mb;mbInit(&mb,32);const int alongX=side<2;const double a0=alongX?BFX0:BFZ0,a1=alongX?BFX1:BFZ1,fix=side==0?BFZ0:side==1?BFZ1:side==2?BFX0:BFX1;
+    for(double p=a0;p<=a1+0.01;p+=0.44){if(side==2&&p>198.4&&p<201.6)continue;const double x=alongX?p:fix,z=alongX?fix:p,ht=rr(3.0,3.4);
+      mbCyl(&mb,x,z,L-0.6,L+ht,0.21,0.21,6,TX_BARK,cjit(lg.r,lg.g,lg.b,0.08),0);mbCyl(&mb,x,z,L+ht,L+ht+0.45,0.21,0.0,6,TX_BARK,lg,0);}
+    {const double y=L+2.2;if(alongX)mbBox(&mb,a0,y,fix-0.3,a1,y+0.16,fix-0.22,TX_BARK,lg,NULL);else{mbBox(&mb,fix-0.3,y,a0,fix-0.22,y+0.16,a1,TX_BARK,lg,NULL);}}
+    bAdd(&mb);
+    if(side==2){bBoxCol(BFX0-0.25,BFZ0,BFX0+0.25,198.4,L+3.2);bBoxCol(BFX0-0.25,201.6,BFX0+0.25,BFZ1,L+3.2);}
+    else if(alongX){bBoxCol(BFX0,fix-0.25,BFX1,fix+0.25,L+3.2);}else{bBoxCol(fix-0.25,BFZ0,fix+0.25,BFZ1,L+3.2);}}
+  MB mb;mbInit(&mb,32);
+  /* corner towers: four posts, a deck at 4 m, a railing and a flag pole */
+  for(int cx=0;cx<2;cx++)for(int cz=0;cz<2;cz++){const double tx=cx?BFX1:BFX0,tz=cz?BFZ1:BFZ0;
+    for(int px=-1;px<=1;px+=2)for(int pz=-1;pz<=1;pz+=2)mbCyl(&mb,tx+px*1.05,tz+pz*1.05,L-0.5,L+5.1,0.14,0.13,6,TX_BARK,lg,0);
+    mbBox(&mb,tx-1.3,L+4.0,tz-1.3,tx+1.3,L+4.25,tz+1.3,TX_PLANK,CL(0.8,0.68,0.5),NULL);
+    for(int s=0;s<4;s++){const double o=s<2?(s?1.25:-1.25):0;if(s<2)mbBox(&mb,tx-1.3,L+4.95,tz+o-0.05,tx+1.3,L+5.05,tz+o+0.05,TX_BARK,lg,NULL);
+      else mbBox(&mb,tx+(s==3?1.25:-1.25)-0.05,L+4.95,tz-1.3,tx+(s==3?1.25:-1.25)+0.05,L+5.05,tz+1.3,TX_BARK,lg,NULL);}
+    mbCyl(&mb,tx+1.15,tz+1.15,L+4.25,L+7.2,0.04,0.035,5,TX_FLAT,CL(0.9,0.9,0.92),0);}
+  /* the gate: two big posts, a lintel log and the sign board */
+  for(int s=-1;s<=1;s+=2)mbCyl(&mb,BFX0,200+s*1.6,L-0.6,L+4.7,0.3,0.28,7,TX_BARK,lg,1);
+  {const int st=mb.n;mbCyl(&mb,0,0,-2.1,2.1,0.24,0.24,7,TX_BARK,lg,1);mbXf(&mb,st,mC(2,mT(BFX0,L+4.4,200),mRX(M_PI/2)));}
+  mbBox(&mb,BFX0-0.32,L+3.45,198.5,BFX0-0.2,L+4.15,201.5,TX_FLAT,pk,NULL);
+  {const int st=mb.n;mbIco(&mb,0.26,TX_BARK,CL(0.55,0.4,0.25));mbXf(&mb,st,mT(BFX0-0.4,L+3.8,198.5));}
+  {const int st=mb.n;mbIco(&mb,0.26,TX_BARK,CL(0.55,0.4,0.25));mbXf(&mb,st,mT(BFX0-0.4,L+3.8,201.5));}
+  /* tiki bar: bamboo counter, thatched roof, bottles, stools */
+  mbBox(&mb,130.4,L,198,131.2,L+1.1,202,TX_PLANK,CL(0.9,0.8,0.5),"b");mbBox(&mb,130.25,L+1.1,197.9,131.35,L+1.18,202.1,TX_PLANK,CL(0.7,0.5,0.32),NULL);
+  for(double z=198.2;z<202;z+=0.3)mbCyl(&mb,130.36,z,L,L+1.08,0.05,0.05,5,TX_FLAT,(((int)((z-198)*3.4))&1)?CL(0.86,0.8,0.42):CL(0.6,0.75,0.35),0);
+  for(int px=0;px<2;px++)for(int pz=0;pz<2;pz++)mbCyl(&mb,px?133.4:129.9,pz?202.5:197.5,L,L+2.6,0.07,0.07,5,TX_BARK,CL(0.86,0.8,0.5),0);
+  {const double y0=L+2.5,y1=L+3.5,ax=128.9,bx=134.4,az=196.6,bz=203.4,mx=131.65,mz=200;
+    mbTri(&mb,V(ax,y0,az),V(bx,y0,az),V(mx,y1,mz),TX_HAY,W1,7,1,NULL,NULL);mbTri(&mb,V(bx,y0,az),V(bx,y0,bz),V(mx,y1,mz),TX_HAY,W1,7,1,NULL,NULL);
+    mbTri(&mb,V(bx,y0,bz),V(ax,y0,bz),V(mx,y1,mz),TX_HAY,W1,7,1,NULL,NULL);mbTri(&mb,V(ax,y0,bz),V(ax,y0,az),V(mx,y1,mz),TX_HAY,W1,7,1,NULL,NULL);}
+  mbBox(&mb,133.2,L+1.2,198.2,133.5,L+1.26,201.8,TX_PLANK,W1,NULL);
+  {static const double BC[5][3]={{0.3,0.7,0.35},{0.75,0.45,0.15},{0.25,0.5,0.9},{0.95,0.85,0.4},{0.9,0.3,0.4}};
+    for(int i=0;i<10;i++){const double*c=BC[i%5];mbCyl(&mb,133.35,198.4+i*0.36,L+1.26,L+1.55,0.05,0.05,5,TX_FLAT,CL(c[0],c[1],c[2]),1);mbCyl(&mb,133.35,198.4+i*0.36,L+1.55,L+1.65,0.05,0.02,5,TX_FLAT,CL(c[0],c[1],c[2]),1);}}
+  for(int i=0;i<3;i++){const double z=198.8+i*1.2;mbCyl(&mb,129.5,z,L,L+0.7,0.05,0.05,4,TX_FLAT,CL(0.4,0.4,0.42),0);mbCyl(&mb,129.5,z,L+0.7,L+0.78,0.2,0.2,8,TX_FLAT,i==1?pk:tq,1);}
+  /* bean bags and a rug in the yard */
+  mbBox(&mb,124,L+0.01,198.4,127.4,L+0.03,201.6,TX_FLAT,CL(0.95,0.55,0.35),NULL);
+  for(int i=0;i<4;i++){const int st=mb.n;mbIco(&mb,0.45,TX_FLAT,i&1?pk:tq);mbXf(&mb,st,mC(2,mT(124.6+(i&1)*2.2,L+0.25,198.9+(i>>1)*2.2),mS(1,0.55,1)));}
+  bAdd(&mb);
+  bBoxCol(130.25,197.9,131.35,202.1,L+1.18);bBoxCol(133.1,198.1,133.6,201.9,L+1.6);
+  for(int cx=0;cx<2;cx++)for(int cz=0;cz<2;cz++)bBoxCol((cx?BFX1:BFX0)-1.2,(cz?BFZ1:BFZ0)-1.2,(cx?BFX1:BFX0)+1.2,(cz?BFZ1:BFZ0)+1.2,L+3.2);
+  for(int s=-1;s<=1;s+=2)pCirc(BFX0,200+s*1.6,0.32,L+4.7);
+}
+static void bDancer(double x,double y,double z,double yaw,int style){
+  if(nDnc>=BMAXD){return;}Dancer*d=&dnc[nDnc];memset(d,0,sizeof*d);d->x=x;d->y=y;d->z=z;d->yaw=yaw;d->style=style;d->ph=RNG();
+  d->skin=(int)floor(RNG()*5);d->hair=(int)floor(RNG()*6);d->flw=(int)floor(RNG()*4);d->name=nDnc;nDnc++;}
+static void beachBuild(void){
+  if(beachBuilt){return;}beachBuilt=1;bBuild=1;
+  const uint32_t saved=rngState;rngSeed(20260704);pcPlot=-1;
+  bMeshes();
+  /* sand, 16 m chunks; 2 m cells to z 232, then coarser under the sea */
+  double ZR[32];int nz=0;for(double z=WORLD;z<232.01;z+=2)ZR[nz++]=z;ZR[nz++]=236;ZR[nz++]=242;ZR[nz++]=250;ZR[nz++]=260;
+  for(int cx=0;cx<12;cx++){MB mb;mbInit(&mb,32);const double x0=cx*16.0;
+    for(int j=0;j<nz-1;j++)for(int i=0;i<8;i++){const double xa=x0+i*2,xb=xa+2,za=ZR[j],zb=ZR[j+1];
+      const double h00=beachH(xa,za),h10=beachH(xb,za),h01=beachH(xa,zb),h11=beachH(xb,zb),hm=(h00+h10+h01+h11)/4,k=clampd((hm-0.2)/0.6,0,1),j2=1+rr(-0.03,0.03);
+      const Col3 c=hm<-0.4?CL(0.62*j2,0.66*j2,0.62*j2):CL(lerp(0.74,1,k)*j2,lerp(0.68,1,k)*j2,lerp(0.6,1,k)*j2);
+      mbQuadN(&mb,V(xa,h00,za),V(xb,h10,za),V(xb,h11,zb),V(xa,h01,zb),TX_SAND,c,V(0,1,0),0);
+      if((cx==0&&i==0)||(cx==11&&i==7)){const double ex=cx==0?xa:xb,h0=cx==0?h00:h10,h1=cx==0?h01:h11;
+        mbQuadN(&mb,V(ex,h0,za),V(ex,h1,zb),V(ex,-3.6,zb),V(ex,-3.6,za),TX_SAND,CL(0.8,0.74,0.62),V(cx==0?-1:1,0,0),0);}}
+    /* dune grass and shells */
+    for(int k=0;k<16;k++){const double x=rr(x0,x0+16),z=WORLD+rr(0.4,6);if(bPad(x,z,84,108,195,204)>0.01||bPad(x,z,BFX0-1,BFX1+1,195,205)>0.01)continue;
+      const int st=mb.n;weeds(&mb,0,0,rr(0.4,0.95),5,cjit(0.56,0.62,0.3,0.1));mbXf(&mb,st,mT(x,beachH(x,z)-0.05,z));}
+    for(int k=0;k<6;k++){const double x=rr(x0,x0+16),z=WORLD+rr(9,19);const int st=mb.n;mbOcta(&mb,0.06,TX_FLAT,RNG()<0.5?CL(1,0.9,0.85):CL(1,0.6,0.5));mbXf(&mb,st,mC(2,mT(x,beachH(x,z)+0.01,z),mS(1.3,0.4,1)));}
+    bAdd(&mb);}
+  bStage();bFort();
+  /* palms: around the party and the fort, then up and down the shore */
+  static const double PP[8][2]={{84.2,195.6},{108.2,196},{83,205.6},{109,205.8},{124.8,196.9},{125,203.2},{118,197.5},{139.5,203}};
+  for(int i=0;i<8;i++)bPalm(PP[i][0],PP[i][1],rr(0.5,1.6),rr(-0.6,0.6));
+  double used[64][2];int nu=0;
+  for(int tries=0;tries<400&&nu<34;tries++){const double x=rr(4,188),z=WORLD+rr(1.5,7.5);if(fabs(x-96)<16||fabs(x-129)<13)continue;int ok=1;
+    for(int i=0;i<nu;i++){if(hyp2(x-used[i][0],z-used[i][1])<5){ok=0;break;}}if(!ok)continue;used[nu][0]=x;used[nu][1]=z;nu++;
+    if(nu%3==0)bUmbrella(x,z+1.5);else{bPalm(x,z,rr(0.6,1.9),rr(-0.5,0.5));if(RNG()<0.25)bSurfboard(x+rr(-1.5,1.5),z+2.2);}}
+  /* the Coconut Funworld dancers */
+  static const double FL[10][2]={{93,198.3},{95.3,198.1},{97.6,198.4},{99.2,198.2},{93.6,200.4},{96.2,200.3},{98.8,200.6},{94.3,202.4},{96.9,202.5},{99.3,202.3}};
+  for(int i=0;i<10;i++)bDancer(FL[i][0]+rr(-0.2,0.2),BPLEV+0.22,FL[i][1]+rr(-0.2,0.2),M_PI+rr(-0.4,0.4),i%5);
+  bDancer(92.2,BPLEV+0.9,195.7,0.2,0);bDancer(99.8,BPLEV+0.9,195.7,-0.2,1);
+  bDancer(BFX0,BFLEV+4.25,BFZ0,-M_PI/2-0.4,2);bDancer(BFX0,BFLEV+4.25,BFZ1,-M_PI/2+0.4,4);
+  bDancer(132.2,BFLEV,200,-M_PI/2,6);dnc[nDnc-1].name=13;
+  bDancer(96,BPLEV+0.9,194.5,0,5);dnc[nDnc-1].name=15;
+  bBuild=0;rngState=saved;
+}
+
+/* ---- drum and bass: a small sequencer on the audio clock, 174 BPM ---- */
+static void dnbStep(long k,double g,double pan,int hard){
+  const int st=(int)(k%16),bar=(int)((k/16)%8);
+  static const double ROOT[8]={41.2,41.2,49.0,36.7,41.2,41.2,55.0,49.0},CH[3]={1,1.189,1.498};
+  const double r=ROOT[bar],pc=pan*0.3;
+  if(st==0||st==10||(hard&&st==13&&(bar&1))){sndTone(0,0.24,OSC_SINE,170,44,0.55*g,pc,0);sndNoise(0,0.018,FT_HP,2500,0.7,0.12*g,pc,0);}
+  if(st==4||st==12){sndNoise(0,0.22,FT_BP,1900,0.7,0.34*g,pc,1100);sndTone(0,0.1,OSC_SINE,240,170,0.16*g,pc,0);}
+  else if(hard&&(st==7||st==9||st==15))sndNoise(0,0.07,FT_BP,2200,1,0.09*g,pc,0);
+  if(hard&&bar==7&&st>=12)sndNoise(0,0.08,FT_BP,2000+st*80,0.8,0.18*g,pc,0);
+  if(st==6||st==14)sndNoise(0,0.14,FT_HP,7500,0.7,0.07*g,clampd(pan+0.25,-1,1),0);
+  else if(!(st&1)||hard)sndNoise(0,0.03,FT_HP,9000,0.7,((st&1)?0.035:0.06)*g,clampd(pan+0.2,-1,1),0);
+  if(st==0){sndTone(0,0.62,OSC_SAW,r*2,r*2,0.06*g,clampd(pan-0.15,-1,1),0);sndTone(0,0.62,OSC_SAW,r*2*1.012,r*2*1.012,0.06*g,clampd(pan+0.15,-1,1),0);sndTone(0,0.7,OSC_SINE,r,r,0.22*g,pc,0);}
+  if(st==8&&(bar&1)){sndTone(0,0.32,OSC_SAW,r*3,r*2,0.05*g,pan,0);sndTone(0,0.36,OSC_SINE,r*1.5,r,0.16*g,pc,0);}
+  if(st==11&&hard)sndTone(0,0.2,OSC_SAW,r*4,r*2,0.045*g,pan,0);
+  if((st==3||st==11)&&(bar>=4||hard))for(int q=0;q<3;q++)sndTone(0,0.12,OSC_SQUARE,r*8*CH[q],r*8*CH[q],0.018*g,clampd(pan+(q-1)*0.3,-1,1),0);
+  if(st==0&&(bar&3)==0)for(int q=0;q<3;q++)sndTone(0,3.6,OSC_SINE,r*16*CH[q],r*16*CH[q],0.02*g,(q-1)*0.6,1);
+}
+#define BSTEP (60.0/174/4)
+static int64_t stepAt(long k){return mT0+(int64_t)floor(k*BSTEP*SR+0.5);}
+static void dnbUpdate(void){
+  const double fb=bT*174/60;
+  if(!auLive()||muted){mT0=-1;bBeat=fb;return;}
+  const double d=hyp2(PL.x-96,PL.z-197);double g=bRace?1:clampd(1-(d-14)/85,0,1);g*=g;
+  if(g<0.004){mT0=-1;bBeat=fb;return;}
+  pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);
+  if(mT0<0){mT0=now+(int64_t)(0.12*SR);mStep=0;}
+  while(stepAt(mStep)<now)mStep++;
+  const double pan=bRace?0:panOf(96,195);
+  while(stepAt(mStep)<now+(int64_t)(0.2*SR)){sndAt=stepAt(mStep);dnbStep(mStep,g*0.8,pan,bRace==2);sndAt=-1;mStep++;}
+  bBeat=(double)(now-mT0)/SR*174/60;
+}
+
+/* ---- the sea ---- */
+static double seaY(double x,double z,double*foam){
+  const double ph=(z-212)/9.0+bT*0.45+0.6*sin(x*0.031)+0.3*sin(x*0.083+1.7),fr=ph-floor(ph),c=pow(0.5+0.5*cos(TAU*fr),5);
+  const double grow=bSS(203,213,z)*(1-0.65*bSS(226,280,z)),A=0.06+0.38*grow;
+  if(foam)*foam=clampd((c-0.3)/0.45,0,1)*grow*(1-bSS(215,236,z));
+  return A*(c-0.25)+0.05*sin(x*0.9+bT*1.7)+0.04*sin(z*1.3-bT*2.1+x*0.4);
+}
+static void seaTri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double foam,int mask){
+  const double ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;
+  double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nzz=ux*vy-uy*vx;double nl=hyp3(nx,ny,nzz);if(nl==0)nl=1;if(ny<0)nl=-nl;nx/=nl;ny/=nl;nzz/=nl;
+  const double mx=(ax+bx+cx)/3,my=(ay+by+cy)/3,mz=(az+bz+cz)/3;
+  double ex=mx-CX,ey=my-CY,ez=mz-CZ;double el=hyp3(ex,ey,ez);if(el==0)el=1;ex/=el;ey/=el;ez/=el;
+  const double dn=ex*nx+ey*ny+ez*nzz;if(dn>=0)return;
+  const double dep=my-sandAt(mx,mz),dk=clampd(dep/2.5,0,1),sh=dep<0.15?(1-maxd(0,dep)/0.15)*(0.65+0.35*sin(bT*3+mx*2.3+mz*1.7)):0,fm=maxd(foam,sh*0.8);
+  double r=lerp(52,14,dk),g=lerp(196,92,dk),b=lerp(186,150,dk),a=clampd(0.55+dep*0.3,0.55,dep>2.4?1:0.9);
+  if(MODE==3){const double k=0.55+0.45*fm;setWire(60*k+190*fm,150*k+100*fm,255*k);MCR=MCG=MCB=0;MBL=0;MTWO=1;}
+  else if(MODE==RTM){r=lerp(r,245,fm);g=lerp(g,250,fm);b=lerp(b,250,fm);MCR=r;MCG=g;MCB=b;MA=maxd(a,0.92*fm);MBL=3;MTWO=1;}
+  else if(LUSHY){
+    const double ry=ey-2*dn*ny,sp=(ex-2*dn*nx)*LX+ry*LY+(ez-2*dn*nzz)*LZ,fr=0.1+0.9*pow(1+dn,4),t=ry>0?sqrt(mind(1,asin(mind(1,ry))/1.25)):0;
+    r=lerp(r,lerp(LFOG[0],LZEN[0],t),fr);g=lerp(g,lerp(LFOG[1],LZEN[1],t),fr);b=lerp(b,lerp(LFOG[2],LZEN[2],t),fr);
+    const double dif=0.84+0.3*maxd(0,nx*LX+ny*LY+nzz*LZ);r*=dif;g*=dif;b*=dif;
+    const double spec=sp>0?pow(sp,10)*0.5+pow(sp,60)*1.4:0;if(spec>0.01){r+=spec*255;g+=spec*250;b+=spec*230;a=maxd(a,mind(1,spec));}
+    r=lerp(r,248,fm);g=lerp(g,252,fm);b=lerp(b,252,fm);a=maxd(a,0.92*fm);
+    MCR=r>255?255:r;MCG=g>255?255:g;MCB=b>255?255:b;MA=a;MBL=3;MTWO=1;}
+  else{const double dif=0.75+0.35*maxd(0,nx*LX+ny*LY+nzz*LZ);r=lerp(r*0.8*dif,240,fm);g=lerp(g*0.8*dif,245,fm);b=lerp(b*0.85*dif,245,fm);MCR=mind(255,r);MCG=mind(255,g);MCB=mind(255,b);MA=maxd(a,0.9*fm);MBL=3;MTWO=1;}
+  camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(MODE==3?mask:0);MTWO=0;MBL=0;
+}
+static int seaList(double*o,int max,double a,double b,double cam){int n=0;double v=a;o[n++]=v;
+  while(v<b&&n<max){const double d=fabs(v-cam),st=d<14?1.5:d<30?3:d<56?6:12;v=(floor(v/st+1e-6)+1)*st;if(v>b)v=b;o[n++]=v;}return n;}
+static void drawSea(void){
+  if(CZ+FAR<200)return;
+  static double SXv[128],SZv[96],SY[128*96],SF[128*96],SS[128*96];
+  const int nx=seaList(SXv,128,CX-FAR,CX+FAR,CX),nz=seaList(SZv,96,200,maxd(204,CZ+FAR),CZ);
+  for(int j=0;j<nz;j++)for(int i=0;i<nx;i++){const int o=j*nx+i;SY[o]=seaY(SXv[i],SZv[j],&SF[o]);SS[o]=sandAt(SXv[i],SZv[j]);}
+  for(int j=0;j+1<nz;j++)for(int i=0;i+1<nx;i++){const int a=j*nx+i,b=a+1,c=a+nx+1,d=a+nx;
+    if(mind(mind(SS[a],SS[b]),mind(SS[c],SS[d]))>maxd(maxd(SY[a],SY[b]),maxd(SY[c],SY[d]))+0.05)continue;
+    const double x0=SXv[i],x1=SXv[i+1],z0=SZv[j],z1=SZv[j+1];
+    seaTri(x0,SY[a],z0,x1,SY[b],z0,x1,SY[c],z1,(SF[a]+SF[b]+SF[c])/3,1);seaTri(x0,SY[a],z0,x1,SY[c],z1,x0,SY[d],z1,(SF[a]+SF[c]+SF[d])/3,4);}
+}
+
+/* ---- the party: lit dance floor, string lights, lasers, fire, flags and the dancers ---- */
+static const double NEON[5][3]={{1,0.24,0.7},{0.16,0.9,1},{1,0.86,0.16},{0.6,0.24,1},{0.47,1,0.32}};
+static void glowBox(double x,double y,double z,double sx,double sy,double sz,M34 R,const double*c){drawMeshO(&M_UNIT,mC(3,mT(x,y,z),R,mS(sx,sy,sz)),DO(.lit=1,.tint=c));}
+static void drawDancer(const Dancer*d){
+  static const double SKN[5][3]={{1.2,1.0,0.86},{1.08,0.82,0.64},{0.86,0.6,0.44},{0.62,0.42,0.3},{1.25,1.08,0.95}};
+  static const double HRC[6][3]={{0.08,0.06,0.05},{0.34,0.2,0.1},{0.95,0.8,0.45},{0.72,0.26,0.1},{1,0.45,0.75},{0.2,0.8,0.8}};
+  static const double FLC[4][3]={{1,0.3,0.55},{1,0.85,0.2},{1,1,1},{1,0.5,0.15}},BRN[3]={0.5,0.32,0.17},SND[3]={0.9,0.5,0.3},BK[3]={0.1,0.1,0.12};
+  const double*SK=SKN[d->skin],*HR=HRC[d->hair],*FC=FLC[d->flw];
+  const double b=bBeat+(d->style==5?0:d->ph*0.12),pulse=fabs(sin(M_PI*b)),sw=sin(M_PI*b);
+  double sway=0,bounce=0.06*pulse,spin=0,shift=0,nod=0.1*pulse,lean=0.05,az[2]={0.25,0.25},ax[2]={0,0},ex[2]={-0.3,-0.3},leg[2]={0,0};
+  switch(d->style){
+    case 0:for(int s=0;s<2;s++){az[s]=2.5+0.3*sin(M_PI*b+s*M_PI);ex[s]=-0.35;}sway=0.06*sw;break;
+    case 1:sway=0.13*sw;for(int s=0;s<2;s++){az[s]=1.25+0.35*sin(M_PI*b*0.5+s*M_PI);ax[s]=-0.35;ex[s]=-0.5-0.4*sin(M_PI*b+s);}bounce=0.03*pulse;break;
+    case 2:az[1]=0.3;ax[1]=-(2.3+0.6*pulse);ex[1]=-0.3;az[0]=0.7;ax[0]=0.4;ex[0]=-1.7;sway=0.04*sw;break;
+    case 3:spin=b*M_PI*0.5;az[0]=az[1]=1.45;ex[0]=ex[1]=-0.2;break;
+    case 4:shift=0.25*sin(M_PI*b*0.5);for(int s=0;s<2;s++){leg[s]=-0.55*maxd(0,sin(M_PI*b+s*M_PI));ax[s]=-0.5-0.5*sin(M_PI*b+s*M_PI);ex[s]=-1.5;}break;
+    case 5:az[1]=0.55;ax[1]=-2.3;ex[1]=-2.3;az[0]=0.15;ax[0]=-0.95;ex[0]=-0.5+0.25*sin(M_PI*b*2);nod=0.22*pulse;bounce=0.03*pulse;break;
+    default:{const double sh=0.25*sin(bT*17);for(int s=0;s<2;s++){az[s]=0.25;ax[s]=-1.5+sh;ex[s]=-1.3;}sway=0.08*sw;bounce=0.02*pulse;}break;}
+  const M34 root=mC(3,mT(d->x+cos(d->yaw)*shift,d->y,d->z-sin(d->yaw)*shift),mRY(d->yaw+spin),mT(0,0,0));
+  const M34 hips=mMul(root,mC(2,mT(sway,0.9-bounce,0),mRZ(-sway*1.2)));
+  for(int s=0;s<2;s++){const double side=s?1:-1,kb=0.35*pulse*(d->style==1?0.4:1)+(leg[s]<0?-leg[s]*1.4:0);
+    const M34 hip=mMul(hips,mC(2,mT(side*0.085,0,0),mRX(-0.18*pulse+leg[s]+sway*side*0.6)));part3(hip,0,-0.22,0,0.13,0.44,0.14,TX_SKIN,SK);
+    const M34 kn=mMul(hip,mC(2,mT(0,-0.44,0),mRX(kb)));part3(kn,0,-0.2,0,0.11,0.42,0.12,TX_SKIN,SK);part3(kn,0,-0.43,0.04,0.1,0.05,0.22,TX_FLAT,SND);}
+  drawMeshO(&M_BSKIRT,mMul(hips,mT(0,0.03,0)),DO());
+  const M34 torso=mMul(hips,mC(2,mRZ(sway*1.6),mRX(lean)));
+  part3(torso,0,0.27,0,0.3,0.52,0.18,TX_SKIN,SK);
+  for(int s=-1;s<=1;s+=2)drawMeshO(&M_ICO,mMul(torso,mC(2,mT(s*0.075,0.38,0.085),mS(0.075,0.07,0.05))),DO(.tint=BRN));
+  part3(torso,0,0.39,0,0.31,0.025,0.185,TX_FLAT,BRN);
+  drawMeshO(&M_BLEI,mMul(torso,mT(0,0.5,0)),DO());
+  const M34 head=mMul(torso,mC(2,mT(0,0.62,0.01),mRX(nod)));
+  part3(head,0,0,0,0.18,0.2,0.19,TX_SKIN,SK);part3(head,0,0.08,-0.01,0.2,0.08,0.21,TX_FLAT,HR);
+  part3(mMul(head,mRX(-0.15*sw)),0,-0.12,-0.09,0.2,0.36,0.06,TX_FLAT,HR);part3(head,-0.095,-0.02,-0.02,0.03,0.2,0.15,TX_FLAT,HR);part3(head,0.095,-0.02,-0.02,0.03,0.2,0.15,TX_FLAT,HR);
+  drawMeshO(&M_OCTA,mMul(head,mC(2,mT(0.1,0.07,0.03),mS(0.06,0.06,0.06))),DO(.tint=FC));
+  part3(head,-0.045,0.02,0.096,0.03,0.025,0.01,TX_FLAT,BK);part3(head,0.045,0.02,0.096,0.03,0.025,0.01,TX_FLAT,BK);
+  if(d->style==5){part3(head,0,0.115,0,0.23,0.03,0.05,TX_FLAT,BK);part3(head,-0.11,0,0,0.05,0.11,0.11,TX_FLAT,BK);part3(head,0.11,0,0,0.05,0.11,0.11,TX_FLAT,BK);}
+  for(int s=0;s<2;s++){const double side=s?1:-1;
+    const M34 shd=mMul(torso,mC(3,mT(side*0.19,0.48,0),mRZ(side*az[s]),mRX(ax[s])));part3(shd,0,-0.13,0,0.085,0.27,0.085,TX_SKIN,SK);
+    const M34 el=mMul(shd,mC(2,mT(0,-0.27,0),mRX(ex[s])));part3(el,0,-0.12,0,0.075,0.25,0.075,TX_SKIN,SK);part3(el,0,-0.27,0,0.075,0.08,0.075,TX_SKIN,SK);
+    part3(el,0,-0.2,0,0.09,0.03,0.09,TX_FLAT,FC);}
+  if(d->style==6&&fmod(bT,6)<4){const M34 sh=mMul(torso,mT(0,0.42+0.12*sin(bT*17),0.36));part3(sh,0,0,0,0.09,0.2,0.09,TX_FLAT,FC);}
+}
+static double bulbPt(int seg,double t,double*y,double*z){
+  static const double LP[7][3]={{91.3,0,196.3},{84.5,0,198},{84.5,0,205.4},{96,0,206.4},{107.5,0,205.4},{107.5,0,198},{100.7,0,196.3}};
+  const double*a=LP[seg],*b=LP[seg+1],ya=seg==0?BPLEV+5.3:BPLEV+3.5,yb=seg==5?BPLEV+5.3:BPLEV+3.5;
+  *y=lerp(ya,yb,t)-0.7*sin(t*M_PI);*z=lerp(a[2],b[2],t);return lerp(a[0],b[0],t);}
+static void drawArch(double gx,double gz,double yaw,const double*k){
+  const double c=cos(yaw),s=sin(yaw);const M34 R=mRY(yaw);
+  for(int sd=-1;sd<=1;sd+=2){const double x=gx+c*3.1*sd,z=gz-s*3.1*sd,g=maxd(sandAt(x,z),0);glowBox(x,g+2.1,z,0.22,4.4,0.22,R,k);}
+  glowBox(gx,maxd(sandAt(gx,gz),0)+4.3,gz,6.4,0.24,0.24,R,k);}
+static void drawGate(int i,int hot){
+  const double gx=GATE[i][0],gz=GATE[i][1],px=i?GATE[i-1][0]:96,pz=i?GATE[i-1][1]:207.5,yaw=atan2(gx-px,gz-pz);
+  const double*col=hot?NEON[((int)floor(bBeat))&1?0:1]:NEON[3];double k[3];const double gl=hot?0.75+0.35*exp(-(bBeat-floor(bBeat))*3):0.55;for(int q=0;q<3;q++)k[q]=col[q]*gl;
+  drawArch(gx,gz,yaw,k);
+  if(hot){static const double WH[3]={1,1,1};glowBox(gx,maxd(sandAt(gx,gz),0)+3.85,gz,1.2,0.5,0.06,mRY(yaw),WH);}
+}
+static void drawBeach(void){
+  if(CZ<WORLD-90)return;
+  const double dp=hyp2(96-CX,200-CZ),df=hyp2(129-CX,200-CZ);
+  if(dp<110){
+    /* dance floor tiles */
+    const int bi=(int)floor(bBeat),pat=(bi/16)&3;const double hit=0.35+0.65*exp(-(bBeat-bi)*3.2);setWire(255,80,200);
+    for(int j=0;j<6;j++)for(int i=0;i<8;i++){int on,ci;
+      switch(pat){case 0:on=((i+j+bi)&1);ci=bi%5;break;case 1:{const int r=(int)floor(hyp2(i-3.5,j-2.5));on=(r==(bi%4));ci=(r+bi/4)%5;}break;
+        case 2:on=(i==(bi%8))||(j==((bi/2)%6));ci=(i+j)%5;break;default:on=hash2(i+bi*7,j,333)<0.45;ci=(int)(hash2(i,j+bi,334)*5);}
+      const double k=on?hit*1.15:0.12;double t[3];for(int q=0;q<3;q++)t[q]=NEON[ci][q]*k+0.05;
+      glowBox(92.3+i*1.05,BPLEV+0.235,197.55+j*1.0,0.96,0.03,0.92,I3,t);}
+    /* string lights */
+    setWire(255,230,120);
+    for(int sg=0;sg<6;sg++)for(int q=0;q<7;q++){double y,z;const double x=bulbPt(sg,(q+0.5)/7,&y,&z);const int ci=(sg*7+q+(int)floor(bBeat/2))%5;double t[3];for(int c=0;c<3;c++)t[c]=NEON[ci][c]*1.1;
+      drawMeshO(&M_OCTA,mC(2,mT(x,y,z),mS(0.1,0.13,0.1)),DO(.lit=1,.tint=t));}
+    /* stage par cans on the truss, and lasers out over the sea */
+    for(int q=0;q<6;q++){double t[3];const int ci=(q+(int)floor(bBeat))%5;for(int c=0;c<3;c++)t[c]=NEON[ci][c]*(0.6+0.6*hit);drawMeshO(&M_ICO,mC(2,mT(92.4+q*1.44,BPLEV+5.05,196.35),mS(0.16,0.16,0.16)),DO(.lit=1,.tint=t));}
+    setWire(120,255,140);
+    for(int q=0;q<4;q++){const double ya=sin(bT*0.7+q*1.6)*0.9,pa=-0.06+0.1*sin(bT*0.45+q),Ln=45;static const double LZ0[3]={0.05,0.55,0.12},LZ1[3]={0.5,0.08,0.45};
+      drawMeshO(&M_UNIT,mC(5,mT(96+(q-1.5)*1.2,BPLEV+5.3,196.4),mRY(ya),mRX(-pa),mT(0,0,Ln/2),mS(0.06,0.06,Ln)),DO(.lit=1,.blend=2,.tint=q&1?LZ0:LZ1));}
+    /* bonfire and torches */
+    setWire(255,160,60);
+    {static const double FO[3]={1,0.45,0.08},FY[3]={1,0.85,0.3};for(int q=0;q<5;q++){const double a=q*1.3+bT*0.7,f=0.8+0.3*sin(bT*11+q*2.1);
+        drawMeshO(&M_ICO,mC(2,mT(86+sin(a)*0.25,BPLEV+0.45+0.2*f,201.5+cos(a)*0.25),mS(0.32*f,0.7*f,0.32*f)),DO(.lit=1,.tint=FO));}
+      drawMeshO(&M_ICO,mC(2,mT(86,BPLEV+0.5,201.5),mS(0.25,0.45+0.1*sin(bT*13),0.25)),DO(.lit=1,.tint=FY));
+      static const double TP[6][2]={{84.6,196.2},{84.6,204.6},{107.4,196.2},{107.4,204.6},{90,206},{102,206}};
+      for(int q=0;q<6;q++){const double f=0.8+0.25*sin(bT*12+q*1.9);drawMeshO(&M_ICO,mC(2,mT(TP[q][0],beachH(TP[q][0],TP[q][1])+2.2+0.1*f,TP[q][1]),mS(0.13*f,0.26*f,0.13*f)),DO(.lit=1,.tint=FO));}}
+    /* the DJ's spinning records */
+    {static const double WH[3]={0.9,0.9,0.9};for(int s=-1;s<=1;s+=2)part3(mC(2,mT(96+s*1.1,BPLEV+1.96,195.1),mRY(bT*3.5*s)),0,0,0.14,0.03,0.01,0.26,TX_FLAT,WH);}
+  }
+  if(df<110){ /* flags on the fort towers */
+    static const double FA[3]={1,0.38,0.72},FB[3]={0.2,0.82,0.84};
+    for(int cx=0;cx<2;cx++)for(int cz=0;cz<2;cz++){const double tx=(cx?BFX1:BFX0)+1.15,tz=(cz?BFZ1:BFZ0)+1.15,w=0.35*sin(bT*2.3+cx*2+cz);
+      part3(mC(2,mT(tx,BFLEV+6.85,tz),mRY(M_PI/2+0.6+w)),0,0,0.5,0.03,0.6,1.0,TX_FLAT,(cx+cz)&1?FA:FB);}
+  }
+  for(int i=0;i<nDnc;i++){const Dancer*d=&dnc[i];if(hyp2(d->x-CX,d->z-CZ)<70){setWire(255,140,220);drawDancer(d);}}
+  if(bRace){setWire(255,80,220);if(bRace==1)drawGate(0,1);else for(int i=bGate;i<NGATE&&i<bGate+3;i++)drawGate(i,i==bGate);}
+  else if(dp<90){setWire(170,90,255);static const double ST[3]={0.55,0.22,0.95};drawArch(96,207.5,atan2(GATE[0][0]-96,GATE[0][1]-207.5),ST);}
+  drawSea();
+}
+
+/* ---- simulation ---- */
+static void beachReset(void){bRace=0;bDance=0;mT0=-1;bSeen=0;bBest=0;bBarCd=0;bFireCd=0;for(int i=0;i<nDnc;i++)dnc[i].lineT=0;}
+static void beachOff(void){bRace=0;bDance=0;mT0=-1;if(PL.z>WORLD-1){PL.z=WORLD-1.5;PL.y=terrainH(PL.x,PL.z);PL.vy=0;}}
+static void fmtRace(char*b,size_t n,double t){snprintf(b,n,"%d:%04.1f",(int)(t/60),fmod(t,60));}
+static void raceStart(void){
+  bRace=1;bCount=3;bGate=0;bDance=0;pSit=0;PL.crouch=0;PL.x=96;PL.z=207.5;PL.y=terrainH(96,207.5);PL.vx=PL.vz=PL.vy=0;PL.grounded=1;
+  PL.yaw=atan2(GATE[0][0]-96,GATE[0][1]-207.5);PL.pitch=0;PL.stam=100;
+  toast("DJ KOKOS DROPS THE BEAT \xc2\xb7 RACE THE BEACH!",0xffff6ad5,2.6);dSay(&dnc[nDnc-1],"Ready? Twenty gates. Stay on the beat. GO GO GO!");
+}
+static void raceUpdate(double dt){
+  if(bRace==1){const double prev=bCount;bCount-=dt;PL.x=96;PL.z=207.5;PL.vx=PL.vz=0;
+    if(ceil(prev)!=ceil(bCount)&&bCount>0)sndTone(0,0.14,OSC_SQUARE,660,660,0.08,0,0);
+    if(bCount<=0){bRace=2;bRaceT=0;sndTone(0,0.35,OSC_SQUARE,1320,1320,0.09,0,0);toast("GO!",0xffff6ad5,1.0);}return;}
+  if(bRace!=2)return;
+  bRaceT+=dt;
+  const double gx=GATE[bGate][0],gz=GATE[bGate][1];
+  if(hyp2(PL.x-gx,PL.z-gz)<3.4){bGate++;sndCheckpoint();
+    for(int i=0;i<10;i++)addPart((Part){.k=3,.x=gx+rnd(-3,3),.y=maxd(sandAt(gx,gz),0)+rnd(0.5,4),.z=gz+rnd(-1,1),.vx=rnd(-2,2),.vy=rnd(0,3),.vz=rnd(-2,2),.life=0.7,.max=0.7,.size=0.07});
+    char b[80],t[16];fmtRace(t,sizeof t,bRaceT);
+    if(bGate>=NGATE){const int pts=(int)maxd(50,900-bRaceT*6);score+=pts;const int nb=bBest<=0||bRaceT<bBest;if(nb)bBest=bRaceT;bRace=0;
+      snprintf(b,sizeof b,"FINISH %s \xc2\xb7 +%d%s",t,pts,nb?" \xc2\xb7 NEW BEST":"");toast(b,0xffff6ad5,4);
+      for(int q=0;q<6;q++)sndTone(q*0.09,0.2,OSC_SQUARE,523*pow(1.26,q%3)*(q>=3?2:1),523*pow(1.26,q%3)*(q>=3?2:1),0.06,0,0);
+      dSay(&dnc[nDnc-1],nb?"NEW RECORD! The whole beach is screaming for you!":"Nice run! Again? Talk to me any time.");}
+    else{snprintf(b,sizeof b,"GATE %d/%d \xc2\xb7 %s",bGate,NGATE,t);toast(b,0xffff6ad5,0.9);}}
+  if(bRaceT>300){bRace=0;toast("THE RACE TIMED OUT",0xffb9b39a,2);}
+}
+static void beachUpdate(double dt){
+  bT+=dt;bBarCd=maxd(0,bBarCd-dt);bFireCd=maxd(0,bFireCd-dt);
+  const double pb=bBeat;dnbUpdate();
+  if(!bSeen&&PL.z>WORLD+2){bSeen=1;score+=100;toast("THE SEA! \xc2\xb7 +100",0xff9fd8ff,2.4);}
+  /* waves crashing on the shore near you */
+  {const double ph=2/9.0+bT*0.45+0.6*sin(PL.x*0.031)+0.3*sin(PL.x*0.083+1.7);static long last=0;const long k=(long)floor(ph);
+    if(k!=last){last=k;const double d=fabs(PL.z-213);if(d<70)sndNoise(0,1.7,FT_LP,1500,0.5,0.17*clampd(1-d/70,0,1),panOf(PL.x,213),240);}}
+  if(PL.z>WORLD&&hyp2(PL.vx,PL.vz)>1){const double dep=seaY(PL.x,PL.z,NULL)-beachH(PL.x,PL.z);
+    if(dep>0.08&&frand()<dt*14)addPart((Part){.k=0,.x=PL.x+rnd(-.3,.3),.y=PL.y+dep,.z=PL.z+rnd(-.3,.3),.vx=rnd(-1,1)+PL.vx*0.2,.vy=rnd(1,2.5),.vz=rnd(-1,1)+PL.vz*0.2,.life=0.5,.max=0.5,.size=0.05,.col={0.75,0.9,1},.hasCol=1});
+    if(dep>0.08&&frand()<dt*3)sndNoise(0,0.18,FT_BP,1200,0.8,0.06,0,600);}
+  /* fire */
+  if(hyp2(PL.x-86,PL.z-201.5)<60){
+    if(frand()<dt*3)addPart((Part){.k=1,.x=86+rnd(-.2,.2),.y=BPLEV+1.2,.z=201.5+rnd(-.2,.2),.vx=rnd(-.1,.1),.vy=rnd(.6,1),.vz=rnd(-.1,.1),.life=2.4,.max=2.4,.size=rnd(.15,.25),.rot=rnd(0,TAU),.rv=.3,.grow=0.8});
+    if(frand()<dt*4)addPart((Part){.k=3,.x=86+rnd(-.3,.3),.y=BPLEV+0.8,.z=201.5+rnd(-.3,.3),.vx=rnd(-.4,.4),.vy=rnd(1.5,3),.vz=rnd(-.4,.4),.life=0.9,.max=0.9,.size=0.03});}
+  /* dancers chat when you come close */
+  for(int i=0;i<nDnc;i++){Dancer*d=&dnc[i];d->lineT=maxd(0,d->lineT-dt);
+    if(d->lineT<=0&&hyp2(PL.x-d->x,PL.z-d->z)<3.2&&fabs(PL.y-d->y)<2&&frand()<dt*0.12)dSay(d,DLINES[(int)floor(frand()*NDL)]);}
+  /* you, dancing */
+  if(bDance){if(K[KC_W]||K[KC_A]||K[KC_S]||K[KC_D]||K[KC_UP]||K[KC_DOWN]||PL.jumpBuf>0)bDance=0;
+    else if(floor(bBeat)!=floor(pb)&&bBeat>pb){PL.landDip=0.16;score+=2;bDanceN+=1;PL.stam=mind(100,PL.stam+4);
+      if(fmod(bDanceN,32)==0)toast("THE FLOOR IS YOURS \xc2\xb7 +64",0xffff6ad5,1.6);}}
+  raceUpdate(dt);
+}
+static int onFloor(void){return PL.x>91.8&&PL.x<100.2&&PL.z>197&&PL.z<203.2&&PL.y>BPLEV;}
+static int beachTarget(double best){
+  pTgtB=-1;
+  if(bRace==1){snprintf(pPrompt,sizeof pPrompt,"get ready\xe2\x80\xa6 %d",(int)ceil(bCount));return 1;}
+  if(bDance){snprintf(pPrompt,sizeof pPrompt,"*F* stop dancing \xc2\xb7 or just walk off");pTgtB=BS_DANCE;return 1;}
+  if(PL.z<WORLD-6)return 0;
+  const double fx=sin(PL.yaw),fz=cos(PL.yaw);
+  static const double SP[3][3]={{96,197.3,1.6},{129.6,200,1.2},{86,201.5,2.5}};
+  double bs=best;int bk=-1;
+  for(int i=0;i<3;i++){const double dx=SP[i][0]-PL.x,dz=SP[i][1]-PL.z,d=hyp2(dx,dz),e=d-SP[i][2];if(e>0.9)continue;const double al=d>0.01?(dx*fx+dz*fz)/d:1;if(al<0.2&&e>0.3)continue;
+    const double sc=e-0.5+(1-al);if(sc<bs){bs=sc;bk=i;}}
+  for(int i=0;i<nDnc;i++){const Dancer*d=&dnc[i];const double dx=d->x-PL.x,dz=d->z-PL.z,dd=hyp2(dx,dz);if(dd>2.1||fabs(d->y-PL.y)>1.2)continue;const double al=dd>0.01?(dx*fx+dz*fz)/dd:1;if(al<0.35)continue;
+    const double sc=dd-0.8+(1-al)*1.2;if(sc<bs){bs=sc;bk=BS_DANCER+i;}}
+  if(bk<0&&onFloor()&&best>0.6)bk=BS_FLOOR;
+  if(bk<0)return 0;
+  pTgtB=bk;
+  switch(bk){
+    case BS_DJ:snprintf(pPrompt,sizeof pPrompt,bRace?"*F* stop the race":"*F* drop the beat \xc2\xb7 start the drum and bass race");break;
+    case BS_BAR:snprintf(pPrompt,sizeof pPrompt,bBarCd<=0?"*F* order a coconut cocktail":"the bartender is shaking one up");break;
+    case BS_FIRE:snprintf(pPrompt,sizeof pPrompt,"*F* warm your hands at the bonfire");break;
+    case BS_FLOOR:snprintf(pPrompt,sizeof pPrompt,"*F* dance");break;
+    default:{const Dancer*d=&dnc[bk-BS_DANCER];snprintf(pPrompt,sizeof pPrompt,d->style==5?"*F* talk to %s":"*F* high five %s",DNAME[d->name]);}}
+  return 1;
+}
+static void beachUse(int k){
+  switch(k){
+    case BS_DJ:if(bRace){bRace=0;toast("RACE STOPPED",0xffb9b39a,1.6);}else raceStart();break;
+    case BS_BAR:if(bBarCd<=0){bBarCd=12;PL.hp=100;PL.stam=100;score+=5;sndPour();toast("A COCONUT COCKTAIL \xc2\xb7 TINY UMBRELLA INCLUDED",0xffffd27a,2.2);
+        for(int i=0;i<nDnc;i++)if(dnc[i].style==6)dSay(&dnc[i],"Coconut, pineapple, a tiny umbrella. Na zdorovya!");}break;
+    case BS_FIRE:if(bFireCd<=0){bFireCd=8;PL.hp=mind(100,PL.hp+15);toast("WARM. THE FIRE CRACKLES IN TIME WITH THE BASS.",0xffffb060,2);
+        for(int i=0;i<8;i++)addPart((Part){.k=3,.x=86,.y=BPLEV+0.8,.z=201.5,.vx=rnd(-1,1),.vy=rnd(2,4),.vz=rnd(-1,1),.life=1,.max=1,.size=0.04});}break;
+    case BS_FLOOR:bDance=1;bDanceN=0;toast("YOU DANCE. NOBODY IS FILMING. PROBABLY.",0xffff6ad5,2);break;
+    case BS_DANCE:bDance=0;break;
+    default:if(k>=BS_DANCER&&k<BS_DANCER+nDnc){Dancer*d=&dnc[k-BS_DANCER];
+        if(d->style==5)dSay(d,bRace?"Run! The bass waits for no one!":"Wanna race? Press F on my booth and I'll drop the beat.");
+        else{score+=5;sndNoise(0,0.05,FT_BP,1500,1,0.25,0,0);dSay(d,DLINES[(int)floor(frand()*NDL)]);toast("HIGH FIVE +5",0xffff6ad5,1);}}}
 }
 static void updatePeace(double dt){
   peaceT+=dt;
@@ -3425,6 +3898,7 @@ static void updatePeace(double dt){
   for(int i=0;i<nPth;i++){const PThing*t=&pth[i];if(t->k!=PK_TABLE)continue;if(hyp2(t->x-PL.x,t->z-PL.z)<30&&frand()<dt*2.5)
     addPart((Part){.k=1,.x=t->x+t->sp[0][0],.y=t->y+1.3,.z=t->z+t->sp[0][2],.vx=rnd(-.05,.05),.vy=rnd(.3,.5),.vz=rnd(-.05,.05),.life=2,.max=2,.size=rnd(.04,.07),.rot=rnd(0,TAU),.rv=.3,.grow=0.6});}
   critUpdate(dt);
+  beachUpdate(dt);
   peaceTarget();
 }
 
@@ -3505,6 +3979,7 @@ static void drawPeace(void){
   drawCritters();
   for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<70)drawGardener(&gard[i]);
   setWire(255,240,200);for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<50)drawHen(&hens[i]);
+  drawBeach();
 }
 
 /* ---- switching ---- */
@@ -3512,17 +3987,17 @@ static void togglePeace(void){
   if(gstate!=GS_PLAY||!PL.alive)return;
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();}
+    if(!peaceBuilt){peaceBuild();peaceSettle();}beachBuild();
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=0.5;pSit=0;
-    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,3);toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,4);
+    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,3);toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,4);toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 D&B RACE",0xffff6ad5,4);
     sndTone(0,0.5,OSC_SINE,523,523,0.06,0,1);sndTone(0.25,0.5,OSC_SINE,659,659,0.06,0,1);sndTone(0.5,0.9,OSC_SINE,784,784,0.06,0,1);
   }else{
-    if(pRide>=0){critDismount();}pSit=0;PL.crouch=0;spawnT=6;fpvT=18;nextObjective();
+    if(pRide>=0){critDismount();}beachOff();pSit=0;PL.crouch=0;spawnT=6;fpvT=18;nextObjective();
     toast("WAR. DRONES INBOUND.",0xffff5a3c,3);sndTone(0,0.4,OSC_SQUARE,330,220,0.06,0,0);
   }
 }
 
-static void peaceReset(void){peace=0;pSit=0;pRide=-1;for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   if(gstate==GS_ESCAPE){renderEscape();return;}
@@ -4051,10 +4526,32 @@ static void drawEscapeHUD(void){
 }
 
 /* PEACE HUD: harvest stats, basket, prompt, speech bubbles, the nearest dacha on the compass */
+static void beachLabel(const char*str,double x,double y,double z,double far,uint32_t col,double fs){
+  double pp[3];if(!projectPt(x,y,z,pp)||pp[2]>far)return;const double X=pp[0]/W*CW,Y=pp[1]/H*CH,sz=UI*fs*clampd(36/pp[2],0.55,1.3);
+  txt(str,X+1.5*UI,Y+1.5*UI,RGBA(0,0,0,.6),sz,AL_CENTER);txt(str,X,Y,col,sz,AL_CENTER);}
+static void beachHUD(double c0,double y0,double cw,double span){
+  const double s=UI,w=CW,h=CH;char b[160];
+  if(PL.z>WORLD-90){
+    beachLabel("COCONUT FUNWORLD",BFX0-0.5,BFLEV+5.6,200,100,HEX(0xff6ad5),22);
+    beachLabel("BEACH PARTY \xc2\xb7 DJ KOKOS",96,BPLEV+6.5,196.3,100,HEX(0x2fe6ff),18);
+    for(int i=0;i<nDnc;i++){const Dancer*d=&dnc[i];if(d->lineT<=0)continue;double pp[3];if(!projectPt(d->x,d->y+2.1,d->z,pp)||pp[2]>22)continue;
+      const double X=pp[0]/W*w,Y=pp[1]/H*h,fs=13*s,tw=textW(d->line,fs,0)+16*s;gAlpha=mind(1,d->lineT/0.5);
+      fillRect(X-tw/2,Y-44*s,tw,40*s,RGBA(30,12,28,.8));strokeRect(X-tw/2,Y-44*s,tw,40*s,1,RGBA(255,106,213,.6));tri2(X,Y-2*s,6*s,M_PI,RGBA(30,12,28,.8));
+      txt(DNAME[d->name],X-tw/2+8*s,Y-28*s,HEX(0xff6ad5),11*s,AL_LEFT);txt(d->line,X-tw/2+8*s,Y-11*s,HEX(0xf2efe4),fs,AL_LEFT);gAlpha=1;}}
+  if(!bSeen&&!bRace&&PL.z<WORLD-25){const double bx=96,bz=WORLD+8,an=wrapA(atan2(bx-PL.x,bz-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;
+    tri2(x,y0-18*s,6*s,M_PI,HEX(0xff6ad5));snprintf(b,sizeof b,"\xe2\x96\xb6 BEACH PARTY  %dm",(int)jsround(hyp2(bx-PL.x,bz-PL.z)));txt(b,c0,y0+62*s,HEX(0xff6ad5),13*s,AL_CENTER);}
+  if(bRace==1){snprintf(b,sizeof b,"%d",(int)ceil(bCount));txt(b,w/2,h*0.42,HEX(0xff6ad5),72*s,AL_CENTER);txt("DRUM & BASS RACE \xc2\xb7 20 GATES",w/2,h*0.42+34*s,HEX(0x2fe6ff),16*s,AL_CENTER);}
+  else if(bRace==2){const double gx=GATE[bGate][0],gz=GATE[bGate][1],an=wrapA(atan2(gx-PL.x,gz-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;char t[16];
+    tri2(x,y0-18*s,8*s,M_PI,HEX(0xff6ad5));fmtRace(t,sizeof t,bRaceT);
+    snprintf(b,sizeof b,"D&B RACE  %s  \xc2\xb7  GATE %d/%d  \xc2\xb7  %dm",t,bGate+1,NGATE,(int)jsround(hyp2(gx-PL.x,gz-PL.z)));txt(b,c0,y0+44*s,HEX(0xff6ad5),15*s,AL_CENTER);
+    if(bBest>0){fmtRace(t,sizeof t,bBest);snprintf(b,sizeof b,"BEST %s",t);txt(b,c0,y0+62*s,HEX(0x2fe6ff),12*s,AL_CENTER);}
+    snprintf(b,sizeof b,bGate==NGATE-1?"FINISH":"GATE %d",bGate+1);beachLabel(b,gx,maxd(sandAt(gx,gz),0)+5.4,gz,120,HEX(0xffffff),18);}
+}
 static void drawPeaceHUD(double c0,double y0,double cw,double span){
   const double s=UI,w=CW,h=CH;char b[160];
+  beachHUD(c0,y0,cw,span);
   /* nearest dacha you haven't visited (or the nearest one once you've seen them all) */
-  {int bi=-1;double bd=1e9;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const double d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>9){bd=d;bi=i;}}
+  if(!bRace){int bi=-1;double bd=1e9;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const double d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>9){bd=d;bi=i;}}
     if(bi>=0){const Plot*p=&plots[bi];const double an=wrapA(atan2(p->x-PL.x,p->z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
       snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",p->n,(int)jsround(bd));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}}
   /* speech bubbles over the gardeners */
@@ -4071,7 +4568,7 @@ static void drawPeaceHUD(double c0,double y0,double cw,double span){
   snprintf(b,sizeof b,"HARVEST %d \xc2\xb7 GIFTS %d \xc2\xb7 DACHAS %d/%d",pHarv,pGifts,nv,nPlots);txt(b,16*s,52*s,HEX(0xe8e4d2),13*s,AL_LEFT);
   txt("P back to war",16*s,70*s,HEX(0xb9b39a),12*s,AL_LEFT);
   /* bars */
-  txt(pRide>=0?"ON A MAMMOTH":pSit?"RESTING":"PEACEFUL",16*s,h-78*s,HEX(0x7dff8a),16*s,AL_LEFT);
+  txt(bRace==2?"RACING":bDance?"DANCING":pRide>=0?"ON A MAMMOTH":pSit?"RESTING":"PEACEFUL",16*s,h-78*s,HEX(0x7dff8a),16*s,AL_LEFT);
   bar(16*s,h-62*s,220*s,14*s,PL.hp/100,HEX(0x5fd35f));snprintf(b,sizeof b,"%d",(int)ceil(PL.hp));txt(b,246*s,h-50*s,HEX(0xe8e4d2),14*s,AL_LEFT);
   bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
   /* basket */
