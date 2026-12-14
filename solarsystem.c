@@ -25,7 +25,7 @@
  *           Arch           libxcb gmp
  * Run:
  *   ./solarsystem [--fullscreen] [--size WxH] [--res 160..1280] [--renderer 1-2]
- *                 [--date "YYYY-MM-DD HH:MM"] [--go BODY] [--fps N, 0 = uncapped]
+ *                 [--date "YYYY-MM-DD HH:MM"] [--go BODY] [--tour [STOP[.VIEW]]] [--fps N, 0 = uncapped]
  *
  * Controls: click to grab the mouse and look around (Esc lets go), W/S forward
  * and back, A/D sideways, R/F up and down, Q/E roll, arrows look too. Speed
@@ -38,6 +38,13 @@
  * Z/X zoom (a telescope), , and . slow down and speed up time, / runs it
  * backwards, Space pauses, N is now. O orbits, B labels, H help, F1/F2
  * renderer, [ ] resolution, F11 fullscreen, Ctrl+Q quits.
+ *
+ * P starts the measurement tour: it runs by itself through stops that lay
+ * true-size Earths across the Sun and the giants, Earths between Earth and the
+ * Moon, Suns between the Sun and Earth, Jupiters out to its moons, distances
+ * in AU and light-minutes, and a to-scale line-up, with a few camera views per
+ * stop (above, following; edge on; riding along; face on) that it swaps
+ * between. V swaps view, Left/Right change stop, Space holds, P or Esc leaves.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -880,7 +887,7 @@ static void drawDots(void){
 static void drawGlare(void){
   const double z=dot3(REL[SUN],CF);if(z<=0)return;double sx,sy;project(REL[SUN],&sx,&sy);
   const double o[3]={0,0,0},v=sunVisible(o,-1,-2);if(v<=0.001)return;
-  const double rs=FOC*BD[SUN].Req/len3(REL[SUN]),r1=rs*0.5+2.2,r2=W*0.09,r3=W*0.4;
+  const double rs=FOC*BD[SUN].Req/len3(REL[SUN]),r1=mind(rs*0.5,W*0.02)+2.2,r2=W*0.09,r3=W*0.4;
   for(int y=0;y<H;y++)for(int x=0;x<W;x++){const double q=hyp2(x+0.5-sx,y+0.5-sy);if(q<rs*0.98)continue;
     const double g=(1.4*exp(-(q-rs)/r1)+0.2*exp(-q/r2)+0.05*exp(-q/r3))*v;if(g<0.004)continue;
     addPx(x,y,255*g,240*g,210*g);}
@@ -1348,7 +1355,8 @@ static int rateIdx=0,rateSign=1,paused=0;
 static double unixToT(double u){return (u/86400+2440587.5-EPOCH_JD)*86400+69.184;} /* UTC -> TDB seconds from the epoch (TT-UTC 69.184 s) */
 static double tToUnix(double t){return t-69.184+(EPOCH_JD-2440587.5)*86400;}
 static double realNowT(void){struct timespec t;clock_gettime(CLOCK_REALTIME,&t);return unixToT(t.tv_sec+t.tv_nsec*1e-9);}
-static double rateNow(void){return paused?0:RATES[rateIdx]*rateSign;}
+static int touring;static double tourRate(void);
+static double rateNow(void){return paused?0:touring?tourRate():RATES[rateIdx]*rateSign;}
 static int lagging=0;
 static void advanceTime(double dt){
   const double want=simT+dt*rateNow();physSeek(want,700);
@@ -1444,16 +1452,18 @@ static void drawLabels(void){
     txt(BD[b].name,lx,ly,col,13*UI,AL_LEFT);txt(d,lx,ly+14*UI,(col&0xffffff)|0x90000000u,10*UI,AL_LEFT);}
   /* target: bracket on screen, arrow on the edge when it is not */
   double X,Y;const uint32_t tc=0xffffe14a;
-  if(toScreen(REL[target],&X,&Y)&&X>0&&Y>0&&X<CW&&Y<CH){const double r=rpxOf[target]*sc;if(r<CH*0.3)bracket(X,Y,maxd(r+7*UI,13*UI),tc);}
+  if(touring){}else if(toScreen(REL[target],&X,&Y)&&X>0&&Y>0&&X<CW&&Y<CH){const double r=rpxOf[target]*sc;if(r<CH*0.3)bracket(X,Y,maxd(r+7*UI,13*UI),tc);}
   else{const double dx=dot3(REL[target],CR),dy=-dot3(REL[target],CU);double l=hyp2(dx,dy);if(l<1e-12)l=1;const double ux=dx/l,uy=dy/l;
     const double R=mind(CW,CH)*0.42,cx=CW/2+ux*R,cy=CH/2+uy*R,s=11*UI;
     const double pts[6]={cx+ux*s,cy+uy*s,cx-uy*s*0.7-ux*s*0.6,cy+ux*s*0.7-uy*s*0.6,cx+uy*s*0.7-ux*s*0.6,cy-ux*s*0.7-uy*s*0.6};fillPoly(pts,3,tc);
     txt(BD[target].name,cx-ux*22*UI,cy-uy*22*UI+4*UI,tc,12*UI,AL_CENTER);}
 }
+static void drawTourHUD(void);
 static void drawHUD(void){
   if(showLabels)drawLabels();
   char s[256],a[96],b2[96];const double fs=14*UI,lh=18*UI;double y=26*UI;const uint32_t hi=0xffffe14a,lo=0xffd8e0ea,dim=0xb0c8d0dc;
   /* target panel */
+  if(!touring){
   const int t=target;const double d=len3(REL[t]),alt=surfAlt(t,REL[t]);
   snprintf(s,sizeof s,"TARGET  %s",BD[t].name);txt(s,16*UI,y,hi,18*UI,AL_LEFT);y+=lh*1.3;
   if(BD[t].Rpol<BD[t].Req*0.999){commas(BD[t].Req,a,sizeof a);commas(BD[t].Rpol,b2,sizeof b2);snprintf(s,sizeof s,"radius %s km (equator), %s km (pole)",a,b2);}
@@ -1466,25 +1476,30 @@ static void drawHUD(void){
   if(t!=SUN){double rv[3];sub3(BVEL[t],BVEL[BD[t].parent],rv);double rp[3];sub3(REL[t],REL[BD[t].parent],rp);fmtShortDist(len3(rp),a,sizeof a);
     snprintf(s,sizeof s,"orbits %s at %.2f km/s, %s out",BD[BD[t].parent].name,len3(rv),a);txt(s,16*UI,y,lo,fs,AL_LEFT);y+=lh;}
   txt(BD[t].fact,16*UI,y,dim,fs,AL_LEFT);
+  }
   /* status panel */
   const double rx=CW-16*UI;y=26*UI;
   {time_t u=(time_t)floor(tToUnix(simT));struct tm g;gmtime_r(&u,&g);strftime(a,sizeof a,"%Y-%m-%d %H:%M:%S UTC",&g);txt(a,rx,y,hi,18*UI,AL_RIGHT);y+=lh*1.3;}
-  if(paused)snprintf(s,sizeof s,"TIME PAUSED");else snprintf(s,sizeof s,"TIME %s%s%s",rateSign<0?"BACKWARDS ":"",RATEN[rateIdx],lagging?" (catching up)":"");
+  if(paused)snprintf(s,sizeof s,"TIME PAUSED");else if(touring){const double r=tourRate();snprintf(s,sizeof s,"TIME %s/s%s",r>=86400?(r>=604800?(r>=2592000?"30 days":"1 week"):"1 day"):r>=21600?"6 hours":r>=10800?"3 hours":"1 hour",lagging?" (catching up)":"");}
+  else snprintf(s,sizeof s,"TIME %s%s%s",rateSign<0?"BACKWARDS ":"",RATEN[rateIdx],lagging?" (catching up)":"");
   txt(s,rx,y,lo,fs,AL_RIGHT);y+=lh;
+  if(!touring){
   if(curSpeed>=1)commas(curSpeed,a,sizeof a);else snprintf(a,sizeof a,"%.3f",curSpeed);
   snprintf(s,sizeof s,"SPEED %s km/s = %.4g c  %s",a,curSpeed/CLIGHT,lightLock?"[LIGHT SPEED]":"");if(!lightLock&&!jumping&&!cruising){char q[32];snprintf(q,sizeof q,"[auto x%.3g]",speedK);strcat(s,q);}
   txt(s,rx,y,lightLock?hi:lo,fs,AL_RIGHT);y+=lh;
   fmtShortDist(maxd(0,nearAlt),a,sizeof a);snprintf(s,sizeof s,"%s above %s, riding with %s",a,BD[nearBody].name,BD[camFrame].name);txt(s,rx,y,lo,fs,AL_RIGHT);y+=lh;
   snprintf(s,sizeof s,"%s %dx%d  fov %.3g deg  %d fps",MODES[MODE],W,H,fovNow(),fps);txt(s,rx,y,dim,fs,AL_RIGHT);y+=lh;
+  }
   if(jumping){snprintf(s,sizeof s,"JUMPING TO %s",BD[goT].name);txt(s,CW/2,CH*0.78,hi,22*UI,AL_CENTER);}
   if(cruising){double to[3];sub3(jOff1,camOff,to);fmtDur(len3(to)/CLIGHT,a,sizeof a);snprintf(s,sizeof s,"AT LIGHT SPEED TO %s: %s TO GO",BD[goT].name,a);txt(s,CW/2,CH*0.78,hi,22*UI,AL_CENTER);}
-  if(showHelp){static const char*HL[]={
+  if(touring)drawTourHUD();
+  else if(showHelp){static const char*HL[]={
       "CLICK mouse look (Esc lets go)   W/S A/D R/F fly   Q/E roll   arrows look",
       "WHEEL or +/- speed   SHIFT x10   L light speed   Z/X zoom",
       "0 Sun 1 Mercury 2 Venus 3 Earth 4 Moon 5 Mars 6 Ceres 7 Jupiter 8 Saturn 9 Jupiter's moons   TAB every body",
       "G or ENTER go to target   C face it   T ride with it / the Sun",
       ", . time slower/faster   / backwards   SPACE pause   N now",
-      "O orbits   B labels   H this help   F1 POLY  F2 RAYTRACE   [ ] resolution   F11 fullscreen   CTRL+Q quit"};
+      "P measurement tour   O orbits   B labels   H this help   F1 POLY  F2 RAYTRACE   [ ] resolution   F11 fullscreen   CTRL+Q quit"};
     double yy=CH-12*UI-6*lh*0.95;for(int i=0;i<6;i++){txt(HL[i],16*UI,yy,dim,12*UI,AL_LEFT);yy+=lh*0.95;}}
 }
 
@@ -1582,15 +1597,237 @@ static void changeRes(int d){resIdx=clampi(resIdx+d,0,(int)(sizeof RES/sizeof RE
 static void setZoom(double z){zoom=clampd(z,1,4096);setRes();}
 static void pickTarget(int b){target=b;}
 static void cycleTarget(int d){int t=target;do{t=(t+d+NB)%NB;}while(!shown(t));target=t;}
+
+/* =====================================================================
+ *  MEASUREMENT TOUR (P): a run of stops that put real sizes and distances
+ *  side by side: Earths across the Sun, Earths between Earth and Moon,
+ *  Suns between Sun and Earth, Jupiters out to Callisto, and so on. Each
+ *  stop has a few camera views (above the orbit, edge-on, riding behind a
+ *  body, face-on) that the tour swaps between by itself and follows as
+ *  things move. V swaps view, Left/Right change stop, Space holds, P leaves.
+ *  Every number is worked out live from the simulation.
+ * ===================================================================== */
+enum{V_FACE,V_TOPFOLLOW,V_TOP,V_SIDE,V_CHASE};
+enum{O_NONE,O_ACROSS,O_BETWEEN,O_LINES,O_LINEUP};
+typedef struct{int kind,anchor,other;double fill;int ov,ovA,ovB,ovS,rings;}TView;
+typedef struct{const char*title;double rate;int nv;TView v[3];int lines[5];}TStop;
+static const TStop TOUR[]={
+  {"THE SUN, MEASURED IN EARTHS",3600,2,{
+    {V_FACE,SUN,0,0.78,O_ACROSS,SUN,0,EARTH,0},
+    {V_FACE,SUN,0,0.78,O_ACROSS,SUN,0,JUPITER,0}},{-1}},
+  {"THE GIANTS, MEASURED IN EARTHS",3600,3,{
+    {V_FACE,JUPITER,0,0.72,O_ACROSS,JUPITER,0,EARTH,0},
+    {V_FACE,SATURN,0,0.8,O_ACROSS,SATURN,0,EARTH,0},
+    {V_FACE,SATURN,0,0.86,O_ACROSS,SATURN,0,EARTH,1}},{-1}},
+  {"THE MOON'S ORBIT, MEASURED IN EARTHS",21600,3,{
+    {V_TOPFOLLOW,EARTH,MOON,0,O_BETWEEN,EARTH,MOON,EARTH,0},
+    {V_SIDE,EARTH,MOON,0,O_BETWEEN,EARTH,MOON,EARTH,0},
+    {V_CHASE,MOON,EARTH,0,O_BETWEEN,EARTH,MOON,EARTH,0}},{-1}},
+  {"JUPITER'S MOONS, MEASURED IN JUPITERS",10800,3,{
+    {V_TOP,JUPITER,CALLISTO,0,O_LINES,JUPITER,0,JUPITER,0},
+    {V_TOPFOLLOW,JUPITER,CALLISTO,0,O_BETWEEN,JUPITER,CALLISTO,JUPITER,0},
+    {V_CHASE,IO,JUPITER,0,O_BETWEEN,JUPITER,IO,JUPITER,0}},{IO,EUROPA,GANYMEDE,CALLISTO,-1}},
+  {"EARTH'S ORBIT, MEASURED IN SUNS",604800,3,{
+    {V_TOPFOLLOW,SUN,EARTH,0,O_BETWEEN,SUN,EARTH,SUN,0},
+    {V_SIDE,SUN,EARTH,0,O_BETWEEN,SUN,EARTH,SUN,0},
+    {V_CHASE,EARTH,SUN,0,O_BETWEEN,SUN,EARTH,SUN,0}},{-1}},
+  {"THE INNER PLANETS, IN AU AND LIGHT-MINUTES",604800,2,{
+    {V_TOP,SUN,MARS,0,O_LINES,SUN,0,0,0},
+    {V_SIDE,SUN,MARS,0,O_LINES,SUN,0,0,0}},{MERCURY,VENUS,EARTH,MARS,-1}},
+  {"OUT TO SATURN",2592000,2,{
+    {V_TOP,SUN,SATURN,0,O_LINES,SUN,0,0,0},
+    {V_CHASE,SATURN,SUN,0,O_LINES,SUN,0,0,0}},{EARTH,CERES,JUPITER,SATURN,-1}},
+  {"EVERYTHING, TO SCALE",3600,1,{
+    {V_FACE,EARTH,0,0.3,O_LINEUP,0,0,0,0}},{-1}},
+};
+#define NSTOPS ((int)(sizeof TOUR/sizeof TOUR[0]))
+#define VIEW_SECS 10.0
+#define BLEND_SECS 3.2
+static int touring=0,tStop=0,tView=0,tHold=0;static double tViewT=0,tBlendT=0,tO0[3],tF0[3],tU0[3];
+static int saveRateIdx=0,saveSign=1;
+static double tourRate(void){return TOUR[tStop].rate;}
+static const TView*curView(void){return &TOUR[tStop].v[tView];}
+static void tourBeginView(void){ /* re-anchor and remember where the camera is, to blend from */
+  setFrame(curView()->anchor);memcpy(tO0,camOff,sizeof tO0);memcpy(tF0,CF,sizeof tF0);memcpy(tU0,CU,sizeof tU0);tBlendT=0;tViewT=0;}
+static void tourGoto(int stop,int view){tStop=(stop+NSTOPS)%NSTOPS;tView=(view+TOUR[tStop].nv)%TOUR[tStop].nv;tourBeginView();}
+static void tourStart(int stop){if(touring)return;touring=1;saveRateIdx=rateIdx;saveSign=rateSign;jumping=cruising=0;faceTarget=0;set3(vel,0,0,0);setZoom(1);paused=0;tourGoto(stop,0);}
+static void tourStop(void){if(!touring)return;touring=0;rateIdx=saveRateIdx;rateSign=saveSign;target=camFrame;}
+/* orbit-plane normal of c around a (ecliptic north for the Sun's family when c is absent) */
+static void planeNormal(int a,int c,double*n){
+  if(c<=0||c==a){set3(n,0,0,1);return;}
+  double r[3],v[3];sub3(REL[c],REL[a],r);sub3(BVEL[c],BVEL[a],v);cross3(r,v,n);norm3(n);}
+/* where the camera wants to be (offset from the anchor) and how it wants to look */
+static void tourCamera(const TView*v,double*off,double*F,double*U){
+  const double hh=atan(HH/FOC),hw=atan(HW/FOC),z[3]={0,0,1};const int a=v->anchor;double look[3];
+  switch(v->kind){
+  case V_FACE:{double s[3],d[3],side[3];
+    if(a==SUN)sub3(REL[EARTH],REL[SUN],s);else sub3(REL[SUN],REL[a],s);norm3(s);cross3(s,z,side);norm3(side);
+    const double up=a==SATURN?(dot3(s,BZ[SATURN])<0?-0.5:0.5):0;
+    for(int k=0;k<3;k++)d[k]=s[k]*cos(32*DEG)+side[k]*sin(32*DEG)+z[k]*0.12+(a==SATURN?BZ[SATURN][k]*up:0);norm3(d);
+    const double R=v->rings?RING_OUT:BD[a].Req,ang=atan(tan(hw)*v->fill),dist=R/sin(ang);
+    for(int k=0;k<3;k++){off[k]=d[k]*dist;F[k]=-d[k];}memcpy(U,a==SATURN?BZ[SATURN]:z,sizeof(double)*3);break;}
+  case V_TOPFOLLOW:case V_TOP:{const int c=v->other;double n[3],r[3],mid[3];
+    if(a==JUPITER)memcpy(n,BZ[JUPITER],sizeof n);else if(a==SUN&&v->kind==V_TOP)set3(n,0,0,1);else planeNormal(a,c,n);
+    sub3(REL[c],REL[a],r);const double L=len3(r);
+    if(v->kind==V_TOPFOLLOW){for(int k=0;k<3;k++)mid[k]=r[k]*0.12;const double h=L*1.18/tan(hh);
+      for(int k=0;k<3;k++){off[k]=mid[k]+n[k]*h;F[k]=-n[k];}double rd[3]={r[0]/L,r[1]/L,r[2]/L};double mn[3]={-n[0],-n[1],-n[2]};cross3(rd,mn,U);}
+    else{const double ext=(a==SUN?L*(c==SATURN?1.1:1.62):L*1.12),h=ext/tan(hh);
+      for(int k=0;k<3;k++){off[k]=n[k]*h;F[k]=-n[k];}double y[3]={0,1,0};const double dd=dot3(y,n);for(int k=0;k<3;k++)U[k]=y[k]-n[k]*dd;norm3(U);}
+    return;}
+  case V_SIDE:{const int c=v->other;double n[3],r[3],p[3];
+    if(a==SUN&&TOUR[tStop].lines[0]>=0)set3(n,0,0,1);else planeNormal(a,c,n);
+    sub3(REL[c],REL[a],r);const double L=len3(r);const double ext=(TOUR[tStop].lines[0]>=0?L*1.62:L*0.5*1.25);double rd[3]={r[0]/L,r[1]/L,r[2]/L};cross3(rd,n,p);
+    const double dist=ext/tan(hw);const double ctr=TOUR[tStop].lines[0]>=0?0:0.5;
+    for(int k=0;k<3;k++){off[k]=r[k]*ctr+p[k]*dist+n[k]*dist*0.16;look[k]=r[k]*ctr-off[k];}
+    memcpy(F,look,sizeof look);norm3(F);memcpy(U,n,sizeof(double)*3);return;}
+  case V_CHASE:{const int o=v->other;double b[3],n[3],side[3],u[3];sub3(REL[a],REL[o],b);const double L=len3(b);for(int k=0;k<3;k++)b[k]/=L;
+    planeNormal(o==SUN?SUN:o,a,n);if(o==SUN)set3(n,0,0,1);cross3(b,n,side);norm3(side);
+    if(o!=SUN){double s[3];sub3(REL[SUN],REL[o],s);norm3(s);if(dot3(side,s)<0)for(int k=0;k<3;k++)side[k]=-side[k];} /* swing round to where the big one is lit */
+    for(int k=0;k<3;k++)u[k]=b[k]+side[k]*(o==SUN?0.38:0.9)+n[k]*0.16;norm3(u);
+    const double dist=BD[a].Req/tan(hw*0.22);for(int k=0;k<3;k++){off[k]=u[k]*dist;look[k]=REL[o][k]-(REL[a][k]+off[k]);}
+    memcpy(F,look,sizeof look);norm3(F);memcpy(U,n,sizeof(double)*3);return;}
+  }
+}
+static void tourUpdate(double dt){
+  if(!tHold){tViewT+=dt;if(tViewT>VIEW_SECS){if(tView+1<TOUR[tStop].nv)tourGoto(tStop,tView+1);else tourGoto(tStop+1,0);}}
+  tBlendT+=dt;
+  double off[3],F[3],U[3];tourCamera(curView(),off,F,U);
+  const double u=clampd(tBlendT/BLEND_SECS,0,1),s=u*u*(3-2*u);
+  if(u<1){const double r0=maxd(len3(tO0),1),r1=maxd(len3(off),1),r=exp(lerp(log(r0),log(r1),s));double d[3];
+    for(int k=0;k<3;k++)d[k]=lerp(tO0[k]/r0,off[k]/r1,s);if(len3(d)<1e-6)for(int k=0;k<3;k++)d[k]=off[k]/r1;norm3(d);
+    for(int k=0;k<3;k++){camOff[k]=d[k]*r;CF[k]=lerp(tF0[k],F[k],s);CU[k]=lerp(tU0[k],U[k],s);}
+    if(len3(CF)<1e-6)memcpy(CF,F,sizeof CF);if(len3(CU)<1e-6)memcpy(CU,U,sizeof CU);}
+  else{memcpy(camOff,off,sizeof camOff);memcpy(CF,F,sizeof CF);memcpy(CU,U,sizeof CU);}
+  {double c[3];cross3(CF,CU,c);if(len3(c)<1e-6){double alt[3]={1,0,0};memcpy(CU,alt,sizeof CU);}}
+  orthoCam();placeCamera();curSpeed=0;target=curView()->anchor;
+}
+
+/* ---- overlays (window resolution) ---- */
+static void ring2D(double x,double y,double r,double lw,uint32_t c){
+  if(r<1.2){fillPoly((double[]){x-0.8,y-0.8,x+0.8,y-0.8,x+0.8,y+0.8,x-0.8,y+0.8},4,c);return;}
+  const int n=(int)clampd(r*0.7,10,64);double px=x+r,py=y;for(int i=1;i<=n;i++){const double a=TAU*i/n,qx=x+r*cos(a),qy=y+r*sin(a);thickLine(px,py,qx,qy,lw,c);px=qx;py=qy;}}
+static int scr2(const double*p,double*X,double*Y,double*k){double x,y;const double z=project(p,&x,&y);if(z<=0)return 0;*X=x*CW/W;*Y=y*CH/H;if(k)*k=FOC/z*CW/W;return 1;}
+static void label2(const char*s,double x,double y,uint32_t c,double sz){txt(s,x,y,c,sz,AL_CENTER);}
+/* beads: copies of body s (true size) laid along the segment p0->p1 (camera-relative), as many as fit */
+static int beads(const double*p0,const double*p1,int s,uint32_t col){
+  double d[3];sub3(p1,p0,d);const double L=len3(d),D=2*BD[s].Req;const int n=(int)floor(L/D+1e-9);if(n<1||n>3000)return n;
+  for(int i=0;i<n;i++){double c[3];for(int k=0;k<3;k++)c[k]=p0[k]+d[k]/L*D*(i+0.5)+(L-n*D)/2*d[k]/L;double X,Y,K;if(!scr2(c,&X,&Y,&K))continue;
+    ring2D(X,Y,BD[s].Req*K,maxd(1,1.1*UI),col);}
+  return n;}
+static double lineLabelAt=0.5;
+static void measureLine(const double*p0,const double*p1,uint32_t col,const char*l1,const char*l2){
+  double X0,Y0,X1,Y1;if(!scr2(p0,&X0,&Y0,NULL)||!scr2(p1,&X1,&Y1,NULL))return;
+  thickLine(X0,Y0,X1,Y1,maxd(1.2,1.4*UI),col);const double dx=X1-X0,dy=Y1-Y0,l=maxd(1,hyp2(dx,dy)),nx=-dy/l*7*UI,ny=dx/l*7*UI;
+  thickLine(X0-nx,Y0-ny,X0+nx,Y0+ny,maxd(1.2,1.4*UI),col);thickLine(X1-nx,Y1-ny,X1+nx,Y1+ny,maxd(1.2,1.4*UI),col);
+  const double mx=lerp(X0,X1,lineLabelAt),my=lerp(Y0,Y1,lineLabelAt),sg=ny>0?-1:1;
+  if(l1)label2(l1,mx+nx*2.6*sg,my+ny*2.6*sg,col|0xff000000u,13*UI);if(l2)label2(l2,mx+nx*2.6*sg,my+ny*2.6*sg+15*UI,(col&0xffffff)|0xc0000000u,11*UI);}
+/* a body drawn flat on the screen, lit from the upper left, with its real map; Saturn gets its rings */
+static void disc2D(int b,double cx,double cy,double r,double spin){
+  const double L[3]={-0.55,0.45,0.70},tilt=22*DEG;const double ext=b==SATURN?r*RING_OUT/BD[b].Req:r;
+  const int x0=(int)floor(cx-ext),x1=(int)ceil(cx+ext),y0=(int)floor(cy-ext),y1=(int)ceil(cy+ext);
+  for(int y=maxd(0,y0);y<=y1&&y<CH;y++)for(int x=maxd(0,x0);x<=x1&&x<CW;x++){
+    const double nx=(x+0.5-cx)/r,ny=-(y+0.5-cy)/r,q=nx*nx+ny*ny;double col[3];int have=0;double zp=-1e9;
+    if(q<=1){const double nz=sqrt(1-q);zp=nz;
+      /* body frame: spin axis tipped toward the viewer by tilt */
+      const double by=ny*cos(tilt)+nz*sin(tilt),bz=-ny*sin(tilt)+nz*cos(tilt);
+      const double lat=asin(clampd(by,-1,1)),lon=atan2(nx,bz)+spin;double c[3],sp;mapSample(b,lat,remainder(lon,TAU),c,&sp);
+      double k;if(b==SUN)k=0.5+0.6*sqrt(nz);else k=maxd(0,nx*L[0]+ny*L[1]+nz*L[2])*1.12+0.05;
+      for(int i=0;i<3;i++)col[i]=c[i]*k;have=1;}
+    if(b==SATURN){ /* ring plane through the centre, tipped toward us by tilt: ny*cos(t) + z*sin(t) = 0 */
+      const double z=-ny*cos(tilt)/sin(tilt),rr=hyp3(nx,ny,z)*BD[b].Req;double rc[3];const double al=ringAt(rr,rc);
+      if(al>0&&(!have||z>zp)){double bg[3];if(have)memcpy(bg,col,sizeof bg);else{const uint32_t p=fb[(size_t)y*CW+x];set3(bg,(p>>16)&255,(p>>8)&255,p&255);}
+        for(int i=0;i<3;i++)col[i]=bg[i]*(1-al)+rc[i]*0.95*al;have=1;}}
+    if(have)fb[(size_t)y*CW+x]=PACK(clampd(col[0],0,255),clampd(col[1],0,255),clampd(col[2],0,255));}
+}
+static void drawLineup(void){
+  for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const uint32_t p=fb[i];fb[i]=((p>>3)&0x1f1f1f);} /* dim the sky */
+  const double k=0.075*CW/BD[JUPITER].Req,cy=CH*0.5,sunR=BD[SUN].Req*k;
+  disc2D(SUN,CW*0.13-sunR,cy,sunR,0);
+  static const int ORD[]={MERCURY,VENUS,EARTH,MOON,MARS,CERES,IO,EUROPA,GANYMEDE,CALLISTO,JUPITER,SATURN};
+  double gap=0;for(int i=0;i<12;i++){const int b=ORD[i];gap+=2*(b==SATURN?RING_OUT:BD[b].Req)*k;}
+  const double x0=CW*0.15,space=(CW*0.985-x0-gap)/11;double x=x0;
+  for(int i=0;i<12;i++){const int b=ORD[i];const double R=BD[b].Req*k,ext=b==SATURN?RING_OUT*k:R;x+=ext;disc2D(b,x,cy,maxd(R,0.6),0.6*i);
+    char s[96],c[64];commas(2*BD[b].Req,c,sizeof c);const uint32_t lc=(BCOL[b]&0xffffff)|0xff000000u;
+    const double ly=(i%2)?cy+maxd(ext,R)+40*UI:cy-maxd(R,ext*0.3)-26*UI-(R<20?18*UI:0);
+    txt(BD[b].name,x,ly,lc,12*UI,AL_CENTER);snprintf(s,sizeof s,"%s km",c);txt(s,x,ly+13*UI,0xc0d8e0ea,10*UI,AL_CENTER);
+    if(R<6*UI)thickLine(x,(i%2)?cy+R+3:cy-R-3,x,(i%2)?ly-12*UI:ly+16*UI,1,0x80ffffff);
+    x+=ext+space;}
+  txt("Sun",CW*0.06,cy-CH*0.3,0xffffd27a,16*UI,AL_CENTER);{char s[96],c[64];commas(2*BD[SUN].Req,c,sizeof c);snprintf(s,sizeof s,"%s km",c);txt(s,CW*0.06,cy-CH*0.3+15*UI,0xc0d8e0ea,11*UI,AL_CENTER);}
+}
+static const char*nm(int b){return b==SUN?"The Sun":b==MOON?"The Moon":BD[b].name;}
+static void tourOverlay(char lines[][160],int*nl){
+  const TStop*S=&TOUR[tStop];const TView*v=curView();char a[96],b[96];*nl=0;
+  const uint32_t bc=0xb8ffe14a;
+  switch(v->ov){
+  case O_ACROSS:{const int A=v->ovA,s=v->ovS;const double R=v->rings?RING_OUT:BD[A].Req;double p0[3],p1[3];
+    for(int k=0;k<3;k++){p0[k]=REL[A][k]-CR[k]*R;p1[k]=REL[A][k]+CR[k]*R;}
+    beads(p0,p1,s,bc);const double nAcross=2*R/(2*BD[s].Req),vol=pow(BD[A].Req/BD[s].Req,2)*BD[A].Rpol/BD[s].Rpol;
+    snprintf(a,sizeof a,"%.1f %s across",nAcross,BD[s].name);measureLine(p0,p1,0xffffe14a,NULL,NULL);
+    if(v->rings){commas(2*RING_OUT,b,sizeof b);snprintf(lines[(*nl)++],160,"Saturn's main rings are %s km across: %.1f Earths side by side.",b,nAcross);
+      snprintf(lines[(*nl)++],160,"Yet most of the ring sheet is only about 10 to 100 metres thick.");}
+    else{commas(2*BD[A].Req,b,sizeof b);snprintf(lines[(*nl)++],160,"%s is %s km wide at the equator: %.1f %ss side by side.",nm(A),b,nAcross,BD[s].name);
+      if(vol>1.5){commas(vol,b,sizeof b);snprintf(lines[(*nl)++],160,"By volume about %s %ss would fit inside.",b,BD[s].name);}
+      if(A==SUN&&s==EARTH){fmtAngle(2*asin(BD[SUN].Req/len3((double[]){REL[EARTH][0]-REL[SUN][0],REL[EARTH][1]-REL[SUN][1],REL[EARTH][2]-REL[SUN][2]})),b,sizeof b);
+        snprintf(lines[(*nl)++],160,"From Earth it looks %s wide, about the same as the Moon.",b);}
+      if(A==SATURN){snprintf(lines[(*nl)++],160,"Saturn spins so fast it is %.0f%% wider at the equator than pole to pole.",(BD[SATURN].Req/BD[SATURN].Rpol-1)*100);}}
+    break;}
+  case O_BETWEEN:{const int A=v->ovA,B=v->ovB,s=v->ovS;double d[3],p0[3],p1[3];sub3(REL[B],REL[A],d);const double L=len3(d);
+    for(int k=0;k<3;k++){p0[k]=REL[A][k]+d[k]/L*BD[A].Req;p1[k]=REL[B][k]-d[k]/L*BD[B].Req;}
+    const int n=v->kind==V_CHASE?(int)floor(hyp3(p1[0]-p0[0],p1[1]-p0[1],p1[2]-p0[2])/(2*BD[s].Req)):beads(p0,p1,s,bc);const double cc=L/(2*BD[s].Req);
+    commas(L,a,sizeof a);char l1[128],l2[128];snprintf(l1,sizeof l1,"%s km",a);snprintf(l2,sizeof l2,"%.1f %s diameters",cc,BD[s].name);
+    measureLine(REL[A],REL[B],0xffffe14a,l1,l2);
+    snprintf(lines[(*nl)++],160,"%s to %s: %s km centre to centre = %.1f %s diameters.",nm(A),B==MOON?"the Moon":B==SUN?"the Sun":BD[B].name,a,cc,BD[s].name);
+    snprintf(lines[(*nl)++],160,"%d %ss fit in the gap between them.",n,BD[s].name);
+    fmtDur(L/CLIGHT,b,sizeof b);
+    if(A==SUN&&B==EARTH){snprintf(lines[(*nl)++],160,"That is %.4f AU; sunlight takes %s, and it is %.0f Earth diameters.",L/AU,b,L/(2*BD[EARTH].Req));}
+    else{double rv[3];sub3(BVEL[B],BVEL[A],rv);snprintf(lines[(*nl)++],160,"Light crosses it in %s. %s moves along at %.2f km/s.",b,nm(B),len3(rv));}
+    break;}
+  case O_LINES:{const int A=v->ovA;int any=0;
+    for(int i=0;i<5&&S->lines[i]>=0;i++){const int B=S->lines[i];double d[3];sub3(REL[B],REL[A],d);const double L=len3(d);char l1[128],l2[128];
+      const uint32_t col=(BCOL[B]&0xffffff)|0xe0000000u;
+      if(A==SUN){fmtDur(L/CLIGHT,b,sizeof b);snprintf(l1,sizeof l1,"%.2f AU",L/AU);snprintf(l2,sizeof l2,"light %s",b);}
+      else{snprintf(l1,sizeof l1,"%.1f %s diameters",L/(2*BD[A].Req),BD[A].name);fmtShortDist(L,b,sizeof b);snprintf(l2,sizeof l2,"%s",b);}
+      lineLabelAt=0.72;measureLine(REL[A],REL[B],col,l1,l2);lineLabelAt=0.5;any=1;}
+    (void)any;
+    if(A==SUN&&S->lines[0]==MERCURY){snprintf(lines[(*nl)++],160,"1 AU is Earth's average distance from the Sun: 149,597,871 km.");
+      snprintf(lines[(*nl)++],160,"Sunlight reaches Mercury in about 3 minutes and Mars in about 13.");}
+    else if(A==SUN){snprintf(lines[(*nl)++],160,"Jupiter is about 5 AU out and Saturn about 9.5: past Mars the gaps get huge.");
+      snprintf(lines[(*nl)++],160,"Light from the Sun needs well over an hour to reach Saturn.");}
+    else{snprintf(lines[(*nl)++],160,"Io, Europa and Ganymede are locked in a 1:2:4 rhythm of orbits.");
+      double d[3];sub3(REL[CALLISTO],REL[JUPITER],d);snprintf(lines[(*nl)++],160,"Callisto circles %.1f Jupiter diameters out; Ganymede is bigger than Mercury.",len3(d)/(2*BD[JUPITER].Req));}
+    break;}
+  case O_LINEUP:drawLineup();
+    snprintf(lines[(*nl)++],160,"Sizes to scale. The Sun is 109 Earths wide, 9.7 Jupiters wide.");
+    snprintf(lines[(*nl)++],160,"Ceres, the biggest thing in the asteroid belt, is about a quarter of the Moon's width.");break;
+  }
+}
+static void drawTourHUD(void){
+  char lines[6][160];int nl=0;tourOverlay(lines,&nl);
+  const TStop*S=&TOUR[tStop];const double lh=19*UI,bw=mind(CW*0.9,900*UI),bh=(nl+2)*lh+26*UI,bx=(CW-bw)/2,by=CH-bh-16*UI;
+  {const double p[8]={bx,by,bx+bw,by,bx+bw,by+bh,bx,by+bh};fillPoly(p,4,0xa0000000u);}
+  double y=by+24*UI;txt(S->title,CW/2,y,0xffffe14a,20*UI,AL_CENTER);y+=lh*1.25;
+  for(int i=0;i<nl;i++){txt(lines[i],CW/2,y,0xffd8e0ea,14*UI,AL_CENTER);y+=lh;}
+  static const char*VN[]={"face on","from above, following","from above","edge on","riding along"};
+  char s[200];snprintf(s,sizeof s,"TOUR %d/%d   view %d/%d: %s   %s   V view   LEFT/RIGHT stop   SPACE %s   P leave",tStop+1,NSTOPS,tView+1,S->nv,VN[curView()->kind],
+    tHold?"[HELD]":"",tHold?"go on":"hold");
+  txt(s,CW/2,by+bh-8*UI,0xa0c8d0dc,11*UI,AL_CENTER);
+}
 static int ctrlDown=0,shiftDown=0;
 static void keyEvent(xcb_keysym_t ks,int down,int rep){
   int k=-1;
   switch(ks){case 'w':k=KW;break;case 'a':k=KA;break;case 's':k=KS;break;case 'd':k=KD;break;case 'r':k=KR;break;case 'f':k=KF;break;case 'q':k=KQ;break;case 'e':k=KE;break;
     case XK_Up:k=KUP;break;case XK_Down:k=KDOWN;break;case XK_Left:k=KLEFT;break;case XK_Right:k=KRIGHT;break;case XK_Shift_L:case XK_Shift_R:k=KSHIFT;shiftDown=down;break;}
   if(ks==XK_Control_L||ks==XK_Control_R)ctrlDown=down;
+  if(touring&&(k==KLEFT||k==KRIGHT||k==KUP||k==KDOWN))k=-1; /* arrows drive the tour */
   if(k>=0&&!(ctrlDown&&ks=='q'))K[k]=down;
   if(!down)return;
   if(ctrlDown&&ks=='q'){running=0;return;}
+  if(ks=='p'&&!rep){if(touring)tourStop();else tourStart(0);return;}
+  if(touring){switch(ks){
+    case XK_Right:tourGoto(tStop+1,0);return;case XK_Left:tourGoto(tStop-1,0);return;
+    case 'v':tourGoto(tStop,tView+1);return;case ' ':if(!rep)tHold=!tHold;return;
+    case XK_Escape:tourStop();releaseMouse();return;
+    case 'g':case XK_Return:case XK_KP_Enter:case 'c':case 't':case 'l':case 'z':case 'x':case ',':case '.':case '/':case 'n':return;}}
   switch(ks){
     case '0':pickTarget(SUN);break;case '1':pickTarget(MERCURY);break;case '2':pickTarget(VENUS);break;case '3':pickTarget(EARTH);break;case '4':pickTarget(MOON);break;
     case '5':pickTarget(MARS);break;case '6':pickTarget(CERES);break;case '7':pickTarget(JUPITER);break;case '8':pickTarget(SATURN);break;
@@ -1618,7 +1855,7 @@ static void mouseMotion(int x,int y,uint16_t seq){
     if((int16_t)(uint16_t)(seq-warpSeq)>=0){warpPending=0;lastMX=CW/2;lastMY=CH/2;}}
   const int dx=x-lastMX,dy=y-lastMY;lastMX=x;lastMY=y;
   if((dx||dy)&&faceTarget)faceTarget=0;
-  if(!jumping&&!cruising){const double s=SENS/sqrt(zoom);double u[3],r[3];memcpy(u,CU,sizeof u);memcpy(r,CR,sizeof r);turnCam(u,-dx*s);turnCam(r,-dy*s);}
+  if(!jumping&&!cruising&&!touring){const double s=SENS/sqrt(zoom);double u[3],r[3];memcpy(u,CU,sizeof u);memcpy(r,CR,sizeof r);turnCam(u,-dx*s);turnCam(r,-dy*s);}
   if(!warpPending&&(abs(x-CW/2)>CW/4||abs(y-CH/2)>CH/4))warpCenter();
 }
 
@@ -1706,18 +1943,19 @@ static void update(double dt){
     if(K[KLEFT]||K[KRIGHT])turnCam(u,(K[KLEFT]-K[KRIGHT])*a);
     if(K[KUP]||K[KDOWN])turnCam(r,(K[KUP]-K[KDOWN])*a);
     if(K[KQ]||K[KE])turnCam(f,(K[KE]-K[KQ])*dt*1.5);}
+  if(touring){tourUpdate(dt);nearestSurface();return;}
   nearestSurface();moveCamera(dt);nearestSurface();
   if(faceTarget&&!jumping&&!cruising){double t[3]={REL[target][0],REL[target][1],REL[target][2]};norm3(t);lookToward(t,mind(1,dt*5));if(angle3(t,CF)<1e-6||K[KUP]||K[KDOWN]||K[KLEFT]||K[KRIGHT])faceTarget=0;}
 }
 static void usage(void){
   puts("usage: solarsystem [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800|960|1280] [--renderer 1-2]\n"
-       "                   [--date \"YYYY-MM-DD HH:MM\" (UTC)] [--go BODY] [--fps N (0 = uncapped)] [--shot FILE.ppm]");
+       "                   [--date \"YYYY-MM-DD HH:MM\" (UTC)] [--go BODY] [--tour [STOP[.VIEW]]] [--fps N (0 = uncapped)] [--shot FILE.ppm [--wait SECONDS]]");
 }
 static int bodyByName(const char*n){for(int b=0;b<NB;b++)if(shown(b)&&!strcasecmp(n,BD[b].name))return b;return -1;}
 static void savePPM(const char*fn){FILE*f=fopen(fn,"wb");if(!f)return;fprintf(f,"P6\n%d %d\n255\n",CW,CH);
   for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const uint32_t p=fb[i];const unsigned char c[3]={(unsigned char)(p>>16),(unsigned char)(p>>8),(unsigned char)p};fwrite(c,1,3,f);}fclose(f);}
 int main(int argc,char**argv){
-  const char*shot=NULL;int go=-1;double startT=1e300;
+  const char*shot=NULL;int go=-1,tourAt=-1,tourViewAt=0;double startT=1e300,shotWait=0;
   for(int i=1;i<argc;i++){
     if(!strcmp(argv[i],"--fullscreen")||!strcmp(argv[i],"-f"))wantFullscreen=1;
     else if(!strcmp(argv[i],"--size")&&i+1<argc){int w,h;if(sscanf(argv[++i],"%dx%d",&w,&h)==2&&w>=160&&h>=120){CW=w;CH=h;}}
@@ -1726,6 +1964,8 @@ int main(int argc,char**argv){
     else if(!strcmp(argv[i],"--fps")&&i+1<argc){fpsCap=atof(argv[++i]);}
     else if(!strcmp(argv[i],"--go")&&i+1<argc){go=bodyByName(argv[++i]);if(go<0){fprintf(stderr,"solarsystem: no body called %s\n",argv[i]);return 2;}}
     else if(!strcmp(argv[i],"--shot")&&i+1<argc){shot=argv[++i];}
+    else if(!strcmp(argv[i],"--wait")&&i+1<argc){shotWait=atof(argv[++i]);}
+    else if(!strcmp(argv[i],"--tour")){tourAt=0;tourViewAt=0;if(i+1<argc&&argv[i+1][0]>='0'&&argv[i+1][0]<='9'){int a=1,b=1;sscanf(argv[++i],"%d.%d",&a,&b);tourAt=a-1;tourViewAt=b-1;}}
     else if(!strcmp(argv[i],"--date")&&i+1<argc){struct tm g;memset(&g,0,sizeof g);const char*s=argv[++i];
       if(sscanf(s,"%d-%d-%d %d:%d",&g.tm_year,&g.tm_mon,&g.tm_mday,&g.tm_hour,&g.tm_min)<3&&sscanf(s,"%d-%d-%dT%d:%d",&g.tm_year,&g.tm_mon,&g.tm_mday,&g.tm_hour,&g.tm_min)<3){usage();return 2;}
       g.tm_year-=1900;g.tm_mon-=1;startT=unixToT((double)timegm(&g));}
@@ -1751,7 +1991,8 @@ int main(int argc,char**argv){
    double s[3];sub3(REL[SUN],REL[target],s);norm3(s);for(int k=0;k<3;k++)camOff[k]=-s[k]*1000; /* seed a direction, then park */
    placeCamera();parkOffset(target,o);memcpy(camOff,o,sizeof o);placeCamera();
    memcpy(CF,REL[target],sizeof CF);norm3(CF);set3(CU,0,0,1);orthoCam();}
-  double last=nowS(),fpsAcc=0,next=last;int fpsN=0,frame=0;
+  if(tourAt>=0){tourStart(tourAt);tourGoto(tourAt,tourViewAt);if(shot)tHold=1;}
+  double last=nowS(),fpsAcc=0,next=last,t0=last;int fpsN=0,frame=0;
   while(running){
     pollEvents();processEvents();if(!running)break;
     const double t=nowS();double dt=t-last;last=t;if(!(dt>0))dt=0.016;if(dt>0.1)dt=0.1;
@@ -1761,7 +2002,7 @@ int main(int argc,char**argv){
     waitShm();
     for(int y=0;y<CH;y++){const uint32_t*src=pix+(size_t)upY[y]*W;uint32_t*dst=fb+(size_t)y*CW;for(int x=0;x<CW;x++)dst[x]=src[upX[x]];}
     drawHUD();
-    if(shot&&++frame==3){savePPM(shot);break;}
+    if(shot&&++frame>=3&&nowS()-t0>=shotWait){savePPM(shot);break;}
     present();
     if(fpsCap>0){next+=1.0/fpsCap;const double now=nowS();if(next<now-0.1)next=now;
       if(next>now){struct timespec ts;double d=next-now;ts.tv_sec=(time_t)d;ts.tv_nsec=(long)((d-ts.tv_sec)*1e9);nanosleep(&ts,NULL);}}
