@@ -497,6 +497,52 @@ function pole(x,z,lean){const g=terrainH(x,z),mb=new MB();mb.cyl(0,0,-0.5,7.5,0.
 function spotOK(x,z,r){for(let dz=-r;dz<=r;dz+=1)for(let dx=-r;dx<=r;dx+=1){const c=cellAt(x+dx,z+dz);if(c<0||ctype[c]===T_TRENCH)return false;}return true;}
 function freeSpot(x,z){for(let r=0;r<10;r+=0.75){for(let a=0;a<TAU;a+=0.5){const px=x+Math.sin(a)*r,pz=z+Math.cos(a)*r;let ok=true;const l=colsNear(px,pz);for(const k of l)if(insideCol(k,px,pz,0.9)){ok=false;break;}if(ok)return[px,pz];if(r===0)break;}}return[x,z];}
 
+// wildflowers: poppies, cornflowers, chamomile, thistles, mullein, wild roses and feather grass in
+// clumps across the steppe. Their own seed (and the RNG put back after), the same in badaboom.c.
+// A stem is one thin two-sided triangle, a flower head two crossed diamonds: five triangles a flower.
+function wfStem(mb,x,y,z,h,lean,ly,c){const st=mb.n;mb.tri([-0.025,0,0],[0.025,0,0],[0,h,0],TX.FLAT,c,0,1);mb.xf(st,mC(mT(x,y,z),mRY(ly),mRZ(lean)));}
+function wfHead(mb,x,y,z,r,sy,c){
+  mb.tri([x-r,y,z],[x,y+r*sy,z],[x+r,y,z],TX.FLAT,c,0,1);mb.tri([x-r,y,z],[x+r,y,z],[x,y-r*sy,z],TX.FLAT,c,0,1);
+  mb.tri([x,y,z-r],[x-r*0.7,y+r*0.3*sy,z],[x,y,z+r],TX.FLAT,c,0,1);mb.tri([x,y,z-r],[x,y,z+r],[x+r*0.7,y+r*0.3*sy,z],TX.FLAT,c,0,1);}
+function wildPlant(mb,sp,x,y,z){
+  const G=[0.32,0.5,0.22];
+  switch(sp){
+    case 0:case 1:case 2:{ // poppy, cornflower, chamomile
+      const HH=[[0.35,0.6],[0.4,0.7],[0.25,0.45]],HR=[0.1,0.08,0.075],HC=[[0.92,0.12,0.08],[0.25,0.42,0.96],[0.97,0.97,0.92]];
+      const h=rr(HH[sp][0],HH[sp][1]),ln=rr(-0.15,0.15),ly=rr(0,TAU);wfStem(mb,x,y,z,h,ln,ly,G);
+      const tx=x-Math.sin(ln)*h*Math.cos(ly),tz=z+Math.sin(ln)*h*Math.sin(ly);
+      wfHead(mb,tx,y+h*Math.cos(ln),tz,HR[sp],sp===1?1:0.7,HC[sp]);
+      if(sp===2)wfHead(mb,tx,y+h*Math.cos(ln)+0.03,tz,0.03,1,[1,0.85,0.2]);break;}
+    case 3:{ // thistle
+      const h=rr(0.7,1.1),ly=rr(0,TAU);wfStem(mb,x,y,z,h,0,ly,G);wfHead(mb,x,y+h,z,0.11,1.1,[0.64,0.26,0.72]);
+      for(let k=0;k<3;k++){const a=ly+k*TAU/3,ca=Math.sin(a),cz=Math.cos(a),yy=y+h*rr(0.25,0.6);
+        mb.tri([x,yy,z],[x+ca*0.28,yy+0.12,z+cz*0.28],[x+cz*0.06,yy+0.02,z-ca*0.06],TX.FLAT,[0.28,0.42,0.22],0,1);}break;}
+    case 4:{ // mullein: a tall yellow spike over a grey-green rosette
+      const h=rr(1.0,1.6);mb.box(x-0.025,y,z-0.025,x+0.025,y+h*0.6,z+0.025,TX.FLAT,[0.5,0.58,0.4],'b');
+      mb.box(x-0.05,y+h*0.6,z-0.05,x+0.05,y+h,z+0.05,TX.FLAT,[0.98,0.84,0.22],'b');
+      for(let k=0;k<4;k++){const a=k*TAU/4+rr(-0.3,0.3),ca=Math.sin(a),cz=Math.cos(a);
+        mb.tri([x+cz*0.08,y+0.03,z-ca*0.08],[x+ca*0.35,y+0.08,z+cz*0.35],[x-cz*0.08,y+0.03,z+ca*0.08],TX.FLAT,[0.55,0.62,0.48],0,1);}break;}
+    case 5:{ // wild rose bush
+      const r=rr(0.45,0.7);{const st=mb.n;mb.ico(r,TX.FLAT,[0.3,0.48,0.22]);mb.xf(st,mC(mT(x,y+r*0.55,z),mS(1,0.75,1)));}
+      for(let k=0;k<7;k++){const a=RNG()*TAU,e=rr(0.1,1.1);wfHead(mb,x+Math.cos(a)*Math.cos(e)*r,y+r*0.55+Math.sin(e)*r*0.75,z+Math.sin(a)*Math.cos(e)*r,0.08,0.8,[1,0.56,0.7]);}break;}
+    default:{ // feather grass
+      for(let k=0;k<6;k++){const a=RNG()*TAU,h=rr(0.6,0.9),l=rr(0.15,0.4),ca=Math.sin(a),cz=Math.cos(a);
+        mb.tri([x-cz*0.02,y,z+ca*0.02],[x+cz*0.02,y,z-ca*0.02],[x+ca*l,y+h,z+cz*l],TX.FLAT,[0.86,0.86,0.72],0,1);}break;}
+  }
+}
+function wildFlowers(){
+  const saved=RNG;RNG=mulberry32(777123);
+  const ch=[];for(let i=0;i<144;i++)ch.push(new MB());
+  for(let k=0;k<520;k++){
+    const cx=rr(4,WORLD-4),cz=rr(4,WORLD-4),sp=Math.floor(RNG()*7);
+    const n=sp===5?1:sp===4?2+Math.floor(RNG()*3):5+Math.floor(RNG()*8);
+    const c=cellAt(cx,cz);if(c<0||ctype[c]===T_TRENCH||ctype[c]===T_ROAD||!spotOK(cx,cz,1))continue;
+    for(let i=0;i<n;i++){const x=cx+rr(-1.4,1.4),z=cz+rr(-1.4,1.4),c2=cellAt(x,z);if(c2<0||ctype[c2]===T_TRENCH||ctype[c2]===T_ROAD)continue;
+      const q=clamp(Math.floor(z/16),0,11)*12+clamp(Math.floor(x/16),0,11);wildPlant(ch[q],sp,x,terrainH(x,z)-0.02,z);}
+  }
+  for(let i=0;i<144;i++)addStatic(ch[i],I3);
+  RNG=saved;
+}
 function genWorld(){
   RNG=mulberry32(4242);preCraters.length=0;
   for(let vz=0;vz<NV;vz++)for(let vx=0;vx<NV;vx++){const x=vx*CELL,z=vz*CELL;let h=3.4*vnoise(x/48,z/48,1)+1.4*vnoise(x/17,z/17,2)+0.35*vnoise(x/6,z/6,3);const dz=z-(176+6*Math.sin(x/19)+3*Math.sin(x/7.3));h-=3.2*Math.exp(-dz*dz/50);hgt[vz*NV+vx]=h;}
@@ -542,6 +588,7 @@ function genWorld(){
   for(let i=0;i<11;i++){tooth(94+i*2.2,62);tooth(95.1+i*2.2,63.7);}
   for(let x=10;x<WORLD;x+=22){const z=roadZ*CELL-1.2;if(spotOK(x,z,0.5))pole(x,z,RNG()<0.3?rr(-0.25,0.25):0);}
   for(let k=0;k<14;k++){const p=trenchMain[Math.floor(RNG()*trenchMain.length)],x=(p[0]+rr(1.6,2.6))*CELL,z=(p[1]+rr(0,1))*CELL;if(spotOK(x,z,1))crate(x,z,rr(0,TAU));}
+  wildFlowers();
   // ---- points of interest ----
   POIS.length=0;
   const add=(n,x,z)=>{const p=freeSpot(x,z);POIS.push({n,x:p[0],z:p[1]});};
