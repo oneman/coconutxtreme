@@ -239,6 +239,7 @@ static int MODE=0;static const char*MODES[]={"VIRTUA","QUAKE","PSX","VECTOR","LU
 #define RTM 5  /* hybrid path tracer: raster G-buffer + BVH-traced sun shadows and bounce light */
 /* RAYTRACE G-buffer: albedo, world normal, flags (1 lit, 2 self-lit, |4 viewmodel), additive emission */
 static uint32_t*gAlb=NULL,*gEmi=NULL;static float*gNrm=NULL;static uint8_t*gFlg=NULL;
+static uint8_t*gMat=NULL;static int RT_MID=0;   /* Chambord surface material per pixel (see kDetail) */
 /* RAYTRACE water layer: nearest water surface per pixel (1/z, colour, opacity, normal), traced for reflections */
 static float*gWz=NULL,*gWn=NULL;static uint32_t*gWc=NULL;static uint8_t*gWa=NULL;
 #define LUSHY (MODE==4||MODE==RTM)  /* the LUSH world (flat colours, scenery, water) is also what the path tracer lights */
@@ -362,8 +363,8 @@ static void rasterTri(int a,int b,int c,int mask){
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;if((1-q1-q2)<t0||q1<t1||q2<t2){const double f=1-(ff<0?0:ff>1?1:ff);px[i]=PACK(wr*f,wg*f,wb*f);}else px[i]=0x070a07;}iz+=dzx;ff+=dfx;q1+=b1x;q2+=b2x;}
     }else if(mode==RTM){ /* flat LUSH albedo, unlit (self-lit things keep their light) */
       const int self=RT_SELF|rtAllSelf;const double k=self?MLK:1;double r=cr*k,g=cg*k,bb=cb*k;if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
-      const uint32_t al=PACK(r,g,bb);const uint8_t fl=(uint8_t)((self?2:1)|(NOFOG?4:0));const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
-      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;gAlb[i]=al;gFlg[i]=fl;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;}iz+=dzx;}
+      const uint32_t al=PACK(r,g,bb);const uint8_t fl=(uint8_t)((self?2:1)|(NOFOG?4:0)),mid=(uint8_t)(self?0:RT_MID);const float nx=(float)RNX,ny=(float)RNY,nz=(float)RNZ;
+      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;gAlb[i]=al;gFlg[i]=fl;gMat[i]=mid;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;}iz+=dzx;}
     }else if(mode==1){
       double uu=u0+ddx*dux+ddy*duy,vv=v0+ddx*dvx+ddy*dvy;
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=(float)iz;const double w=1/iz;const uint32_t p=tex[(tex5(vv*w)<<5)|tex5(uu*w)];
@@ -451,12 +452,13 @@ static double v3dot(V3 a,V3 b){return a.v[0]*b.v[0]+a.v[1]*b.v[1]+a.v[2]*b.v[2];
 typedef struct{double r,g,b;}Col3;
 #define CL(a,b,c) ((Col3){(a),(b),(c)})
 static const Col3 W1={1,1,1};
-typedef struct{double*p,*uv,*c;uint8_t*t,*e,*d;int n,cap;double S;}MB;
+typedef struct{double*p,*uv,*c;uint8_t*t,*e,*d,*m;int n,cap;double S;}MB;
+static int mbMat=0;   /* material id stamped on new triangles (Chambord) */
 static void mbInit(MB*b,double S){memset(b,0,sizeof*b);b->S=S;}
-static void mbFree(MB*b){free(b->p);free(b->uv);free(b->c);free(b->t);free(b->e);free(b->d);memset(b,0,sizeof*b);}
+static void mbFree(MB*b){free(b->p);free(b->uv);free(b->c);free(b->t);free(b->e);free(b->d);free(b->m);memset(b,0,sizeof*b);}
 static void mbGrow(MB*b){if(b->n<b->cap)return;int nc=b->cap?b->cap*2:64;
   b->p=realloc(b->p,sizeof(double)*9*nc);b->uv=realloc(b->uv,sizeof(double)*6*nc);b->c=realloc(b->c,sizeof(double)*3*nc);
-  b->t=realloc(b->t,nc);b->e=realloc(b->e,nc);b->d=realloc(b->d,nc);b->cap=nc;}
+  b->t=realloc(b->t,nc);b->e=realloc(b->e,nc);b->d=realloc(b->d,nc);b->m=realloc(b->m,nc);b->cap=nc;}
 static void uvOf(const MB*b,V3 p,V3 n,double*u,double*v){const double S=b->S,ax=fabs(n.v[0]),ay=fabs(n.v[1]),az=fabs(n.v[2]);
   if(ay>=ax&&ay>=az){*u=p.v[0]*S;*v=p.v[2]*S;return;}if(ax>=az){*u=p.v[2]*S;*v=-p.v[1]*S;return;}*u=p.v[0]*S;*v=-p.v[1]*S;}
 static void mbTri(MB*b,V3 a,V3 bb,V3 c,int tex,Col3 col,int mask,int two,const V3*nrm,const V3*uvN){
@@ -465,7 +467,7 @@ static void mbTri(MB*b,V3 a,V3 bb,V3 c,int tex,Col3 col,int mask,int two,const V
   V3 un=uvN?*uvN:n;mbGrow(b);int i=b->n;
   double*P=b->p+i*9;for(int k=0;k<3;k++){P[k]=a.v[k];P[3+k]=bb.v[k];P[6+k]=c.v[k];}
   double*U=b->uv+i*6;uvOf(b,a,un,U,U+1);uvOf(b,bb,un,U+2,U+3);uvOf(b,c,un,U+4,U+5);
-  b->t[i]=(uint8_t)tex;b->c[i*3]=col.r;b->c[i*3+1]=col.g;b->c[i*3+2]=col.b;b->e[i]=(uint8_t)mask;b->d[i]=two?1:0;b->n++;
+  b->t[i]=(uint8_t)tex;b->c[i*3]=col.r;b->c[i*3+1]=col.g;b->c[i*3+2]=col.b;b->e[i]=(uint8_t)mask;b->d[i]=two?1:0;b->m[i]=(uint8_t)mbMat;b->n++;
 }
 static void mbQuad(MB*b,V3 a,V3 bb,V3 c,V3 d,int tex,Col3 col,const V3*nrm,int two){
   if(nrm&&v3dot(v3cross(v3sub(bb,a),v3sub(c,a)),*nrm)<0){V3 t=bb;bb=d;d=t;}
@@ -553,10 +555,12 @@ enum{T_GRASS,T_WHEAT,T_SUN,T_PLOW,T_ROAD,T_SCORCH,T_FOREST,T_TRENCH,T_MUD};
 static const int CTEX[9]={TX_GRASS,TX_WHEAT,TX_SUN,TX_PLOW,TX_ROAD,TX_SCORCH,TX_FOREST,TX_DUCK,TX_DIRT};
 static float hgt[NV*NV],hgt0[NV*NV],ctint[N*N],floorH[N*N],roofH[N*N];
 static uint8_t ctype[N*N],ctype0[N*N],covered[N*N];
-typedef struct{float*P,*UV,*C,*Lt,*J;uint8_t*T,*E,*D;int n,tree;double cx,cy,cz,r;}Static;
+typedef struct{float*P,*UV,*C,*Lt,*J;uint8_t*T,*E,*D,*M;int n,tree;double cx,cy,cz,r;}Static;
 static Static*statics=NULL;static int nStatics=0,capStatics=0;
 static Static*PSTv=NULL;static int nPST=0,capPST=0;   /* PEACE mode: dachas and gardens */
 static int peace=0,pSit=0,pRide=-1;   /* pRide: the mammoth you're on */
+static int inCh=0;   /* in the Chambord world (through the slipgate, PEACE only) */
+static double chGround(double x,double z,double feet);static double chPush(double x,double z,double feet,double*ox,double*oz);
 static int bBuild=0;static double beachH(double x,double z);   /* the beach south of the map (PEACE) */
 typedef struct{double x,z,r,y0,y1;}Canopy;
 static Canopy canopies[1024];static int nCanopies=0;
@@ -625,6 +629,7 @@ static void addStaticTo(MB*mb,M34 Mm,Static**list,int*nList,int*capList){
   s.UV=malloc(sizeof(float)*6*(size_t)n);for(int i=0;i<6*n;i++)s.UV[i]=(float)mb->uv[i];
   s.C=malloc(sizeof(float)*3*(size_t)n);for(int i=0;i<3*n;i++)s.C[i]=(float)mb->c[i];
   s.T=malloc(n);memcpy(s.T,mb->t,n);s.E=malloc(n);memcpy(s.E,mb->e,n);s.D=malloc(n);memcpy(s.D,mb->d,n);
+  s.M=NULL;for(int t=0;t<n;t++)if(mb->m[t]){s.M=malloc(n);memcpy(s.M,mb->m,n);break;}
   if(*nList==*capList){*capList=*capList?*capList*2:256;*list=realloc(*list,sizeof(Static)*(*capList));}
   (*list)[(*nList)++]=s;mbFree(mb);
 }
@@ -943,8 +948,10 @@ static void drawStatics(const Static*list,int nList){
     for(int t=0;t<n;t++){
       const int p=t*9,u=t*6;
       for(int k=0;k<3;k++){const int q=p+k*3,c=k*5;const double ex=P[q]-CX,ey=P[q+1]-CY,ez=P[q+2]-CZ;CV[c]=ex*M00+ez*M02;CV[c+1]=ex*M10+ey*M11+ez*M12;CV[c+2]=ex*M20+ey*M21+ez*M22;CV[c+3]=UV[u+k*2];CV[c+4]=UV[u+k*2+1];}
+      if(o->M)RT_MID=o->M[t];
       setMatJ(T[t],C[t*3],C[t*3+1],C[t*3+2],Lt[t],0,D[t],J[t]);tri3(E[t]);
     }
+    RT_MID=0;
   }
 }
 static void gtri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz){camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(0);}
@@ -957,7 +964,6 @@ static void groundRing(double x,double z,double r0,double r1,int seg,double lift
     gtri(ax,ay,az,bx,by,bz,cx,cy,cz);gtri(ax,ay,az,cx,cy,cz,dx,dy,dz);}}
 
 /* ---------------- dynamic meshes ---------------- */
-static void buildEscapeMeshes(void);
 static void peaceMeshes(void);
 static Mesh M_UNIT,M_ICO,M_OCTA,M_DISC,M_DROP,M_HEAVY,M_FPV,M_VOG,M_BOMB,M_GUN,M_PUMP,M_FLASH,M_GUN3,M_CRATE;
 static double ROT[3][6][4];static int nROT[3];
@@ -1013,7 +1019,7 @@ static void buildMeshes(void){
   mbInit(&b,32);mbQuad(&b,V(-.07,-.07,0),V(.07,-.07,0),V(.07,.07,0),V(-.07,.07,0),TX_FLAT,W1,NULL,1);mbQuad(&b,V(0,-.06,-.02),V(0,-.06,.16),V(0,.06,.16),V(0,.06,-.02),TX_FLAT,W1,NULL,1);
   mbQuad(&b,V(-.06,0,-.02),V(.06,0,-.02),V(.06,0,.16),V(-.06,0,.16),TX_FLAT,W1,NULL,1);M_FLASH=mbMesh(&b);
   mbInit(&b,64);mbBox(&b,-.024,-.04,-.14,.024,.022,.09,TX_DRONE,CL(.75,.75,.78),NULL);mbBox(&b,-.013,0,.09,.013,.024,.56,TX_DRONE,CL(.55,.55,.6),NULL);
-  mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);M_GUN3=mbMesh(&b);peaceMeshes();buildEscapeMeshes();
+  mbBox(&b,-.03,-.04,.17,.03,.004,.33,TX_OLIVE,CL(.55,.56,.45),NULL);mbBox(&b,-.024,-.05,-.42,.024,.02,-.12,TX_OLIVE,CL(.6,.62,.5),NULL);M_GUN3=mbMesh(&b);peaceMeshes();
 }
 
 /* =====================================================================
@@ -1041,6 +1047,7 @@ static void togglePeace(void);
 static void updatePeace(double dt);
 static void drawPeace(void);
 static void peaceReset(void);
+static void sgDraw(void);static void chUse(void);
 static void rideUpdate(double dt);
 static int bRace,nSki; /* jet ski race state (beach section) */
 static int pTgtB=-1;static int beachTarget(double best);static void beachUse(int k);static void beachUpdate(double dt);static void drawBeach(void);
@@ -1048,7 +1055,7 @@ static void beachBuild(void);static void beachOff(void);static void beachReset(v
 
 enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_SPACE,KC_COUNT};
 static int K[KC_COUNT];
-enum{GS_MENU,GS_PLAY,GS_PAUSE,GS_DEAD,GS_ESCAPE};
+enum{GS_MENU,GS_PLAY,GS_PAUSE,GS_DEAD};
 static int gstate=GS_MENU;
 
 static struct{
@@ -1091,6 +1098,7 @@ static void toast(const char*s,uint32_t c,double t){
 }
 
 static double groundAt(double x,double z,double feet){
+  if(inCh)return chGround(x,z,feet);
   const int c=cellAt(x,z);double g;
   if(c>=0&&ctype[c]==T_TRENCH){g=floorH[c];if(covered[c]&&feet>=roofH[c]-STEP)g=roofH[c];}
   else g=terrainH(x,z);
@@ -1100,6 +1108,7 @@ static double groundAt(double x,double z,double feet){
 static double footTop(double x,double z){const double f=PL.y;double m=groundAt(x,z,f);
   m=maxd(m,groundAt(x+PR,z,f));m=maxd(m,groundAt(x-PR,z,f));m=maxd(m,groundAt(x,z+PR,f));m=maxd(m,groundAt(x,z-PR,f));return m;}
 static double pushOut(double x,double z,double feet,double*ox,double*oz){
+  if(inCh)return chPush(x,z,feet,ox,oz);
   double bx=x,bz=z,top=-1e9;const IList*l=colsNear(x,z);
   for(int i=0;i<l->n;i++){const Coll*k=&cols[l->v[i]];if(k->top<=feet+STEP)continue;
     if(k->k==0){const double dx=bx-k->x,dz=bz-k->z,R2=k->r+PR,d2=dx*dx+dz*dz;if(d2<R2*R2){double d=sqrt(d2);if(d==0)d=1e-4;bx=k->x+dx/d*R2;bz=k->z+dz/d*R2;if(k->top>top)top=k->top;}}
@@ -1111,6 +1120,7 @@ static double pushOut(double x,double z,double feet,double*ox,double*oz){
 }
 static void moveH(double dx,double dz){
   double nx=clampd(PL.x+dx,1,WORLD-1),nzz=clampd(PL.z+dz,1,peace?WORLD+36:WORLD-1);
+  if(inCh){nx=PL.x+dx;nzz=PL.z+dz;const double r=hyp2(nx,nzz);if(r>300){nx*=300/r;nzz*=300/r;}}
   double l=hyp2(dx,dz);if(l==0)l=1;
   const double top=pushOut(nx,nzz,PL.y,&nx,&nzz);
   if(top>-1e8){PL.ledgeTop=top;PL.ledgeT=gameT;PL.ledgeDir[0]=dx/l;PL.ledgeDir[1]=dz/l;}
@@ -1143,7 +1153,8 @@ static void updatePlayer(double dt){
   const int sprint=wantSprint&&PL.stam>1&&!PL.exhausted;
   double spd=PL.crouch?2.3:sprint?7.3:4.5;
   const int t=PL.surface;if(t==T_WHEAT||t==T_SUN)spd*=0.88;else if(t==T_PLOW||t==T_MUD||t==T_SCORCH)spd*=0.85;else if(t==T_ROAD)spd*=1.06;
-  if(peace&&PL.z>WORLD){const double dp=-beachH(PL.x,PL.z);if(dp>0.12)spd*=dp>0.6?0.55:0.72;} /* wading */
+  if(inCh){if(PL.y<-0.6)spd*=0.6;} /* wading in the moat */
+  else if(peace&&PL.z>WORLD){const double dp=-beachH(PL.x,PL.z);if(dp>0.12)spd*=dp>0.6?0.55:0.72;} /* wading */
   if(sprint&&il>0.1){PL.stam-=24*dt;PL.stamCD=0.9;if(PL.stam<=0){PL.stam=0;PL.exhausted=1;}}
   else{PL.stamCD-=dt;if(PL.stamCD<=0)PL.stam=mind(100,PL.stam+16*dt);if(PL.stam>30)PL.exhausted=0;}
   const double acc=(PL.grounded?32:7)*dt;double ddx=wx*spd-PL.vx,ddz=wz*spd-PL.vz;const double dl=hyp2(ddx,ddz);if(dl>acc){ddx*=acc/dl;ddz*=acc/dl;}PL.vx+=ddx;PL.vz+=ddz;
@@ -1164,7 +1175,7 @@ static void updatePlayer(double dt){
     if(PL.grounded){if(PL.y-g>0.6||PL.vy>0)PL.grounded=0;else{PL.y=g;PL.vy=0;}}
     if(!PL.grounded){PL.vy-=GRAV*dt;PL.y+=PL.vy*dt;const double g2=groundAt(PL.x,PL.z,PL.y);
       if(PL.y<=g2){if(PL.vy<-8.5){PL.landDip=0.22;sndNoise(0,0.16,FT_LP,500,0.7,0.14,0,0);}PL.y=g2;PL.vy=0;PL.grounded=1;}}
-    const int c=cellAt(PL.x,PL.z);if(c>=0&&covered[c]&&ctype[c]==T_TRENCH&&PL.y<roofH[c]-1&&PL.y>roofH[c]-2.0){PL.y=roofH[c]-2.0;if(PL.vy>0)PL.vy=0;}
+    const int c=inCh?-1:cellAt(PL.x,PL.z);if(c>=0&&covered[c]&&ctype[c]==T_TRENCH&&PL.y<roofH[c]-1&&PL.y>roofH[c]-2.0){PL.y=roofH[c]-2.0;if(PL.vy>0)PL.vy=0;}
   }
   const double hs=hyp2(PL.vx,PL.vz);PL.bobAmt=lerp(PL.bobAmt,PL.grounded?mind(1,hs/7):0,mind(1,dt*8));
   if(PL.grounded){const double pv=floor(PL.bob/M_PI);PL.bob+=hs*dt*1.9;if(floor(PL.bob/M_PI)!=pv&&hs>1)sndStep();}
@@ -1199,7 +1210,7 @@ static void weapon(double dt){
   if(PL.reload>0){PL.reload-=dt;if(PL.reload<=0){if(PL.reserve>0&&PL.ammo<6){PL.ammo++;PL.reserve--;sndNoise(0,0.05,FT_BP,2300,4,0.12,0.2,0);}PL.reload=(PL.ammo<6&&PL.reserve>0)?0.5:0;}}
   const int want=fireReq||mouseHeld||K[KC_F];fireReq=0;
   if(peace){static int held=0;static double again=0;again-=dt;  /* holding F keeps picking */
-    if(want&&PL.alive&&(!held||(again<=0&&peaceCanRepeat()))){peaceUse();again=0.28;}held=want;return;}
+    if(want&&PL.alive&&(!held||(again<=0&&!inCh&&peaceCanRepeat()))){if(inCh)chUse();else peaceUse();again=0.28;}held=want;return;}
   if(want&&PL.alive)tryFire();
   if(PL.ammo==0&&PL.reserve>0&&PL.reload<=0&&PL.fireCD<=0)startReload();
 }
@@ -2014,9 +2025,132 @@ static void drawFlare(void){
 typedef struct{float a[3],e1[3],e2[3],n[3],c[3],sv,em;}RTri;   /* vertex a, edges, unit normal, albedo 0..1, cached sun light (-1 = not yet) */
 typedef struct{float lo[3],hi[3];int l,cnt;}BNode;      /* cnt>0: leaf of tris l..l+cnt-1; else children l,l+1 */
 typedef struct{RTri*t;int nt,cap;BNode*nd;int nn;int*idx;float*cen;}BVH;
-static BVH bvS,bvT,bvC;   /* bvC: the volcano scene, rebuilt every frame from what was drawn */
-static int rtCave=0,rtCaveLight=0,rtWasCave=0;  /* collect cave tris / trace with lava light */                                      /* statics, terrain (refitted when craters dig) */
+static BVH bvS,bvT,bvK;   /* bvK: Chambord, built once */
+static int rtWasCh=0;                                      /* statics, terrain (refitted when craters dig) */
 static int rtStaticsBuilt=-1;
+/* ---- CHAMBORD surface detail (RAYTRACE only, and only in Chambord) --------------------------------------
+ *  Every static triangle of the chateau carries a material, and the tracer rebuilds its fine relief per pixel:
+ *  ashlar joints, slate courses, the slate inlays of the chimneys, parquet, hexagonal floor tiles, the coffers of
+ *  the vaults, carved lozenges, cobbles, gravel, lawn. Each material is a height field over the surface. Its slope
+ *  bends the normal the sun sees, a short march through it toward the sun casts the relief's own shadows, its
+ *  hollows get an occlusion term, and the polished ones (parquet, marble, gilt, wet stone) get a mirror ray traced
+ *  through the scene off the bumped normal. Sun visibility is traced and accumulated per pixel on its own, so the
+ *  denoiser never smears the relief. */
+enum{KM_NONE,KM_TUF,KM_SLATE,KM_INLAY,KM_PARQ,KM_TILE,KM_COFFER,KM_CARVE,KM_GILT,KM_COBBLE,KM_MARBLE,KM_GRAVEL,KM_LAWN,KM_WSTONE,KM_WEAVE,KM_COUNT};
+/* per material: gloss, metal, relief march step (m), occlusion per metre of hollow */
+static const float KMG[KM_COUNT]={0,0,0.10f,0.03f,0.30f,0.12f,0,0,0.9f,0,0.55f,0,0,0.16f,0};
+static const float KMM[KM_COUNT]={0,0,0,0,0,0,0,0,1,0,0,0,0,0,0};
+static const float KMS[KM_COUNT]={0,0.012f,0.008f,0.008f,0.003f,0.005f,0.06f,0.014f,0.002f,0.014f,0.002f,0.004f,0.012f,0.012f,0.002f};
+static const float KMF[KM_COUNT]={0,0.08f,0.05f,0.12f,0.03f,0.04f,0.15f,0.06f,0.03f,0.1f,0.04f,0.03f,0.05f,0.08f,0.02f};
+static const float KMA[KM_COUNT]={0,11,26,16,40,30,2.4f,8,0,8,30,40,9,11,60};
+static float*rtDn=NULL,*rtDa=NULL,*rtDc=NULL,*rtDm=NULL,*rtSv=NULL,*rtSvp=NULL,*rtSpec=NULL,*rtRf=NULL;  /* rtSpec: sun glint, rtRf: traced mirror (-1: take the neighbours') */
+static inline double kss(double a,double b,double x){double t=(x-a)/(b-a);t=t<0?0:t>1?1:t;return t*t*(3-2*t);}
+/* features smaller than about two pixels fade out instead of shimmering */
+static inline double kfade(double size,double fp){return clampd(1.6-fp*2.2/size,0,1);}
+typedef struct{double h,a[3];}KS;  /* height along the normal (m, the top face is ~0) and albedo multiplier */
+static void kTint(KS*s,double k,double w){s->a[0]=k*(1+w);s->a[1]=k*(1+w*0.2);s->a[2]=k*(1-w*1.4);}
+static void kMix(KS*s,double r,double g,double b,double t){s->a[0]+=(r-s->a[0])*t;s->a[1]+=(g-s->a[1])*t;s->a[2]+=(b-s->a[2])*t;}
+/* tuffeau ashlar: staggered courses, sunk mortar joints, a little cushion and pitting on every block */
+static void kAshlar(KS*s,double u,double v,double fp,double ch,double bl,double dep,int ho){
+  const double rw=floor(v/ch);const int row=(int)rw;const double uu=u+hash2(row,7,901)*bl,cf=floor(uu/bl);const int col=(int)cf;
+  const double fu=uu/bl-cf,fv=v/ch-rw,e=fmin(fmin(fu,1-fu)*bl,fmin(fv,1-fv)*ch),f=kfade(0.04,fp),g=kss(0.004,0.024,e);
+  const double t=hash2(col,row,902),t2=hash2(col,row,903);
+  s->h=-dep*(1-g)*f+0.004*(sin(fu*M_PI)*sin(fv*M_PI)-1)*f+0.003*(vnoise(u*13,v*13,904,0)-0.5)*kfade(0.08,fp);
+  if(ho)return;
+  kTint(s,1+(0.16*(t-0.5)+0.08*(vnoise(u*2.7,v*2.7,905,0)-0.5))*kfade(0.4,fp),(t2-0.5)*0.07*kfade(0.4,fp));
+  kMix(s,1.05,1.03,0.97,(1-g)*f*0.8);
+}
+static KS kSample(int m,double u,double v,double fp,int ho){ /* ho: height only, skip the albedo */
+  KS s={0,{1,1,1}};
+  switch(m){
+  case KM_TUF:kAshlar(&s,u,v,fp,0.52,1.06,0.018,ho);break;
+  case KM_WSTONE:kAshlar(&s,u,v,fp,0.46,0.9,0.02,ho);{const double wet=kss(0.6,-0.9,v);if(!ho)kMix(&s,0.62,0.7,0.6,wet*0.8);}break;
+  case KM_INLAY:{ /* chimney and lantern faces: smooth stone with lozenges and roundels of slate let into it */
+    kAshlar(&s,u,v,fp,0.7,1.4,0.01,ho);
+    const double cs=0.9,fu=u/cs,fv=v/cs;const int cu=(int)floor(fu),cv=(int)floor(fv);const double du=(fu-cu-0.5)*cs,dv=(fv-cv-0.5)*cs;
+    const double d=((cu+cv)&1)?fabs(du)+fabs(dv)-0.27:hyp2(du,dv)-0.16,in=kss(0.009,-0.009,d)*kfade(0.12,fp);
+    s.h-=0.008*in;if(!ho)kMix(&s,0.3,0.34,0.44,in);}break;
+  case KM_SLATE:{ /* overlapping courses: each slate stands proud at its lower edge, with gaps between neighbours */
+    const double rh=0.17,tw=0.25,rw=floor(v/rh);const int row=(int)rw;const double uu=u+((row&1)?tw*0.5:0)+hash2(row,3,911)*0.05,cf=floor(uu/tw);const int col=(int)cf;
+    const double fu=uu/tw-cf,fv=v/rh-rw,f=kfade(0.05,fp),gap=kss(0.0,0.06,fmin(fu,1-fu));
+    s.h=(0.01*(1-fv)-0.01-0.004*(1-gap))*f;
+    const double t=hash2(col,row,912),t2=hash2(col,row,913),k=kfade(0.25,fp);if(!ho)kTint(&s,1+0.36*(t-0.5)*k,(t2-0.5)*0.16*k);}break;
+  case KM_PARQ:{ /* oak boards, staggered, with grain and growth rings */
+    const double pw=0.13,pl=1.2,rw=floor(v/pw);const int row=(int)rw;const double uu=u+hash2(row,1,921)*pl,cf=floor(uu/pl);const int col=(int)cf;
+    const double fu=uu/pl-cf,fv=v/pw-rw,f=kfade(0.03,fp),e=fmin(fmin(fu,1-fu)*pl,fmin(fv,1-fv)*pw),g=kss(0.0,0.006,e);
+    const double t=hash2(col,row,922),gr=vnoise(uu*2.2+t*9,v*60,923,0),ring=0.5+0.5*sin((uu*2.6+gr*3+t*20)*3.2);
+    s.h=(-0.003*(1-g)+0.0008*(gr-0.5))*f;
+    if(!ho)kTint(&s,(0.8+0.4*t)*(0.9+0.16*ring*kfade(0.02,fp)),0.03);if(!ho)kMix(&s,0.5,0.42,0.36,(1-g)*f);}break;
+  case KM_TILE:{ /* hexagonal terracotta tomettes */
+    const double R=0.12,w=1.7320508*R,hh=3*R;
+    const double ia=floor(u/w+0.5),ja=floor(v/hh+0.5),ib=floor((u-w/2)/w+0.5),jb=floor((v-1.5*R)/hh+0.5);
+    const double ax=u-ia*w,ay=v-ja*hh,bx=u-w/2-ib*w,by=v-1.5*R-jb*hh;double x,y;int id;
+    if(ax*ax+ay*ay<bx*bx+by*by){x=ax;y=ay;id=(int)ia*7919+(int)ja;}else{x=bx;y=by;id=(int)ib*7919+(int)jb+104729;}
+    const double e=R*0.866-fmax(fabs(x),0.5*fabs(x)+0.866*fabs(y)),f=kfade(0.04,fp),g=kss(0.0,0.01,e);
+    const double t=hash2(id,1,931),t2=hash2(id,2,931);
+    s.h=(-0.005*(1-g)+0.002*(vnoise(u*9,v*9,932,0)-0.5)-0.002*kss(0.03,0,e))*f;
+    if(!ho)kTint(&s,1+0.3*(t-0.5)*kfade(0.2,fp),(t2-0.5)*0.12);if(!ho)kMix(&s,0.92,0.88,0.8,(1-g)*f);}break;
+  case KM_COFFER:{ /* coffered vault: stepped mouldings down into each coffer, a gilt F, salamander or rosette in it */
+    const double cs=1.45,fu=u/cs,fv=v/cs;const int cu=(int)floor(fu),cv=(int)floor(fv);const double du=(fu-cu-0.5)*cs,dv=(fv-cv-0.5)*cs;
+    const double e=cs*0.5-fmax(fabs(du),fabs(dv)),f=kfade(0.15,fp);
+    double h=-0.06*kss(0.07,0.10,e)-0.06*kss(0.16,0.19,e)-0.07*kss(0.25,0.28,e);
+    const double rr=hyp2(du,dv);double mo=0;const int k=((cu*3+cv)%3+3)%3;
+    if(k==0)mo=kss(0.27,0.23,rr)*(0.6+0.4*cos(atan2(dv,du)*8))*kss(0.0,0.05,rr);             /* rosette */
+    else if(k==1)mo=kss(0.05,0.025,fabs(dv-0.1*sin(du*11)))*kss(0.33,0.28,fabs(du));       /* the salamander */
+    else{const double b1=fmax(fabs(du+0.08)-0.035,fabs(dv)-0.2),b2=fmax(fabs(du-0.02)-0.1,fabs(dv-0.17)-0.035),b3=fmax(fabs(du-0.0)-0.08,fabs(dv-0.02)-0.03);
+      mo=kss(0.012,-0.006,fmin(b1,fmin(b2,b3)));}                                          /* the king's F */
+    h+=0.07*mo;s.h=h*f;
+    const double rib=kss(0.05,0.02,e)*f;if(!ho)kTint(&s,1+0.06*(vnoise(u*3,v*3,941,0)-0.5),0);if(!ho)kMix(&s,1.35,1.08,0.5,mo*f*0.9);if(!ho)kMix(&s,1.12,1.06,0.9,rib*0.5);}break;
+  case KM_CARVE:{ /* carved pilasters and bands: lozenge frames with studs */
+    const double cs=0.5,fu=u/cs,fv=v/cs;const int cu=(int)floor(fu),cv=(int)floor(fv);const double du=(fu-cu-0.5)*cs,dv=(fv-cv-0.5)*cs,d=fabs(du)+fabs(dv);
+    const double f=kfade(0.06,fp),ring=kss(0.22,0.195,d)*kss(0.13,0.155,d),stud=kss(0.07,0.045,hyp2(du,dv));
+    s.h=(0.02*ring+0.025*stud-0.02)*f+0.002*(vnoise(u*15,v*15,951,0)-0.5)*kfade(0.06,fp);if(!ho)kTint(&s,1+0.05*(hash2(cu,cv,952)-0.5),0.02);}break;
+  case KM_GILT:s.h=0.0018*(vnoise(u*38,v*38,961,0)-0.5)*kfade(0.03,fp);break;
+  case KM_COBBLE:{ /* rounded setts: nearest of a jittered grid, sand in the gaps */
+    const double cs=0.26;const int ix=(int)floor(u/cs),iy=(int)floor(v/cs);double f1=9,f2=9;int id=0;
+    for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){const int gx=ix+dx,gy=iy+dy;const double cx=(gx+0.2+0.6*hash2(gx,gy,971))*cs,cy=(gy+0.2+0.6*hash2(gx,gy,972))*cs,d=hyp2(u-cx,v-cy);
+      if(d<f1){f2=f1;f1=d;id=gx*7919+gy;}else if(d<f2)f2=d;}
+    const double f=kfade(0.1,fp),g=kss(0.0,0.04,f2-f1);
+    s.h=(0.03*sqrt(fmax(0,1-(f1/(cs*0.8))*(f1/(cs*0.8))))*g-0.03)*f;
+    const double t=hash2(id,5,973),t2=hash2(id,6,973);if(!ho)kTint(&s,1+0.36*(t-0.5)*kfade(0.25,fp),(t2-0.5)*0.12);if(!ho)kMix(&s,0.86,0.8,0.66,(1-g)*f);}break;
+  case KM_MARBLE:{
+    const double n=vnoise(u*0.8,v*0.8,981,0)*3.2+u*0.6+v*0.35,vein=pow(1-fabs(sin(n*3.1)),12),f=kfade(0.04,fp);
+    const double e=fmin(fabs(u/1.5-floor(u/1.5+0.5)),fabs(v/1.5-floor(v/1.5+0.5)))*1.5;
+    s.h=-0.003*kss(0.006,0.0,e)*f;if(!ho)kTint(&s,1-0.3*vein*f+0.05*(vnoise(u*2,v*2,982,0)-0.5),0.02);}break;
+  case KM_GRAVEL:{const double f=kfade(0.03,fp);s.h=(0.005*(vnoise(u*28,v*28,991,0)-1)+0.003*(hash2((int)floor(u/0.03),(int)floor(v/0.03),992)-1))*f;
+    if(!ho)kTint(&s,1+0.32*(hash2((int)floor(u/0.035),(int)floor(v/0.035),993)-0.5)*f,0.04*(vnoise(u*3,v*3,994,0)-0.5));}break;
+  case KM_LAWN:{const double f=kfade(0.05,fp);s.h=(0.02*(vnoise(u*9,v*9,1001,0)-1)+0.012*(vnoise(u*31,v*27,1002,0)-0.5))*f;
+    if(!ho)kTint(&s,1+0.3*(vnoise(u*1.7,v*1.7,1003,0)-0.5)+0.22*(vnoise(u*24,v*24,1004,0)-0.5)*f,0.1*(vnoise(u*0.6,v*0.6,1005,0)-0.5));}break;
+  case KM_WEAVE:{ /* tapestry: millefleur ground of tiny flowers, wool weave */
+    const double f=kfade(0.02,fp),cs=0.22,fu=u/cs,fv=v/cs;const int cu=(int)floor(fu),cv=(int)floor(fv);
+    const double du=(fu-cu-0.5-0.3*(hash2(cu,cv,1011)-0.5))*cs,dv=(fv-cv-0.5-0.3*(hash2(cu,cv,1012)-0.5))*cs,fl=kss(0.045,0.03,hyp2(du,dv))*kfade(0.08,fp);
+    s.h=0.0015*(sin(u*180)*sin(v*180)-1)*f-0.003;if(!ho)kTint(&s,1+0.18*(vnoise(u*4,v*4,1013,0)-0.5),0.05);
+    const int c=(int)(hash2(cu,cv,1014)*4);static const double FC[4][3]={{1.9,1.5,0.7},{1.8,0.8,0.7},{1.6,1.6,1.7},{0.9,1.2,1.9}};if(!ho)kMix(&s,FC[c][0],FC[c][1],FC[c][2],fl);}break;
+  }
+  return s;
+}
+/* the tangent frame on a face (u along it, v up it), detail normal, albedo, hollow occlusion and relief shadow toward the sun */
+static void kDetail(int m,const double*p,const float*n,double fp,float*dn,float*da,float*cav,float*ms){
+  double t[3],b[3];
+  if(fabsf(n[1])>0.95f){t[0]=1;t[1]=0;t[2]=0;b[0]=0;b[1]=0;b[2]=1;}
+  else{const double l=hyp2(n[0],n[2]);t[0]=n[2]/l;t[1]=0;t[2]=-n[0]/l;b[0]=n[1]*t[2]-n[2]*t[1];b[1]=n[2]*t[0]-n[0]*t[2];b[2]=n[0]*t[1]-n[1]*t[0];if(b[1]<0){b[0]=-b[0];b[1]=-b[1];b[2]=-b[2];}}
+  double u=p[0]*t[0]+p[2]*t[2],v=p[0]*b[0]+p[1]*b[1]+p[2]*b[2];
+  if(m==KM_COFFER&&fabsf(n[1])<0.95f){const int az=fabs(t[2])>fabs(t[0]);u=az?p[2]:p[0];v=atan2(az?p[0]:p[2],p[1]-15.5)*4.6;} /* barrel vaults: unroll the arc */
+  const KS c=kSample(m,u,v,fp,0);
+  da[0]=(float)c.a[0];da[1]=(float)c.a[1];da[2]=(float)c.a[2];
+  *cav=(float)clampd(1+c.h*KMA[m],0.3,1);
+  *ms=1;
+  if(fp*2.2>=1.6*KMF[m]){dn[0]=n[0];dn[1]=n[1];dn[2]=n[2];return;} /* far away every relief has faded: flat */
+  const double e=fmax(0.003,fp*0.6);
+  const KS su=kSample(m,u+e,v,fp,1),sv=kSample(m,u,v+e,fp,1);
+  const double gu=(su.h-c.h)/e,gv=(sv.h-c.h)/e;
+  double q[3]={n[0]-gu*t[0]-gv*b[0],n[1]-gu*t[1]-gv*b[1],n[2]-gu*t[2]-gv*b[2]};const double ql=1/hyp3(q[0],q[1],q[2]);
+  dn[0]=(float)(q[0]*ql);dn[1]=(float)(q[1]*ql);dn[2]=(float)(q[2]*ql);
+  const double ln=LX*n[0]+LY*n[1]+LZ*n[2];if(ln<=0.03||KMA[m]==0)return;
+  const double lu=LX*t[0]+LZ*t[2],lv=LX*b[0]+LY*b[1]+LZ*b[2],hs=fmax(0.2,hyp2(lu,lv)),st=KMS[m]/hs;double occ=0;
+  for(int k=1;k<=5;k++){const double s=st*k;const KS o=kSample(m,u+lu*s,v+lv*s,fp,1);occ=fmax(occ,o.h-(c.h+ln*s));}
+  *ms=(float)(1-kss(0,0.002+KMS[m]*0.15,occ));
+}
 static void bvClear(BVH*b){b->nt=0;}
 static RTri*bvAdd(BVH*b){if(b->nt==b->cap){b->cap=b->cap?b->cap*2:4096;b->t=realloc(b->t,sizeof(RTri)*b->cap);}return &b->t[b->nt++];}
 static void rtTriSet(RTri*r,double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double cr,double cg,double cb){
@@ -2157,9 +2291,10 @@ static int occHit(const float*o,const float*d,float tmax){
 }
 static int shadowed(const float*o,const float*d,float tmax,int dyn){
   if(dyn&&occHit(o,d,tmax))return 1;
+  if(inCh){Ray r;rayInit(&r,o,d,tmax);return bvTrace(&bvK,&r,1);}
   Ray r;rayInit(&r,o,d,tmax);if(bvTrace(&bvT,&r,1))return 1;rayInit(&r,o,d,tmax);return bvTrace(&bvS,&r,1);
 }
-static int closest(const float*o,const float*d,float tmax,Ray*r){rayInit(r,o,d,tmax);if(rtCaveLight){bvTrace(&bvC,r,0);return r->hit>=0;}bvTrace(&bvT,r,0);bvTrace(&bvS,r,0);return r->hit>=0;}
+static int closest(const float*o,const float*d,float tmax,Ray*r){rayInit(r,o,d,tmax);if(inCh){bvTrace(&bvK,r,0);return r->hit>=0;}bvTrace(&bvT,r,0);bvTrace(&bvS,r,0);return r->hit>=0;}
 static void skyRad(const float*d,float*o){
   const double e=asin(clampd(d[1],-1,1)),a=atan2(d[0],d[2]);
   const int u=(int)floor(a/TAU*LSKW)&(LSKW-1),r=clampi((int)floor((SKE1-e)/(SKE1-SKE0)*LSKH),0,LSKH-1);const uint32_t p=LSKY[r*LSKW+u];
@@ -2177,9 +2312,9 @@ static const float SUNC[3]={1.16f,1.02f,0.84f};  /* warm late-morning sun */
 #define RT_SUNR 0.035f   /* sun disc radius for soft shadow jitter */
 #define RT_AMBQ 0.26f    /* stands in for light beyond the first bounce */
 #define RT_HIST 20       /* longest temporal history, in traced frames */
-#define RT_LAVAK 3.4f    /* lava glow on Volcano Island */
 static float rtSkyAmb[3]={0.6f,0.75f,0.95f};static int rtSkyAmbOK=0;
 static const float RT_SKYC[3]={0.86f,0.96f,1.14f};  /* blue-ish skylight tint for the ambient term */
+static const float CH_GLOW[3]={0.30f,0.22f,0.12f};   /* Chambord: candle and hearth light filling the halls, beyond the first bounce */
 /* per-pixel buffers */
 static float*rtL=NULL,*rtLp=NULL,*rtZ=NULL,*rtZp=NULL,*rtNp=NULL,*rtOut=NULL,*rtW=NULL;static uint8_t*rtCnt=NULL,*rtCntp=NULL,*rtFp=NULL;
 static int rtHistOK=0;static uint32_t rtFrame=0;
@@ -2190,6 +2325,8 @@ static void rtResize(void){
   rtL=realloc(rtL,sizeof(float)*3*n);rtLp=realloc(rtLp,sizeof(float)*3*n);rtOut=realloc(rtOut,sizeof(float)*3*n);rtZ=realloc(rtZ,sizeof(float)*n);rtZp=realloc(rtZp,sizeof(float)*n);
   rtNp=realloc(rtNp,sizeof(float)*3*n);rtCnt=realloc(rtCnt,n);rtCntp=realloc(rtCntp,n);rtFp=realloc(rtFp,n);
   gWz=realloc(gWz,sizeof(float)*n);gWn=realloc(gWn,sizeof(float)*3*n);gWc=realloc(gWc,4*n);gWa=realloc(gWa,n);rtW=realloc(rtW,sizeof(float)*4*n);
+  gMat=realloc(gMat,n);rtDn=realloc(rtDn,sizeof(float)*3*n);rtDa=realloc(rtDa,sizeof(float)*3*n);rtDc=realloc(rtDc,sizeof(float)*n);rtDm=realloc(rtDm,sizeof(float)*n);
+  rtSv=realloc(rtSv,sizeof(float)*n);rtSvp=realloc(rtSvp,sizeof(float)*n);rtSpec=realloc(rtSpec,sizeof(float)*3*n);rtRf=realloc(rtRf,sizeof(float)*3*n);memset(gMat,0,n);
   memset(gFlg,0,n);memset(gEmi,0,4*n);memset(gWz,0,sizeof(float)*n);rtHistOK=0;
 }
 /* sunlight on the sunny side of a triangle, traced once at its centre and cached: bounce light is blurry, so that is plenty */
@@ -2209,33 +2346,28 @@ static void rtTracePixel(int x,int y){
   const double px=M00*xc+M10*yc+M20*z+CX,py=M11*yc+M21*z+CY,pz=M02*xc+M12*yc+M22*z+CZ;
   const float*nr=gNrm+i*3;
   /* reproject into last frame first: a pixel with good history is only re-traced every 4th frame (2x2 rotating pattern) */
-  int cnt=0;const float*hist=NULL;
+  int cnt=0,hj=-1;const float*hist=NULL;const int det=inCh&&gMat[i];
   if(rtHistOK){int j=-1;double pzc=z;
     if(fl&4)j=i; /* the viewmodel rides with the camera */
     else{const double dx=px-PCX,dy=py-PCY,dz=pz-PCZ,qx=PM[0]*dx+PM[2]*dz,qy=PM[3]*dx+PM[4]*dy+PM[5]*dz,qz=PM[6]*dx+PM[7]*dy+PM[8]*dz;
       if(qz>NEAR){const int sx=(int)floor(PHW+qx*PFOC/qz),sy=(int)floor(PHH-qy*PFOC/qz);if(sx>=0&&sy>=0&&sx<W&&sy<H){j=sy*W+sx;pzc=qz;}}}
-    if(j>=0&&(rtFp[j]&5)==(fl&5)&&fabs(rtZp[j]-pzc)<0.04*pzc+0.05&&rtNp[j*3]*nr[0]+rtNp[j*3+1]*nr[1]+rtNp[j*3+2]*nr[2]>0.85){cnt=rtCntp[j];hist=rtLp+j*3;}}
-  if(hist&&cnt>=3&&(int)((x&1)|((y&1)<<1))!=(int)(rtFrame&3)){Lo[0]=hist[0];Lo[1]=hist[1];Lo[2]=hist[2];rtCnt[i]=(uint8_t)cnt;return;}
+    if(j>=0&&(rtFp[j]&5)==(fl&5)&&fabs(rtZp[j]-pzc)<0.04*pzc+0.05&&rtNp[j*3]*nr[0]+rtNp[j*3+1]*nr[1]+rtNp[j*3+2]*nr[2]>0.85){cnt=rtCntp[j];hist=rtLp+j*3;hj=j;}}
+  if(hist&&cnt>=3&&(int)((x&1)|((y&1)<<1))!=(int)(rtFrame&3)){Lo[0]=hist[0];Lo[1]=hist[1];Lo[2]=hist[2];rtCnt[i]=(uint8_t)cnt;rtSv[i]=rtSvp[hj];return;}
   const float eps=(float)(0.03+z*0.0015);
   float o[3]={(float)px+nr[0]*eps,(float)py+nr[1]*eps,(float)pz+nr[2]*eps};
-  if(!(fl&4)){const int c=cellAt(px,pz);if(c>=0&&ctype[c]!=T_TRENCH){const float h=(float)terrainH(px,pz)+0.04f;if(o[1]<h)o[1]=h;}} /* LUSH bumps dip under the traced ground */
+  if(!(fl&4)&&!inCh){const int c=cellAt(px,pz);if(c>=0&&ctype[c]!=T_TRENCH){const float h=(float)terrainH(px,pz)+0.04f;if(o[1]<h)o[1]=h;}} /* LUSH bumps dip under the traced ground */
   uint32_t rs=(uint32_t)i*2654435761u^(rtFrame*0x9E3779B9u)^0x68bc21ebu;if(!rs)rs=1;rtRand(&rs);
   float t1[3],b1[3];
   float L[3]={0,0,0};
-  if(rtCaveLight){ /* volcano: ash blots out the sun, the lava is the light. Two cosine-weighted rays, emissive hits add their glow */
-    onb(nr,t1,b1);
-    for(int s2=0;s2<2;s2++){const float r1=rtF(&rs),r2=rtF(&rs),rr_=sqrtf(r1),a=(float)TAU*r2,u=rr_*cosf(a),v=rr_*sinf(a),w=sqrtf(fmaxf(0,1-r1));
-      const float d[3]={t1[0]*u+b1[0]*v+nr[0]*w,t1[1]*u+b1[1]*v+nr[1]*w,t1[2]*u+b1[2]*v+nr[2]*w};Ray r;
-      if(closest(o,d,40,&r)){const RTri*h=&r.hb->t[r.hit];const float k=h->em>0?RT_LAVAK/(1+r.t*0.04f):0.06f;for(int c=0;c<3;c++)L[c]+=h->c[c]*k*0.5f;}
-      else{L[0]+=(float)FR/255*0.25f;L[1]+=(float)FG/255*0.25f;L[2]+=(float)FB/255*0.25f;}}
-    {const float dn=0.2f+0.5f*fmaxf(0,-nr[1]);for(int c=0;c<3;c++)L[c]+=0.16f+dn*(c==0?1.0f:c==1?0.55f:0.3f)*0.5f;} /* soft fill so hulls and lava-lit undersides read */
-  }else{
+  float sv=0;
+  {
   /* direct sun, jittered over the disc */
   {float st[3],sb[3];const float ld[3]={(float)LX,(float)LY,(float)LZ};onb(ld,st,sb);
     const float r=RT_SUNR*sqrtf(rtF(&rs)),a=(float)TAU*rtF(&rs),cu=r*cosf(a),cv=r*sinf(a);
     float d[3]={ld[0]+st[0]*cu+sb[0]*cv,ld[1]+st[1]*cu+sb[1]*cv,ld[2]+st[2]*cu+sb[2]*cv};const float dl=1/sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);d[0]*=dl;d[1]*=dl;d[2]*=dl;
     const float ndl=nr[0]*d[0]+nr[1]*d[1]+nr[2]*d[2];
-    if(ndl>0&&!shadowed(o,d,90,!(fl&4)))for(int k=0;k<3;k++)L[k]+=SUNC[k]*ndl;}
+    if(det){if(nr[0]*ld[0]+nr[1]*ld[1]+nr[2]*ld[2]>0&&!shadowed(o,d,90,1))sv=1;}  /* detail pixels: the sun is applied per pixel with the bumped normal */
+    else if(ndl>0&&!shadowed(o,d,90,!(fl&4)))for(int k=0;k<3;k++)L[k]+=SUNC[k]*ndl;}
   /* one diffuse bounce: cosine-weighted, so the estimator is just the incoming radiance */
   {onb(nr,t1,b1);const float r1=rtF(&rs),r2=rtF(&rs),rr_=sqrtf(r1),a=(float)TAU*r2,u=rr_*cosf(a),v=rr_*sinf(a),w=sqrtf(fmaxf(0,1-r1));
     const float d[3]={t1[0]*u+b1[0]*v+nr[0]*w,t1[1]*u+b1[1]*v+nr[1]*w,t1[2]*u+b1[2]*v+nr[2]*w};
@@ -2243,12 +2375,13 @@ static void rtTracePixel(int x,int y){
     if(!closest(o,d,30,&r)){for(int k=0;k<3;k++)L[k]+=rtSkyAmb[k]*RT_SKYK;} /* open sky: its average, so misses add no noise */
     else{const RTri*h=&r.hb->t[r.hit];float hn[3]={h->n[0],h->n[1],h->n[2]};if(hn[0]*d[0]+hn[1]*d[1]+hn[2]*d[2]>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
       const float vis=hn[0]*(float)LX+hn[1]*(float)LY+hn[2]*(float)LZ>0?rtSunVis((RTri*)h):0;
-      for(int k=0;k<3;k++)L[k]+=h->c[k]*(SUNC[k]*vis+RT_AMBQ*RT_SKYC[k]);}
+      for(int k=0;k<3;k++)L[k]+=h->c[k]*(SUNC[k]*vis+RT_AMBQ*RT_SKYC[k]+(inCh?CH_GLOW[k]:0));}
   }
   }
   /* temporal accumulation with the reprojected history */
-  if(hist){const float a=1.0f/(cnt+1);for(int k=0;k<3;k++)L[k]=hist[k]+(L[k]-hist[k])*a;}
+  if(hist){const float a=1.0f/(cnt+1);for(int k=0;k<3;k++)L[k]=hist[k]+(L[k]-hist[k])*a;if(det)sv=rtSvp[hj]+(sv-rtSvp[hj])*a;}
   else cnt=0;
+  rtSv[i]=sv;
   rtCnt[i]=(uint8_t)(cnt<RT_HIST?cnt+1:RT_HIST);
   Lo[0]=L[0];Lo[1]=L[1];Lo[2]=L[2];
 }
@@ -2279,6 +2412,35 @@ static void rtWaterPixel(int x,int y){
   W4[2]=((wc&255)/255.0f*lit)*(1-fr)+rc[2]*fr+spec*SUNC[2];
   W4[3]=fminf(1,gWa[i]/255.0f+fr*0.5f+spec);
 }
+/* Chambord detail pixels: rebuild the relief, and trace a mirror ray off the bumped normal for polished materials */
+static void rtDetailPixel(int x,int y){
+  const int i=y*W+x;const int m=gMat[i];if(!(gFlg[i]&1)||!m)return;
+  const double z=rtZ[i],xc=(x+0.5-HW)*z/FOC,yc=(HH-(y+0.5))*z/FOC;
+  const double p[3]={M00*xc+M10*yc+M20*z+CX,M11*yc+M21*z+CY,M02*xc+M12*yc+M22*z+CZ};
+  const float*n=gNrm+i*3;float*dn=rtDn+i*3;
+  kDetail(m,p,n,z/FOC,dn,rtDa+i*3,rtDc+i,rtDm+i);
+  float*sp=rtSpec+i*3,*rf=rtRf+i*3;sp[0]=sp[1]=sp[2]=0;rf[0]=rf[1]=rf[2]=0;
+  const float gl=KMG[m];if(gl<=0)return;
+  float d[3]={(float)(p[0]-CX),(float)(p[1]-CY),(float)(p[2]-CZ)};{const float l=1/sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);d[0]*=l;d[1]*=l;d[2]*=l;}
+  float dd=d[0]*dn[0]+d[1]*dn[1]+d[2]*dn[2];if(dd>-0.02f)dd=-0.02f;
+  float r[3]={d[0]-2*dd*dn[0],d[1]-2*dd*dn[1],d[2]-2*dd*dn[2]};
+  {const float rn=r[0]*n[0]+r[1]*n[1]+r[2]*n[2];if(rn<0.03f){for(int k=0;k<3;k++)r[k]+=n[k]*(0.03f-rn);const float l=1/sqrtf(r[0]*r[0]+r[1]*r[1]+r[2]*r[2]);r[0]*=l;r[1]*=l;r[2]*=l;}}
+  const float ld[3]={(float)LX,(float)LY,(float)LZ};
+  const float c=1+dd,c5=c*c*c*c*c,met=KMM[m],f0=met>0?0.65f:0.04f,w=gl*(f0+(1-f0)*c5);
+  const float rl=r[0]*ld[0]+r[1]*ld[1]+r[2]*ld[2],hl=rl>0?rtSv[i]*(powf(rl,60+gl*500)*(3+gl*14)):0;
+  const uint32_t a=gAlb[i];const float tn[3]={met>0?((a>>16)&255)/255.0f:1,met>0?((a>>8)&255)/255.0f:1,met>0?(a&255)/255.0f:1};
+  for(int k=0;k<3;k++)sp[k]=hl*SUNC[k]*gl*tn[k];
+  if(w<0.012f){for(int k=0;k<3;k++)rf[k]=w*0.35f*RT_SKYC[k]*tn[k];return;}   /* too faint to be worth a ray */
+  if((x+y+rtFrame)&1){rf[0]=-1;return;}                                     /* checkerboard: the shade pass borrows the neighbours' */
+  const float eps=(float)(0.02+z*0.0012),o[3]={(float)p[0]+n[0]*eps,(float)p[1]+n[1]*eps,(float)p[2]+n[2]*eps};
+  float rc[3];Ray ray;
+  if(closest(o,r,70,&ray)){const RTri*h=&ray.hb->t[ray.hit];float hn[3]={h->n[0],h->n[1],h->n[2]};if(hn[0]*r[0]+hn[1]*r[1]+hn[2]*r[2]>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
+    const float vis=hn[0]*ld[0]+hn[1]*ld[1]+hn[2]*ld[2]>0?rtSunVis((RTri*)h):0;
+    for(int k=0;k<3;k++)rc[k]=h->c[k]*(SUNC[k]*vis+0.4f*RT_SKYC[k]);
+    const float f=(float)clampd((ray.t-FOG0)*FOGK,0,1);rc[0]+=((float)FR/255-rc[0])*f;rc[1]+=((float)FG/255-rc[1])*f;rc[2]+=((float)FB/255-rc[2])*f;}
+  else skyRad(r,rc);
+  for(int k=0;k<3;k++)rf[k]=rc[k]*w*tn[k];
+}
 #define RT_EXPO 1.42f  /* exposure: the LUSH palette wants to come out bright */
 #define RT_SAT 1.22f   /* a little extra saturation after tone mapping */
 static inline int tone(float x){ /* extended Reinhard, white at 2.2 */
@@ -2288,12 +2450,23 @@ static void rtShadePixel(int x,int y){
   if(!fl)c=pix[i];
   else{const uint32_t a=gAlb[i];double r=(a>>16)&255,g=(a>>8)&255,b=a&255;
     if(fl&1){ /* edge-aware 5x5 over the accumulated light (3x3 once the history is long) */
-      const float*n0=gNrm+i*3;const float z0=rtZ[i];const int cn=rtCnt[i],R=cn>=8?1:2;float sw=1+cn*0.4f,s[3];for(int k=0;k<3;k++)s[k]=rtL[i*3+k]*sw;
+      const float*n0=gNrm+i*3;const float z0=rtZ[i];const int cn=rtCnt[i],R=cn>=8?1:2,det=inCh&&gMat[i];float sw=1+cn*0.4f,s[3],svf=det?rtSv[i]*sw:0;for(int k=0;k<3;k++)s[k]=rtL[i*3+k]*sw;
       for(int oy=-R;oy<=R;oy++)for(int ox=-R;ox<=R;ox++){if(!ox&&!oy)continue;const int X=x+ox,Y=y+oy;if(X<0||Y<0||X>=W||Y>=H)continue;const int j=Y*W+X;
         if((gFlg[j]&5)!=(fl&5)||fabsf(rtZ[j]-z0)>0.025f*z0*(abs(ox)+abs(oy))+0.03f)continue;
+        if(inCh&&(gMat[j]!=0)!=det)continue;
         const float*nj=gNrm+j*3;const float nd=n0[0]*nj[0]+n0[1]*nj[1]+n0[2]*nj[2];if(nd<0.8f)continue;
-        const float w=(nd-0.8f)*5/(float)(abs(ox)+abs(oy));for(int k=0;k<3;k++)s[k]+=rtL[j*3+k]*w;sw+=w;}
-      r=tone((float)(r/255*s[0]/sw));g=tone((float)(g/255*s[1]/sw));b=tone((float)(b/255*s[2]/sw));
+        const float w=(nd-0.8f)*5/(float)(abs(ox)+abs(oy));for(int k=0;k<3;k++)s[k]+=rtL[j*3+k]*w;if(det)svf+=rtSv[j]*w;sw+=w;}
+      if(det){ /* the filtered bounce light, darkened in the hollows, plus the sun on the bumped normal, plus the mirror */
+        const int m=gMat[i];const float*dn=rtDn+i*3,*da=rtDa+i*3,*sp=rtSpec+i*3;const float ndl=fmaxf(0,dn[0]*(float)LX+dn[1]*(float)LY+dn[2]*(float)LZ),sun=svf/sw*ndl*rtDm[i],cv=rtDc[i],kd=1-KMM[m]*0.75f;
+        float mr[3]={0,0,0};const float*rf=rtRf+i*3;
+        if(rf[0]>=0){mr[0]=rf[0];mr[1]=rf[1];mr[2]=rf[2];}
+        else{int nn=0;static const int NB[4][2]={{-1,0},{1,0},{0,-1},{0,1}};
+          for(int q=0;q<4;q++){const int X=x+NB[q][0],Y=y+NB[q][1];if(X<0||Y<0||X>=W||Y>=H)continue;const int j=Y*W+X;if(gMat[j]!=m||rtRf[j*3]<0||fabsf(rtZ[j]-z0)>0.05f*z0+0.05f)continue;
+            for(int k=0;k<3;k++)mr[k]+=rtRf[j*3+k];nn++;}
+          if(nn>1)for(int k=0;k<3;k++)mr[k]/=nn;}
+        const double cl[3]={r,g,b};float o3[3];for(int k=0;k<3;k++)o3[k]=(float)(cl[k]/255)*da[k]*kd*(s[k]/sw*cv+SUNC[k]*sun)+(sp[k]+mr[k])*cv;
+        r=tone(o3[0]);g=tone(o3[1]);b=tone(o3[2]);}
+      else{r=tone((float)(r/255*s[0]/sw));g=tone((float)(g/255*s[1]/sw));b=tone((float)(b/255*s[2]/sw));}
       const double l=0.3*r+0.59*g+0.11*b;r=clampd(l+(r-l)*RT_SAT,0,255);g=clampd(l+(g-l)*RT_SAT,0,255);b=clampd(l+(b-l)*RT_SAT,0,255);}
     if(!(fl&4)){const double z=(fl&1)?rtZ[i]:1.0/zb[i],f=clampd((z-FOG0)*FOGK,0,1);r+=(FR-r)*f;g+=(FG-g)*f;b+=(FB-b)*f;}
     c=PACK(r,g,b);}
@@ -2311,7 +2484,7 @@ static void rtShadePixel(int x,int y){
 /* ---- threads: rows interleaved across workers ---- */
 static int rtNT=1;
 typedef struct{int k,pass;}RtJob;
-static void*rtWorker(void*p){const RtJob*j=p;for(int y=j->k;y<H;y+=rtNT)for(int x=0;x<W;x++){if(j->pass==0){rtTracePixel(x,y);rtWaterPixel(x,y);}else rtShadePixel(x,y);}return NULL;}
+static void*rtWorker(void*p){const RtJob*j=p;for(int y=j->k;y<H;y+=rtNT)for(int x=0;x<W;x++){if(j->pass==0){rtTracePixel(x,y);rtWaterPixel(x,y);if(inCh)rtDetailPixel(x,y);}else rtShadePixel(x,y);}return NULL;}
 static void rtRun(int pass){
   pthread_t th[32];RtJob jb[32];
   for(int k=1;k<rtNT;k++){jb[k]=(RtJob){k,pass};if(pthread_create(&th[k],NULL,rtWorker,&jb[k])){jb[k].k=-1;}}
@@ -2325,12 +2498,14 @@ static void rtSkyAverage(void){
   for(int k=0;k<3;k++)rtSkyAmb[k]=(float)(acc[k]/wsum);
   rtSkyAmbOK=1;
 }
+static void chBuildBVH(void);
 static void rtResolve(void){
   if(!rtSkyAmbOK&&LSKY)rtSkyAverage();
   if(rtNT<=1){const long n=sysconf(_SC_NPROCESSORS_ONLN);rtNT=(int)clampd(n>0?(double)n:1,1,32);}
-  if(rtCaveLight!=rtWasCave){rtHistOK=0;rtWasCave=rtCaveLight;}
+  if(inCh!=rtWasCh){rtHistOK=0;rtWasCh=inCh;}
   nOcc=0;
-  if(rtCaveLight)bvBuild(&bvC);
+  if(inCh){if(!bvK.nd)chBuildBVH();
+    {const double bh[3]={0.45,0.95,1.38},br[3]={0.2,0.24,0.17},k=1-PL.ch*0.35;for(int s=0;s<3;s++){occ[nOcc][0]=(float)PL.x;occ[nOcc][1]=(float)(PL.y+bh[s]*k);occ[nOcc][2]=(float)PL.z;occ[nOcc][3]=(float)br[s];nOcc++;}}}
   else{
   rtPrepareScene();
   for(int i=0;i<nDrones&&nOcc<RT_MAXOCC;i++){const Drone*d=&drones[i];occ[nOcc][0]=(float)d->x;occ[nOcc][1]=(float)d->y;occ[nOcc][2]=(float)d->z;occ[nOcc][3]=(float)(d->cfg->rad*d->cfg->scale*0.55);nOcc++;}
@@ -2340,342 +2515,34 @@ static void rtResolve(void){
   rtFrame++;
   rtRun(0);rtRun(1);
   /* this frame becomes the history */
-  float*t=rtLp;rtLp=rtL;rtL=t;t=rtZp;rtZp=rtZ;rtZ=t;uint8_t*u=rtCntp;rtCntp=rtCnt;rtCnt=u;
+  float*t=rtLp;rtLp=rtL;rtL=t;t=rtZp;rtZp=rtZ;rtZ=t;t=rtSvp;rtSvp=rtSv;rtSv=t;uint8_t*u=rtCntp;rtCntp=rtCnt;rtCnt=u;
   memcpy(rtFp,gFlg,(size_t)W*H);memcpy(rtNp,gNrm,sizeof(float)*3*(size_t)W*H);
   PCX=CX;PCY=CY;PCZ=CZ;PM[0]=M00;PM[1]=0;PM[2]=M02;PM[3]=M10;PM[4]=M11;PM[5]=M12;PM[6]=M20;PM[7]=M21;PM[8]=M22;PHW=HW;PHH=HH;PFOC=FOC;rtHistOK=1;
 }
 
 
-/* =====================================================================
- *  VOLCANO ISLAND: get droned and your signal wakes up in a hover racer
- *  on an island that is erupting. Lava rivers run down three cones and
- *  creep wider, bombs rain out of the crater, the ash plume climbs, and
- *  six survivors are stranded on the slopes with flares. Pick them up and
- *  reach the rescue boat before the big one. Drawn with the same
- *  rasterizer, so every renderer works; in RAYTRACE the lava is the light.
- * ===================================================================== */
-#define VO_TIME 120.0
-#define VO_N 6
-#define VO_CELL 5.0
-#define VO_G 73                /* grid vertices per side, -180..180 */
-#define VO_R 178.0
-#define VO_GRAV 20.0
-/* cones: x, z, height, radius, crater radius, crater depth */
-static const double VCONE[3][6]={{0,30,64,100,13,16},{-80,-30,27,42,5.5,5},{76,-8,33,46,6.5,6}};
-/* lava rivers: cone, start angle, wiggle phase, reach (fraction of the cone radius) */
-static const double VCH[7][4]={{0,0.55,0,1.25},{0,2.25,1.7,1.2},{0,3.75,3.1,1.3},{0,5.15,4.4,1.1},{2,0.3,2.2,1.3},{2,4.4,0.8,1.2},{1,1.0,5.0,1.4}};
-static const double VLAKE[3]={-34,-72,15};
-static const double VBOAT[2]={8,-156};
-static const double VPPL[VO_N][2]={{-30,-22},{58,46},{-100,-62},{104,-58},{22,-92},{-70,64}};
-static const double VROCK[14][3]={{-20,-20,2.2},{25,-30,1.8},{-60,10,2.6},{55,30,2},{-10,-110,1.6},{60,-90,2.4},{-70,-95,2},{95,10,1.8},{-115,-10,2.2},{30,105,2},
-  {-65,70,2.4},{80,70,1.8},{-25,-55,1.5},{120,-30,2}};
-static double vSS(double a,double b,double x){const double t=clampd((x-a)/(b-a),0,1);return t*t*(3-2*t);}
-static double vBase(double x,double z){
-  const double r0=hyp2(x,z*1.08);
-  double h=8.5*(1-vSS(80,150,r0))-10*vSS(140,190,r0)+1.0;
-  for(int k=0;k<3;k++){const double*c=VCONE[k];const double d=hyp2(x-c[0],z-c[1]);if(d>=c[3])continue;
-    const double rim=c[2]*pow(1-c[4]/c[3],1.6);h+=d>c[4]?c[2]*pow(1-d/c[3],1.6):rim-c[5]*(1-(d/c[4])*(d/c[4]));}
-  return h+2.4*vnoise(x/22+50,z/22+50,71,0)-1.2+0.8*vnoise(x/7+50,z/7+50,72,0);
-}
-enum{EP_INTRO,EP_RACE,EP_WRECK,EP_BOOM,EP_OUT,EP_DONE};
-enum{ER_NONE,ER_ESCAPED,ER_WRECK,ER_BOOM,ER_SKIP};
-typedef struct{double x,y,z,vx,vy,vz,l,r,g,b;}CeSpark;
-#define CE_MAXSP 260
-typedef struct{double x,y,z,vx,vy,vz,tx,tz,t,T;int live;}VBomb;
-#define VO_MAXB 40
-typedef struct{double x,z,t;}VSplat;
-#define VO_MAXS 24
-typedef struct{double x,y,z,r,t;}VPuff;
-#define VO_MAXP 220
-static struct{int ph,res,beep,warn,boost,bonus,saved,got[VO_N];
-  double camY,pt,gt,st,x,z,y,yaw,vx,vz,spd,hull,en,left,hitCD,frac,flash,hurt,burn,rumT,bombT,puffT,grow,cyaw,cx,cy,cz,lastRes,eng;
-  CeSpark sp[CE_MAXSP];int nsp;VBomb bm[VO_MAXB];VSplat spl[VO_MAXS];int nspl;VPuff pf[VO_MAXP];int npf;}ES;
-static float vBaseG[VO_G*VO_G];static int vBaseOK=0;
-static double vGridH(int i,int j){return vBaseG[j*VO_G+i];}
-/* how much lava is at (x,z): the rivers widen as the eruption grows, the craters and the lake are full */
-static double vLava(double x,double z){
-  double L=0;
-  for(int k=0;k<7;k++){const double*c=VCONE[(int)VCH[k][0]];const double dx=x-c[0],dz=z-c[1],r=hyp2(dx,dz);
-    if(r<c[4]*0.6||r>c[3]*VCH[k][3])continue;
-    const double ang=VCH[k][1]+0.24*sin(r*0.045+VCH[k][2])+0.1*sin(r*0.13+VCH[k][2]*2),d=fabs(wrapA(atan2(dz,dx)-ang))*r,w=(2.0+r*0.028)*(1+0.6*ES.grow);
-    const double tip=1-vSS(c[3]*VCH[k][3]*0.85,c[3]*VCH[k][3],r);L=maxd(L,clampd(1.4-d/w,0,1)*tip);}
-  for(int k=0;k<3;k++){const double*c=VCONE[k];const double d=hyp2(x-c[0],z-c[1]);if(d<c[4]*0.75)L=1;}
-  {const double d=hyp2(x-VLAKE[0],z-VLAKE[1]);if(d<VLAKE[2]*(1+0.3*ES.grow))L=maxd(L,clampd((VLAKE[2]*(1+0.3*ES.grow)-d)/2,0,1));}
-  for(int i=0;i<ES.nspl;i++){const VSplat*s=&ES.spl[i];const double d=hyp2(x-s->x,z-s->z),r=3.2*clampd(s->t/2,0,1);if(d<r)L=maxd(L,clampd((r-d)/1.2,0,1));}
-  return L;
-}
-static double vH(double x,double z){
-  double h;
-  if(vBaseOK&&fabs(x)<180&&fabs(z)<180){const double gx=(x+180)/VO_CELL,gz=(z+180)/VO_CELL;const int i=(int)gx,j=(int)gz;const double fx=gx-i,fz=gz-j;
-    const int i1=i+1<VO_G?i+1:i,j1=j+1<VO_G?j+1:j;h=lerp(lerp(vGridH(i,j),vGridH(i1,j),fx),lerp(vGridH(i,j1),vGridH(i1,j1),fx),fz);}
-  else h=vBase(x,z);
-  const double L=vLava(x,z);if(L>0&&h>0.6)h-=1.1*L;
-  {const double d=hyp2(x-VLAKE[0],z-VLAKE[1]);if(d<VLAKE[2]+6)h=lerp(h,1.4,1-vSS(VLAKE[2],VLAKE[2]+6,d));}
-  return h;
-}
-static double vSurf(double x,double z){return maxd(vH(x,z),0);}   /* the sea is flat at 0 */
-static Mesh M_SHIP;
 enum{OV_MENU,OV_PAUSE,OV_DEAD};
 static void showOverlay(int kind);
 static int projectPt(double x,double y,double z,double*o);
 static void setFar(double far,double fog0){FAR=far;FOG0=fog0;FOGK=1.0/(far-fog0);}
-static void startEscape(void){
-  memset(&ES,0,sizeof ES);
-  if(!vBaseOK){for(int j=0;j<VO_G;j++)for(int i=0;i<VO_G;i++)vBaseG[j*VO_G+i]=(float)vBase(-180+i*VO_CELL,-180+j*VO_CELL);vBaseOK=1;}
-  ES.ph=EP_INTRO;ES.hull=100;ES.en=100;ES.left=VO_TIME;ES.rumT=1.5;ES.beep=4;ES.bombT=2;
-  ES.x=-6;ES.z=-120;ES.yaw=0.05;ES.y=vSurf(ES.x,ES.z)+0.9;ES.cyaw=ES.yaw;
-  gstate=GS_ESCAPE;shake=0;nToasts=0;
-  toast("SIGNAL LOST \xc2\xb7 REROUTED TO A HOVER RACER ON VOLCANO ISLAND",0xff9fd8ff,3.4);
-  sndTone(0,1.4,OSC_SINE,180,900,0.07,0,1);
-}
-static void ceDamage(double d){ES.hull-=d;ES.hurt=mind(1,ES.hurt+d/30);shake+=d/40;}
-static void ceSparks(double x,double y,double z,int n,double r,double g,double b){
-  for(int k=0;k<n&&ES.nsp<CE_MAXSP;k++){CeSpark*p=&ES.sp[ES.nsp++];p->x=x;p->y=y;p->z=z;p->vx=rnd(-7,7);p->vy=rnd(2,12);p->vz=rnd(-7,7);p->l=rnd(0.4,1.1);p->r=r;p->g=g;p->b=b;}}
-static void ceFinish(int res){
-  ES.res=res;ES.ph=EP_DONE;ES.pt=0;ES.frac=(double)ES.saved/VO_N;
-  ES.bonus=res==ER_ESCAPED?(int)jsround(1500+ES.saved*300+ES.left*15):res==ER_SKIP?0:ES.saved*250;
-  score+=ES.bonus;if((int)floor(score)>best){best=(int)floor(score);saveBest();}
-  deadShown=1;showOverlay(OV_DEAD);setFar(82,26);
-}
-static void ceSkip(void){if(gstate==GS_ESCAPE&&ES.ph!=EP_DONE)ceFinish(ER_SKIP);}
-static void vBombLaunch(int cone,double tx,double tz){
-  for(int i=0;i<VO_MAXB;i++){VBomb*b=&ES.bm[i];if(b->live)continue;const double*c=VCONE[cone];
-    b->live=1;b->x=c[0]+rnd(-2,2);b->z=c[1]+rnd(-2,2);b->y=vBase(c[0],c[1])+4;b->tx=tx;b->tz=tz;b->T=rnd(2.6,4.2)*(cone?0.7:1);b->t=0;
-    const double ty=vSurf(tx,tz);b->vx=(tx-b->x)/b->T;b->vz=(tz-b->z)/b->T;b->vy=(ty-b->y+0.5*VO_GRAV*b->T*b->T)/b->T;
-    if(hyp2(tx-ES.x,tz-ES.z)<25)sndTone(b->T-1.2,1.2,OSC_SINE,1400,500,0.025,clampd(sin(atan2(tx-ES.x,tz-ES.z)-ES.yaw),-1,1)*0.7,0);
-    return;}
-}
-static void vBombHit(VBomb*b){
-  b->live=0;const double d=hyp3(b->x-ES.x,b->y-ES.y,b->z-ES.z);
-  ceSparks(b->x,b->y+0.5,b->z,26,255,150,50);for(int k=0;k<10&&ES.npf<VO_MAXP;k++){VPuff*p=&ES.pf[ES.npf++];p->x=b->x+rnd(-2,2);p->y=b->y+rnd(0,2);p->z=b->z+rnd(-2,2);p->r=rnd(1,2);p->t=rnd(-3,-1.5);}
-  sndExplosion(d,clampd(sin(atan2(b->x-ES.x,b->z-ES.z)-ES.yaw),-1,1),1.2);shake+=mind(1.2,8/(d+4));
-  if(ES.ph==EP_RACE&&d<7){ceDamage(38*(1-d/7));ES.vx+=(ES.x-b->x)/maxd(d,0.5)*10;ES.vz+=(ES.z-b->z)/maxd(d,0.5)*10;}
-  if(b->y>0.4&&ES.nspl<VO_MAXS){VSplat*s=&ES.spl[ES.nspl++];s->x=b->x;s->z=b->z;s->t=7;}
-  else if(b->y<=0.4)for(int k=0;k<8;k++)ceSparks(b->x,0.3,b->z,1,200,220,230);
-}
-static void updateEscape(double dt){
-  ES.pt+=dt;ES.gt+=dt;ES.flash=maxd(0,ES.flash-dt*2);ES.hurt=maxd(0,ES.hurt-dt*1.2);ES.burn=maxd(0,ES.burn-dt*2);ES.hitCD-=dt;
-  shake=maxd(0,shake-dt*2.2);
-  if(ES.ph!=EP_DONE)setFar(210,70);
-  const double prog=1-ES.left/VO_TIME;ES.grow=prog;
-  /* the mountain: ash puffs climb out of the crater, bombs fly, the smaller cones join in */
-  ES.puffT-=dt;if(ES.puffT<=0&&ES.npf<VO_MAXP){ES.puffT=0.14;VPuff*p=&ES.pf[ES.npf++];const double*c=VCONE[0];p->x=c[0]+rnd(-5,5);p->z=c[1]+rnd(-5,5);p->y=vBase(c[0],c[1])-2;p->r=rnd(4,7);p->t=0;}
-  {int j=0;for(int i=0;i<ES.npf;i++){VPuff*p=&ES.pf[i];p->t+=dt;if(p->t<0){p->y+=dt*1.5;}else{p->y+=dt*(9+3*prog)/(1+p->t*0.04);p->x+=dt*(2+p->t*0.25);p->r+=dt*(1.4+0.4*prog);}
-    if(p->t<28)ES.pf[j++]=*p;}ES.npf=j;}
-  if(ES.ph==EP_RACE||ES.ph==EP_INTRO||ES.ph==EP_OUT){
-    ES.bombT-=dt;if(ES.bombT<=0&&ES.ph!=EP_INTRO){ES.bombT=lerp(1.5,0.32,prog)*rnd(0.6,1.4);
-      double tx,tz;if(frand()<0.55){tx=ES.x+ES.vx*2+rnd(-10,10);tz=ES.z+ES.vz*2+rnd(-10,10);}else{const double a=frand()*TAU,r=rnd(15,130);tx=VCONE[0][0]+cos(a)*r;tz=VCONE[0][1]+sin(a)*r;}
-      vBombLaunch(frand()<0.75?0:1+(int)(frand()*2),tx,tz);}
-    for(int i=0;i<VO_MAXB;i++){VBomb*b=&ES.bm[i];if(!b->live)continue;b->t+=dt;b->x+=b->vx*dt;b->z+=b->vz*dt;b->vy-=VO_GRAV*dt;b->y+=b->vy*dt;
-      if(frand()<dt*30&&ES.nsp<CE_MAXSP-20){CeSpark*p=&ES.sp[ES.nsp++];p->x=b->x;p->y=b->y;p->z=b->z;p->vx=rnd(-1,1);p->vy=rnd(-1,1);p->vz=rnd(-1,1);p->l=0.5;p->r=255;p->g=120;p->b=40;}
-      if(b->t>0.3&&b->y<=vSurf(b->x,b->z))vBombHit(b);}
-  }
-  {int j=0;for(int i=0;i<ES.nspl;i++){VSplat*s=&ES.spl[i];s->t-=dt;if(s->t>0)ES.spl[j++]=*s;}ES.nspl=j;}
-  if(ES.ph==EP_INTRO){
-    const int n=3-(int)floor(ES.pt/0.9);if(n<ES.beep&&n>0){ES.beep=n;sndTone(0,0.12,OSC_SQUARE,660,660,0.06,0,0);}
-    if(ES.pt>=2.7){ES.ph=EP_RACE;ES.pt=0;sndTone(0,0.35,OSC_SQUARE,1320,1320,0.07,0,0);toast("GO!  PICK UP THE SURVIVORS, THEN GET TO THE BOAT",0xffffd400,2.6);}
-  }else if(ES.ph==EP_RACE){
-    ES.left-=dt;
-    const double steer=clampd((K[KC_D]||K[KC_RIGHT]?1:0)-(K[KC_A]||K[KC_LEFT]?1:0),-1,1),thr=(K[KC_W]||K[KC_UP]?1:0)-(K[KC_S]||K[KC_DOWN]?0.6:0);
-    ES.boost=(K[KC_LSHIFT]||K[KC_RSHIFT]||K[KC_SPACE]||mouseHeld)&&ES.en>2&&thr>0;
-    if(ES.boost)ES.en-=30*dt;else ES.en=mind(100,ES.en+10*dt);
-    const double sp=hyp2(ES.vx,ES.vz);ES.yaw+=steer*(1.3+1.1*mind(1,sp/12))*dt;
-    const double fx=sin(ES.yaw),fz=cos(ES.yaw),rx=fz,rz=-fx;
-    double fwd=ES.vx*fx+ES.vz*fz,lat=ES.vx*rx+ES.vz*rz;
-    const double top=26+(ES.boost?14:0);fwd+=thr*(thr>0?(fwd<top?24:0):30)*dt;fwd*=exp(-(thr>0?0.25:0.9)*dt);lat*=exp(-3.2*dt);
-    /* hills: gravity pulls you down the slopes, the steep crater walls throw you back */
-    const double e=1.5,gx=(vSurf(ES.x+e,ES.z)-vSurf(ES.x-e,ES.z))/(2*e),gz=(vSurf(ES.x,ES.z+e)-vSurf(ES.x,ES.z-e))/(2*e);
-    ES.vx=fx*fwd+rx*lat-gx*VO_GRAV*0.55*dt;ES.vz=fz*fwd+rz*lat-gz*VO_GRAV*0.55*dt;
-    if(hyp2(gx,gz)>0.9){ES.vx-=gx*12*dt;ES.vz-=gz*12*dt;}
-    ES.x+=ES.vx*dt;ES.z+=ES.vz*dt;ES.spd=hyp2(ES.vx,ES.vz);
-    {const double r=hyp2(ES.x,ES.z);if(r>VO_R){ES.x*=VO_R/r;ES.z*=VO_R/r;ES.vx*=0.5;ES.vz*=0.5;}}
-    const double g=vSurf(ES.x,ES.z);ES.y+=(g+0.9+0.08*sin(ES.gt*6)-ES.y)*mind(1,dt*12);if(ES.y<g+0.5)ES.y=g+0.5;
-    /* rocks */
-    for(int i=0;i<14;i++){const double dx=ES.x-VROCK[i][0],dz=ES.z-VROCK[i][1],d=hyp2(dx,dz),rr2=VROCK[i][2]+1.3;
-      if(d<rr2&&d>0.01){ES.x=VROCK[i][0]+dx/d*rr2;ES.z=VROCK[i][1]+dz/d*rr2;const double vn=(ES.vx*dx+ES.vz*dz)/d;if(vn<0){ES.vx-=1.6*vn*dx/d;ES.vz-=1.6*vn*dz/d;
-        if(ES.hitCD<=0){ES.hitCD=0.4;ceDamage(mind(18,4-vn*0.6));ceSparks(ES.x,ES.y,ES.z,12,255,200,120);sndNoise(0,0.25,FT_BP,900,1,0.25,0,0);}}}}
-    /* lava: the racer floats over it, but it cooks */
-    {const double L=vLava(ES.x,ES.z);if(L>0.45&&vH(ES.x,ES.z)>-0.2){ES.hull-=16*L*dt;ES.burn=mind(1,ES.burn+dt*4);
-      if(frand()<dt*25)ceSparks(ES.x+rnd(-1,1),ES.y-0.6,ES.z+rnd(-1,1),2,255,140,40);if(frand()<dt*6)sndNoise(0,0.2,FT_HP,2400,0.7,0.12,0,0);}}
-    /* survivors climb aboard when you pull up next to them */
-    for(int i=0;i<VO_N;i++){if(ES.got[i])continue;if(hyp2(ES.x-VPPL[i][0],ES.z-VPPL[i][1])<5.5){ES.got[i]=1;ES.saved++;ES.flash=0.35;score+=100;ES.hull=mind(100,ES.hull+12);
-      char b[80];snprintf(b,sizeof b,ES.saved<VO_N?"SURVIVOR ABOARD \xc2\xb7 %d/%d":"ALL %d ABOARD \xc2\xb7 GET TO THE BOAT!",ES.saved,VO_N);toast(b,0xff7dff8a,2.2);
-      for(int q=0;q<3;q++)sndTone(q*0.08,0.15,OSC_SQUARE,660*pow(1.26,q),660*pow(1.26,q),0.05,0,0);}}
-    /* the boat */
-    if(hyp2(ES.x-VBOAT[0],ES.z-VBOAT[1])<9&&(ES.saved>=VO_N||ES.lastRes<=0)){
-      if(ES.saved==0&&ES.lastRes<=0){ES.lastRes=4;toast("THE CAPTAIN WON'T LEAVE WITHOUT SURVIVORS",0xffff9a1f,2.2);}
-      else if(ES.saved>0){ES.ph=EP_OUT;ES.pt=0;ES.st=0;ES.flash=0.6;sndTone(0,1.2,OSC_SINE,300,1200,0.08,0,1);}}
-    ES.lastRes=maxd(0,ES.lastRes-dt);
-    ES.rumT-=dt;if(ES.rumT<=0){ES.rumT=rnd(1,3.2)*(0.35+0.65*ES.left/VO_TIME);sndExplosion(rnd(80,300),rnd(-1,1),rnd(0.8,1.4));shake+=0.1+0.3*prog;}
-    const int wl=ES.left<=10?10:ES.left<=20?20:ES.left<=30?30:ES.left<=60?60:0;
-    if(wl&&wl!=ES.warn){ES.warn=wl;char b[64];snprintf(b,sizeof b,"THE BIG ONE IN %d SECONDS",wl);toast(b,0xffff3b30,2);sndTone(0,0.5,OSC_SQUARE,880,440,0.06,0,0);}
-    ES.eng-=dt;if(ES.eng<=0){ES.eng=0.1;const double f=60+ES.spd*4;sndTone(0,0.13,OSC_SAW,f,f*1.03,0.012,0,0);}
-    if(ES.hull<=0){ES.hull=0;ES.ph=EP_WRECK;ES.pt=0;ceSparks(ES.x,ES.y,ES.z,50,255,170,80);sndExplosion(3,0,1.5);}
-    else if(ES.left<=0){ES.left=0;ES.ph=EP_BOOM;ES.pt=0;sndExplosion(0,0,2);shake+=2;}
-  }else if(ES.ph==EP_WRECK){ES.vx*=exp(-3*dt);ES.vz*=exp(-3*dt);ES.x+=ES.vx*dt;ES.z+=ES.vz*dt;if(ES.pt>2.4)ceFinish(ER_WRECK);}
-  else if(ES.ph==EP_BOOM){shake=maxd(shake,0.6);if(ES.pt>2.4)ceFinish(ER_BOOM);}
-  else if(ES.ph==EP_OUT){ES.st+=dt;if(ES.st>2.2&&ES.st-dt<=2.2){sndExplosion(40,0,2.2);shake+=1.2;ES.flash=1;}if(ES.st>6)ceFinish(ER_ESCAPED);}
-  else if(ES.ph==EP_DONE&&ES.res==ER_ESCAPED)ES.st+=dt;
-  int j=0;for(int i=0;i<ES.nsp;i++){CeSpark*p=&ES.sp[i];p->x+=p->vx*dt;p->y+=p->vy*dt;p->z+=p->vz*dt;p->vy-=14*dt;p->l-=dt;if(p->l>0)ES.sp[j++]=*p;}ES.nsp=j;
-}
-/* ---- drawing ---- */
+static void grabMouse(void);
+/* flat-colour material in any renderer (the colour is what LUSH shows; the textured modes divide the texture back out) */
 static void cMat(int tex,double r,double g,double b,double L,int blend,int two){
   const double*A=LUSHY?LUSHC[tex]:TEXA[tex];
   setMat(tex,r/maxd(8,A[0]),g/maxd(8,A[1]),b/maxd(8,A[2]),L,blend,two);
   if(MODE==3){const double k=blend==2?1:L*0.8;setWire(mind(255,r*k),mind(255,g*k),mind(255,b*k));}
 }
-/* world triangle with wire edges (mask bits ab, bc, ca); in RAYTRACE the island also goes into its BVH */
-static int ceEm=0;
+/* world triangle with wire edges (mask bits ab, bc, ca) */
 static void ctri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,int mask){
   camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(mask);
-  if(rtCave&&MBL==0){RTri*t=bvAdd(&bvC);rtTriSet(t,ax,ay,az,bx,by,bz,cx,cy,cz,MCR/255,MCG/255,MCB/255);t->em=(float)ceEm;}
 }
-static void ceFan(double x,double y,double z,double r,int seg,int vert){double px=x+r,py=y,pz=z;
-  for(int k=1;k<=seg;k++){const double a=(double)k/seg*TAU,nx=x+cos(a)*r,ny=vert?y+sin(a)*r:y,nzz=vert?z:z+sin(a)*r;ctri(x,y,z,px,py,pz,nx,ny,nzz,7);px=nx;py=ny;pz=nzz;}}
-/* tiny glowing camera-facing triangle */
-static void ceDot(double x,double y,double z,double s){camXf(x,y,z,0);const double a=CV[0],b=CV[1],c=CV[2];cvSet(0,a-s,b-s*0.6,c,0,0);cvSet(5,a+s,b-s*0.6,c,0,0);cvSet(10,a,b+s,c,0,0);tri3(0);}
-static void fillBg(double r,double g,double b){const uint32_t c=MODE==3?0x050705:PACK((int)jsround(r),(int)jsround(g),(int)jsround(b));for(int i=0;i<W*H;i++)pix[i]=c;}
-/* an ash-red sky: dark overhead, glowing at the horizon */
-static void vSky(double glow){
-  if(MODE==3){fillBg(0,0,0);return;}
-  const double hy=HH+tan(CPIT)*FOC;
-  for(int y=0;y<H;y++){const double t=clampd((hy-y)/(H*0.7),0,1),k=1-t;double r=lerp(26,FR,k*k),g=lerp(12,FG,k*k),b=lerp(22,FB,k*k);
-    r=mind(255,r+glow*40*k);g=mind(255,g+glow*14*k);const uint32_t c=PACK((int)r,(int)g,(int)b);uint32_t*row=pix+y*W;for(int x=0;x<W;x++)row[x]=c;}
-}
-static void vTerrainTri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,int mask){
-  const double mx=(ax+bx+cx)/3,mz=(az+bz+cz)/3,my=(ay+by+cy)/3;
-  const double ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const double l=hyp3(nx,ny,nz);if(l>0){nx/=l;ny/=l;nz/=l;}if(ny<0){nx=-nx;ny=-ny;nz=-nz;}
-  const double L=vLava(mx,mz);
-  if(L>0.42&&my>-0.3){ /* moving crust over a hot core, flowing away from the nearest cone */
-    double cxn=VCONE[0][0],czn=VCONE[0][1],bd=1e9;for(int k=0;k<3;k++){const double d=hyp2(mx-VCONE[k][0],mz-VCONE[k][1]);if(d<bd){bd=d;cxn=VCONE[k][0];czn=VCONE[k][1];}}
-    const double rr0=hyp2(mx-cxn,mz-czn),an=atan2(mz-czn,mx-cxn);
-    const double nv=vnoise(an*9+40,(rr0-ES.gt*3.2)*0.16+40,401,0),surge=0.5+0.5*sin(rr0*0.08-ES.gt*2.2);
-    const double h=clampd((nv-0.5+0.25*surge-0.15*(1-L))/0.14,0,1)*(0.85+0.15*sin(ES.gt*3+mx));
-    RT_SELF=1;ceEm=1;cMat(TX_FLAT,lerp(70,255,h),lerp(18,150+60*surge,h),lerp(8,40,h),1,0,1);ctri(ax,ay,az,bx,by,bz,cx,cy,cz,mask);RT_SELF=0;ceEm=0;return;}
-  const double sun=0.42+0.62*maxd(0,nx*0.45+ny*0.55-nz*0.7),n1=vnoise(mx*0.09+7,mz*0.09+7,411,0),steep=1-ny;
-  double r,g,b;
-  if(my<0.6){r=40;g=36;b=36;}                                      /* black sand */
-  else if(my<7&&n1>0.48&&steep<0.25){const double ash=ES.grow*0.6;r=lerp(64,96,ash);g=lerp(92,90,ash);b=lerp(42,80,ash);} /* the last green, greying with ash */
-  else{const double a=clampd(n1*1.4-0.2,0,1);r=lerp(58,118,a);g=lerp(50,108,a);b=lerp(48,100,a);if(steep>0.45){r*=0.75;g*=0.72;b*=0.72;}}
-  const double heat=clampd((L-0.08)/0.34,0,1);r=lerp(r,190,heat*0.6);g=lerp(g,70,heat*0.6);b=lerp(b,30,heat*0.6);
-  cMat(TX_FLAT,r,g,b,sun+heat*0.4,0,1);ctri(ax,ay,az,bx,by,bz,cx,cy,cz,mask);
-}
-static void vDrawIsland(void){
-  /* terrain: a 5 m grid out to the far plane, culled against the view */
-  const double far2=(FAR+8)*(FAR+8);
-  static double VY[VO_G*VO_G];static int stamp[VO_G*VO_G];static int frame=0;frame++;
-  for(int j=0;j<VO_G-1;j++)for(int i=0;i<VO_G-1;i++){
-    const double x0=-180+i*VO_CELL,z0=-180+j*VO_CELL,mx=x0+VO_CELL/2,mz=z0+VO_CELL/2,dx=mx-CX,dz=mz-CZ;if(dx*dx+dz*dz>far2)continue;
-    const double cz=dx*M20+dz*M22+(vGridH(i,j)-CY)*M21,cxv=dx*M00+dz*M02;if(cz<-10||fabs(cxv)>cz*KX+14+fabs(vGridH(i,j)-CY)*0.5)continue;
-    int id[4]={j*VO_G+i,j*VO_G+i+1,(j+1)*VO_G+i+1,(j+1)*VO_G+i};
-    for(int q=0;q<4;q++){if(stamp[id[q]]!=frame){stamp[id[q]]=frame;const int ii=id[q]%VO_G,jj=id[q]/VO_G;VY[id[q]]=vH(-180+ii*VO_CELL,-180+jj*VO_CELL);}}
-    const double h0=VY[id[0]],h1=VY[id[1]],h2=VY[id[2]],h3=VY[id[3]],x1=x0+VO_CELL,z1=z0+VO_CELL;
-    if(maxd(maxd(h0,h1),maxd(h2,h3))>-1.5){
-      if((i+j)&1){vTerrainTri(x0,h0,z0,x1,h1,z0,x1,h2,z1,3);vTerrainTri(x0,h0,z0,x1,h2,z1,x0,h3,z1,6);}
-      else{vTerrainTri(x0,h0,z0,x1,h1,z0,x0,h3,z1,3);vTerrainTri(x1,h1,z0,x1,h2,z1,x0,h3,z1,6);}}
-    if(mind(mind(h0,h1),mind(h2,h3))<0.05){ /* the sea, lit orange by the mountain */
-      const double gl=clampd(1-hyp2(mx-VCONE[0][0],mz-VCONE[0][1])/220,0,1),w=0.5+0.5*sin(mx*0.3+ES.gt*1.3)*sin(mz*0.27-ES.gt);
-      cMat(TX_FLAT,22+60*gl+18*w,30+18*gl+10*w,40+8*w,1,0,1);ctri(x0,0,z0,x1,0,z0,x1,0,z1,3);ctri(x0,0,z0,x1,0,z1,x0,0,z1,6);}
-  }
-  /* open sea beyond the grid */
-  cMat(TX_FLAT,22,28,38,1,0,1);
-  {static const double E[4][4]={{-700,-700,-180,700},{180,-700,700,700},{-180,-700,180,-180},{-180,180,180,700}};
-    for(int k=0;k<4;k++){const double*e=E[k];ctri(e[0],0,e[1],e[2],0,e[1],e[2],0,e[3],0);ctri(e[0],0,e[1],e[2],0,e[3],e[0],0,e[3],0);}}
-  /* rocks */
-  static const double ROCK[3]={0.3,0.27,0.26};
-  for(int i=0;i<14;i++){const double x=VROCK[i][0],z=VROCK[i][1],r=VROCK[i][2];if(hyp2(x-CX,z-CZ)>FAR)continue;setWire(160,140,130);
-    drawMeshO(&M_ICO,mC(3,mT(x,vSurf(x,z)+r*0.3,z),mRY(i*1.3),mS(r,r*0.8,r*1.1)),DO(.tint=ROCK));}
-}
-static void vDrawFigure(double x,double z,double ph,int wave){
-  static const double SUIT[3]={1,0.5,0.1},SILV[3]={0.8,0.82,0.86},SKN[3]={0.9,0.7,0.55},DK[3]={0.2,0.2,0.22};
-  const double g=vSurf(x,z);const M34 R=mC(2,mT(x,g,z),mRY(ph));
-  part3(R,-0.12,0.45,0,0.16,0.9,0.18,TX_FLAT,SUIT);part3(R,0.12,0.45,0,0.16,0.9,0.18,TX_FLAT,SUIT);part3(R,0,1.2,0,0.5,0.65,0.3,TX_FLAT,SILV);
-  part3(R,0,1.68,0,0.26,0.28,0.26,TX_FLAT,SKN);part3(R,0,1.82,0,0.3,0.1,0.3,TX_FLAT,DK);
-  const double a=wave?2.6+0.5*sin(ES.gt*8+ph):0.2;
-  for(int s=-1;s<=1;s+=2){const M34 sh=mMul(R,mC(2,mT(s*0.3,1.45,0),mRZ(s*(s>0?a:0.25))));part3(sh,0,-0.32,0,0.13,0.65,0.13,TX_FLAT,SILV);}
-}
-static void drawShip(M34 M,double glow){
-  setWire(255,220,60);const double lx=LX,ly=LY,lz=LZ;LX=0.3;LY=0.62;LZ=-0.73;
-  drawMesh(&M_SHIP,M);LX=lx;LY=ly;LZ=lz;
-  const double pu=(0.75+0.25*sin(ES.gt*40))*glow;
-  for(int s=-1;s<=1;s+=2){const double tn[3]={0.3*pu,0.55*pu,1*pu};
-    drawMeshO(&M_ICO,mMul(M,mRaw(0.16,0,0,s*1.25,0,0.13,0,-0.05,0,0,0.25+0.3*glow,-1.5-0.2*glow)),DO(.lit=1,.blend=2,.tint=tn));}
-}
-static void vDrawBoat(double x,double z,double yaw){
-  static const double HUL[3]={0.92,0.92,0.9},RED[3]={0.8,0.12,0.1},CAB[3]={0.85,0.85,0.8},GL[3]={0.2,0.3,0.4},MST[3]={0.5,0.5,0.52};
-  const M34 R=mC(3,mT(x,0.3+0.15*sin(ES.gt*1.3),z),mRY(yaw),mRZ(0.04*sin(ES.gt*0.9)));
-  part3(R,0,0.2,0,3.2,1.4,9,TX_FLAT,HUL);part3(R,0,-0.35,0,3.0,0.3,8.6,TX_FLAT,RED);part3(R,0,1.5,-1,2.4,1.6,3.6,TX_FLAT,CAB);part3(R,0,1.8,0.85,2.3,0.7,0.1,TX_FLAT,GL);
-  part3(R,0,3.6,-1.5,0.15,3.2,0.15,TX_FLAT,MST);
-  static const double LT[3]={1,0.9,0.5};drawMeshO(&M_ICO,mMul(R,mC(2,mT(0,5.3,-1.5),mS(0.3,0.3,0.3))),DO(.lit=1,.tint=LT));
-}
-static void vDrawMountain(double outro){
-  /* the crater glows, a lava fountain plays, bombs fly with burning tails, ash climbs into a plume */
-  const double*c=VCONE[0];const double top=vBase(c[0],c[1])+2,gl=0.7+0.3*sin(ES.gt*5);
-  RT_SELF=1;ceEm=1;cMat(TX_FLAT,255*gl,120*gl,30*gl,1,2,1);ceFan(c[0],top,c[1],c[4]*0.9,12,0);RT_SELF=0;ceEm=0;
-  const int NF=90+(int)(110*ES.grow)+(int)(outro*200);
-  for(int i=0;i<NF;i++){const double T=1.8+1.6*hash2(i,1,701),t=fmod(ES.gt+hash2(i,2,701)*T,T),a=hash2(i,3,701)*TAU,v=(5+9*hash2(i,4,701))*(1+outro*1.5),up=(22+14*hash2(i,5,701))*(1+outro*0.6);
-    const double x=c[0]+cos(a)*v*t,z=c[1]+sin(a)*v*t,y=top+up*t-0.5*VO_GRAV*t*t;if(y<top-6)continue;const double f=clampd(1-t/T,0.25,1);
-    cMat(TX_FLAT,255*f,(110+100*hash2(i,6,701))*f,30*f,1,2,1);ceDot(x,y,z,0.9+0.6*hash2(i,7,701));}
-  for(int i=0;i<VO_MAXB;i++){const VBomb*b=&ES.bm[i];if(!b->live)continue;static const double BT[3]={1,0.55,0.15};drawMeshO(&M_ICO,mC(2,mT(b->x,b->y,b->z),mS(1.1,1.1,1.1)),DO(.lit=1,.tint=BT));
-    /* warning ring where it will land */
-    const double ty=vSurf(b->tx,b->tz)+0.25,k=clampd(b->t/b->T,0,1),pu=0.55+0.45*sin(ES.gt*16),rr0=5.5*(1-0.4*k);
-    cMat(TX_FLAT,220*pu,40*pu,20*pu,1,2,1);for(int s=0;s<16;s++){const double a0=s*TAU/16,a1=(s+1)*TAU/16;
-      ctri(b->tx+cos(a0)*rr0,ty,b->tz+sin(a0)*rr0,b->tx+cos(a1)*rr0,ty,b->tz+sin(a1)*rr0,b->tx+cos(a1)*(rr0-0.7),ty,b->tz+sin(a1)*(rr0-0.7),0);
-      ctri(b->tx+cos(a0)*rr0,ty,b->tz+sin(a0)*rr0,b->tx+cos(a1)*(rr0-0.7),ty,b->tz+sin(a1)*(rr0-0.7),b->tx+cos(a0)*(rr0-0.7),ty,b->tz+sin(a0)*(rr0-0.7),0);}}
-  for(int i=0;i<ES.npf;i++){const VPuff*p=&ES.pf[i];const double hot=clampd(1-(p->y-top)/40,0,1),dk=0.16+0.1*hash2(i,0,711);
-    const double tn[3]={dk+hot*0.55,dk+hot*0.18,dk+hot*0.05};drawMeshO(&M_ICO,mC(2,mT(p->x,p->y,p->z),mS(p->r,p->r*0.85,p->r)),DO(.lit=1,.tint=tn));}
-  for(int i=0;i<ES.nsp;i++){const CeSpark*p=&ES.sp[i];const double f=mind(1,p->l*2);cMat(TX_FLAT,p->r*f,p->g*f,p->b*f,1,2,1);ceDot(p->x,p->y,p->z,0.14);}
-}
-static void renderVolcano(void){
-  const int out=ES.ph==EP_OUT||(ES.ph==EP_DONE&&ES.res==ER_ESCAPED);
-  double cx,cy,cz,tx,ty,tz;
-  const double fx=sin(ES.yaw),fz=cos(ES.yaw);
-  if(out){const double t=ES.st,bx=VBOAT[0]+sin(-0.3)*t*4,bz=VBOAT[1]-cos(0.3)*t*4;cx=bx+18-t*1.5;cy=7+t*0.9;cz=bz-24-t*3;tx=VCONE[0][0];ty=30+t*4;tz=VCONE[0][1];}
-  else if(ES.ph==EP_INTRO){const double u=clampd(ES.pt/2.6,0,1),s=u*u*(3-2*u);
-    const double hx=ES.x-fx*9,hz=ES.z-fz*9;cx=lerp(110,hx,s);cz=lerp(-150,hz,s);cy=lerp(70,ES.y+3.8,s);tx=lerp(VCONE[0][0],ES.x+fx*6,s);tz=lerp(VCONE[0][1],ES.z+fz*6,s);ty=lerp(40,ES.y+1,s);}
-  else{ES.cyaw+=wrapA(ES.yaw-ES.cyaw)*mind(1,lastDt*5);const double cfx=sin(ES.cyaw),cfz=cos(ES.cyaw);
-    cx=ES.x-cfx*9;cz=ES.z-cfz*9;tx=ES.x+cfx*6;tz=ES.z+cfz*6;ty=ES.y+1;
-    /* keep the chase cam over the slopes: look at the ground around and in front of it, and glide up and down */
-    double gy=ES.y+3.8;for(int k=0;k<=3;k++){const double u=k/3.0,px=cx+cfx*9*u,pz=cz+cfz*9*u;for(int sd=-1;sd<=1;sd++)gy=maxd(gy,vSurf(px+cfz*3.5*sd,pz-cfx*3.5*sd)+2.4-u*0.8);}
-    if(ES.ph!=EP_RACE||ES.camY<-1e8)ES.camY=gy;ES.camY+=(gy-ES.camY)*mind(1,lastDt*(gy>ES.camY?14:4));cy=maxd(ES.camY,gy-0.6);}
-  double yaw=atan2(tx-cx,tz-cz),pit=atan2(ty-cy,hyp2(tx-cx,tz-cz));
-  if(shake>0){yaw+=rnd(-1,1)*shake*0.02;pit+=rnd(-1,1)*shake*0.02;cy+=rnd(-1,1)*shake*0.05;}
-  setCamera(cx,cy,cz,yaw,pit);
-  if(MODE==3){FR=FG=FB=0;}else{FR=150;FG=62;FB=44;}
-  vSky(0.5+0.5*ES.grow);memset(zb,0,sizeof(float)*W*H);
-  if(MODE==RTM){bvClear(&bvC);rtCave=1;}
-  vDrawIsland();
-  if(MODE==RTM)rtCave=0;
-  vDrawMountain(out?clampd((ES.st-2.2)/1.5,0,1):0);
-  for(int i=0;i<VO_N;i++){if(ES.got[i])continue;const double x=VPPL[i][0],z=VPPL[i][1];if(hyp2(x-CX,z-CZ)>FAR)continue;setWire(255,160,60);vDrawFigure(x,z,i*1.1,1);
-    for(int k=0;k<14;k++){const double t=fmod(ES.gt*0.8+k/14.0,1);cMat(TX_FLAT,80*(1-t),255*(1-t),110*(1-t),1,2,1);ceDot(x+sin(k*2.3+ES.gt)*0.4,vSurf(x,z)+2.2+t*14,z+cos(k*1.7)*0.4,0.35);}}
-  {double byaw=0.3,bx=VBOAT[0],bz=VBOAT[1];if(out){bx+=sin(-0.3)*ES.st*4;bz-=cos(0.3)*ES.st*4;byaw=M_PI-0.3;}vDrawBoat(bx,bz,byaw);}
-  if(!out&&ES.ph!=EP_WRECK&&!(ES.ph==EP_DONE&&ES.res==ER_WRECK)){
-    const double roll=clampd(-((K[KC_D]||K[KC_RIGHT]?1:0)-(K[KC_A]||K[KC_LEFT]?1:0))*0.35,-0.5,0.5),e=1.5,
-      gx=(vSurf(ES.x+e,ES.z)-vSurf(ES.x-e,ES.z))/(2*e),gz=(vSurf(ES.x,ES.z+e)-vSurf(ES.x,ES.z-e))/(2*e),pitch=atan(gx*fx+gz*fz);
-    drawShip(mC(4,mT(ES.x,ES.y,ES.z),mRY(ES.yaw),mRX(-pitch),mRZ(roll)),ES.ph==EP_INTRO?0.4:ES.boost?1.4:0.9);
-    for(int k=0;k<ES.saved;k++){static const double SU[3]={1,0.5,0.1};drawMeshO(&M_UNIT,mC(4,mT(ES.x,ES.y,ES.z),mRY(ES.yaw),mT((k%3-1)*0.45,0.45,-0.6-(k/3)*0.5),mS(0.25,0.5,0.25)),DO(.tint=SU));}
-  }else if(!out){const double e=ES.ph==EP_WRECK?ES.pt:9,r=1+e*5,f=clampd(1-e/1.6,0,1);const double tn[3]={f,0.55*f,0.2*f};
-    if(f>0)drawMeshO(&M_ICO,mC(2,mT(ES.x,ES.y,ES.z),mS(r,r*0.8,r)),DO(.lit=1,.blend=2,.tint=tn));}
-}
-static void rtResolve(void);
-static void renderEscape(void){
-  SNAP=AFF=MODE==2;triCount=0;
-  if(MODE==RTM){memset(gFlg,0,(size_t)W*H);memset(gEmi,0,sizeof(uint32_t)*(size_t)W*H);memset(gWz,0,sizeof(float)*(size_t)W*H);}
-  renderVolcano();
-  if(MODE==RTM){rtCaveLight=1;rtResolve();rtCaveLight=0;}
-  rtAllSelf=0;
-}
-static void buildEscapeMeshes(void){
-  /* hover racer: yellow wedge, blue pods, +Z forward */
-  MB b;mbInit(&b,32);
-  const Col3 Y=CL(1.2,0.98,0.1),Bl=CL(0.05,0.32,0.72),Dk=CL(0.22,0.22,0.25),Cn=CL(0.45,0.85,1);
-  const V3 W5[5]={V(0,0.05,2.1),V(-1,0,-1.2),V(1,0,-1.2),V(0,0.5,-0.85),V(0,-0.28,-0.8)};static const int F5[6][3]={{0,2,3},{0,3,1},{0,4,2},{0,1,4},{1,3,2},{1,2,4}};
-  mbPoly(&b,W5,F5,6,TX_FLAT,Y);
-  for(int sx=-1;sx<=1;sx+=2){mbBox(&b,sx*1.25-0.2,-0.22,-1.45,sx*1.25+0.2,0.12,0.7,TX_FLAT,Bl,"");mbBox(&b,sx*1.25-0.12,-0.14,0.7,sx*1.25+0.12,0.06,1.05,TX_FLAT,Y,"");
-    mbTri(&b,V(sx*1.25,0.12,-1.3),V(sx*1.3,0.85,-1.55),V(sx*1.25,0.12,-0.6),TX_FLAT,Y,7,1,NULL,NULL);}
-  mbBox(&b,-1.1,-0.07,-1.1,1.1,0.02,-0.15,TX_FLAT,Dk,"");mbBox(&b,-0.2,0.18,0.05,0.2,0.34,0.75,TX_FLAT,Cn,"");
-  M_SHIP=mbMesh(&b);mbFree(&b);
+/* droned: the signal comes back in PEACE. Same spot, full health, the drones fly home */
+static void droneToPeace(void){
+  PL.alive=1;PL.hp=100;PL.hurt=0;PL.stam=100;PL.exhausted=0;PL.deathT=0;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.mantleOn=0;PL.crouch=0;
+  PL.y=groundAt(PL.x,PL.z,PL.y+1);PL.ecam=PL.y+0.4;nMunis=0;shake=0;flashT=0.6;
+  gstate=GS_PLAY;deadShown=1;grabMouse();
+  toast("DRONED. YOU WAKE UP IN PEACE.",0xff9fd8ff,3.4);
+  if(!peace)togglePeace();
 }
 
 /* =====================================================================
@@ -4534,16 +4401,919 @@ static void drawPeace(void){
   for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<70)drawGardener(&gard[i]);
   setWire(255,240,200);for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<50)drawHen(&hens[i]);
   drawBeach();
+  sgDraw();
+}
+
+/* =====================================================================
+ *  CHAMBORD (C only). In PEACE a slipgate hums behind one of the dachas;
+ *  walk through it and you are on the avenue in front of the Chateau de
+ *  Chambord, rebuilt to walk through: the keep with its four round towers
+ *  and its Greek-cross halls on three floors, the double-helix staircase
+ *  in the middle (two flights that never meet), the coffered vaults of the
+ *  second floor, the roof terraces with the lantern, chimneys, dormers and
+ *  the fleur-de-lis on top, the wings, the chapel tower, the courtyard,
+ *  the moat with its bridges, the parterres and the Cosson, the forest.
+ *  It is full of enchanted things. Everything static carries a surface
+ *  material, so in RAYTRACE the stone, slate, wood and gilt get their
+ *  relief traced per pixel (see kDetail). The slipgate stands in front of
+ *  the south bridge and takes you back. Kept in its own lists, so neither
+ *  the war nor PEACE frames change.
+ * ===================================================================== */
+#define KB 15.0       /* keep body half size */
+#define KTR 6.5       /* keep tower radius */
+#define KTY 21.0      /* roof terrace */
+#define KSR 4.45      /* staircase well */
+#define KNS 28        /* steps per turn of each helix (one turn per floor) */
+#define KUP 40        /* steps of helix A above the terrace, up the lantern */
+#define KGZ (-112.0)  /* the slipgate, on the avenue south of the chateau */
+#define KRMAX 300.0
+static const double KFY[4]={0,7,14,21};
+typedef struct{uint8_t k;float x,z,hx,hz,c,s,r,y0,y1;}KCol;  /* k: 0 cylinder, 1 box (yaw c,s), 2 slab with a round hole at (c,s) radius r, 3 ring sector r hx..hz angles c..s */
+static KCol*kcol=NULL;static int nKcol=0,capKcol=0;
+#define KGN 80
+#define KGC 8.0
+static IList kgrid[KGN*KGN];
+static Static*KSTv=NULL;static int nKST=0,capKST=0;
+static int chBuilt=0;static double chT=0,chGateCD=0,chPrevD=0,chPrevDH=0,chFlash=0;
+static char chWhere[80],chPrompt[120],chSay[160];static double chSayT=0;static int chSayI=-1,chSeen=0;
+/* the dacha slipgate */
+static int sgPlot=-1,sgBuilt=0;static double sgX,sgZ,sgY,sgYaw;
+static void kAddCol(KCol k){
+  if(nKcol==capKcol){capKcol=capKcol?capKcol*2:1024;kcol=realloc(kcol,sizeof(KCol)*capKcol);}
+  const int id=nKcol;kcol[nKcol++]=k;
+  double rad;if(k.k==0)rad=k.r;else if(k.k==3)rad=k.hz;else rad=hyp2(k.hx,k.hz);rad+=1;
+  const double cx=k.x,cz=k.z;
+  const int x0=clampi((int)floor((cx-rad)/KGC)+KGN/2,0,KGN-1),x1=clampi((int)floor((cx+rad)/KGC)+KGN/2,0,KGN-1),z0=clampi((int)floor((cz-rad)/KGC)+KGN/2,0,KGN-1),z1=clampi((int)floor((cz+rad)/KGC)+KGN/2,0,KGN-1);
+  for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){IList*l=&kgrid[z*KGN+x];if(l->n==l->cap){l->cap=l->cap?l->cap*2:8;l->v=realloc(l->v,sizeof(int)*l->cap);}l->v[l->n++]=id;}
+}
+static const IList*kNear(double x,double z){const int gx=(int)floor(x/KGC)+KGN/2,gz=(int)floor(z/KGC)+KGN/2;if(gx<0||gz<0||gx>=KGN||gz>=KGN)return &EMPTYL;return &kgrid[gz*KGN+gx];}
+static int kIn(const KCol*k,double x,double z,double pad){
+  const double dx=x-k->x,dz=z-k->z;
+  switch(k->k){
+  case 0:return dx*dx+dz*dz<(k->r+pad)*(k->r+pad);
+  case 1:{const double lx=k->c*dx-k->s*dz,lz=k->s*dx+k->c*dz;return fabs(lx)<k->hx+pad&&fabs(lz)<k->hz+pad;}
+  case 2:return fabs(dx)<k->hx&&fabs(dz)<k->hz&&hyp2(x-k->c,z-k->s)>k->r;
+  default:{const double r=hyp2(dx,dz);if(r<k->hx-pad||r>k->hz+pad)return 0;double a=atan2(dx,dz)-k->c;a-=floor(a/TAU)*TAU;return a<=k->s-k->c;}
+  }
+}
+/* where the ground is: inside the chateau the courtyard, outside lawns, the moat and the Cosson */
+static int kFoot(double x,double z){
+  if(x>-62&&x<62&&z>-70&&z<15)return 1;
+  const double ax=fabs(x);
+  return hyp2(ax-62,z-13)<9||hyp2(ax-62,z+70)<8||hyp2(ax-KB,z-KB)<KTR;
+}
+static int kMoat(double x,double z){return x>-84&&x<84&&z>-92&&z<37&&!kFoot(x,z);}
+static double kTerr(double x,double z){
+  if(kFoot(x,z))return 0;
+  if(kMoat(x,z))return -1.7;
+  double h=0;const double rv=fabs(z-96);if(rv<8)h=-1.8*kss(8,4.5,rv);
+  const double r=hyp2(x,z*0.9);if(r>150)h+=2.4*kss(150,260,r)*vnoise(x/40+9,z/40+9,77,0);
+  return h;
+}
+static double chGround(double x,double z,double feet){
+  double g=kTerr(x,z);const IList*l=kNear(x,z);
+  for(int i=0;i<l->n;i++){const KCol*k=&kcol[l->v[i]];if(k->y1<=g||feet<k->y1-STEP)continue;if(kIn(k,x,z,0))g=k->y1;}
+  return g;
+}
+static double chPush(double x,double z,double feet,double*ox,double*oz){
+  double bx=x,bz=z,top=-1e9;const IList*l=kNear(x,z);
+  for(int i=0;i<l->n;i++){const KCol*k=&kcol[l->v[i]];if(k->k==2||k->y1<=feet+STEP||k->y0>=feet+1.75)continue;
+    if(!kIn(k,bx,bz,PR))continue;
+    if(k->k==0){double dx=bx-k->x,dz=bz-k->z,d=hyp2(dx,dz);if(d<1e-4){dx=1;d=1;}bx=k->x+dx/d*(k->r+PR);bz=k->z+dz/d*(k->r+PR);}
+    else if(k->k==1){const double dx=bx-k->x,dz=bz-k->z,lx=k->c*dx-k->s*dz,lz=k->s*dx+k->c*dz,ex=k->hx+PR,ez=k->hz+PR;double nlx=lx,nlz=lz;
+      if(ex-fabs(lx)<ez-fabs(lz))nlx=(lx<0?-1:1)*ex;else nlz=(lz<0?-1:1)*ez;bx=k->x+k->c*nlx+k->s*nlz;bz=k->z-k->s*nlx+k->c*nlz;}
+    else{const double dx=bx-k->x,dz=bz-k->z,d=maxd(hyp2(dx,dz),1e-4),to=(d-k->hx<k->hz-d)?k->hx-PR:k->hz+PR;bx=k->x+dx/d*to;bz=k->z+dz/d*to;}
+    if(k->y1>top)top=k->y1;}
+  *ox=bx;*oz=bz;return top;
+}
+/* ---- building ---- */
+static Col3 kc(int tex,double r,double g,double b){const double*A=LUSHC[tex];return CL(r/maxd(8,A[0]),g/maxd(8,A[1]),b/maxd(8,A[2]));}
+static Col3 K_TUF,K_TUFD,K_SLATE,K_WOOD,K_DARKW,K_TILE,K_COB,K_GRASS,K_GRAV,K_GOLD,K_WST,K_MUD,K_WHITE,K_RED,K_BLUE,K_BLACK,K_HEDGE;
+static void kCols(void){
+  K_TUF=kc(TX_CONC,232,220,190);K_TUFD=kc(TX_CONC,206,192,160);K_SLATE=kc(TX_CONC,78,86,104);K_WOOD=kc(TX_PLANK,158,104,60);K_DARKW=kc(TX_PLANK,96,62,40);
+  K_TILE=kc(TX_BRICK,190,96,62);K_COB=kc(TX_ROAD,176,164,140);K_GRASS=kc(TX_GRASS,98,158,64);K_GRAV=kc(TX_SAND,214,198,160);K_GOLD=kc(TX_FLAT,236,186,72);
+  K_WST=kc(TX_CONC,168,160,138);K_MUD=kc(TX_DIRT,70,62,46);K_WHITE=kc(TX_FLAT,236,232,224);K_RED=kc(TX_FLAT,150,30,34);K_BLUE=kc(TX_FLAT,34,52,128);K_BLACK=kc(TX_FLAT,40,38,40);
+  K_HEDGE=kc(TX_LEAF,52,110,46);
+}
+static void kAdd(MB*mb){addStaticTo(mb,I3,&KSTv,&nKST,&capKST);}
+/* box rotated by yaw about its centre (local x along (c,-s)), optionally solid */
+static void kOBox(MB*mb,double cx,double cz,double hx,double hz,double yaw,double y0,double y1,int tex,Col3 col,int mat,int coll){
+  const double c=cos(yaw),s=sin(yaw);V3 P[8];
+  for(int k=0;k<8;k++){const double lx=(k&1)?hx:-hx,lz=(k&2)?hz:-hz;P[k]=V(cx+c*lx+s*lz,(k&4)?y1:y0,cz-s*lx+c*lz);}
+  mbMat=mat;
+  const V3 ex=V(c,0,-s),ez=V(s,0,c);
+  mbQuadN(mb,P[0],P[2],P[6],P[4],tex,col,V(-ex.v[0],0,-ex.v[2]),0);mbQuadN(mb,P[1],P[3],P[7],P[5],tex,col,ex,0);
+  mbQuadN(mb,P[0],P[1],P[5],P[4],tex,col,V(-ez.v[0],0,-ez.v[2]),0);mbQuadN(mb,P[2],P[3],P[7],P[6],tex,col,ez,0);
+  mbQuadN(mb,P[4],P[5],P[7],P[6],tex,col,V(0,1,0),0);if(y0>-1.6)mbQuadN(mb,P[0],P[1],P[3],P[2],tex,col,V(0,-1,0),0);
+  mbMat=0;
+  if(coll)kAddCol((KCol){.k=1,.x=(float)cx,.z=(float)cz,.hx=(float)hx,.hz=(float)hz,.c=(float)c,.s=(float)s,.y0=(float)y0,.y1=(float)y1});
+}
+static void kBox(MB*mb,double x0,double y0,double z0,double x1,double y1,double z1,int tex,Col3 col,int mat,int coll){
+  kOBox(mb,(x0+x1)/2,(z0+z1)/2,fabs(x1-x0)/2,fabs(z1-z0)/2,0,y0,y1,tex,col,mat,coll);}
+typedef struct{double s0,s1,y0,y1;int win;}KOp;
+/* a straight wall a->b of thickness th from y0 to y1, with door and window openings; windows get Chambord's stone cross */
+static void kWall(MB*mb,double ax,double az,double bx,double bz,double th,double y0,double y1,const KOp*op,int nop,int mat){
+  const double L=hyp2(bx-ax,bz-az),ux=(bx-ax)/L,uz=(bz-az)/L,yaw=atan2(-uz,ux);
+  #define KPC(s0,s1,ya,yb) do{const double s0_=(s0),s1_=(s1);if(s1_-s0_>0.01&&(yb)-(ya)>0.01){const double sm=(s0_+s1_)/2;kOBox(mb,ax+ux*sm,az+uz*sm,(s1_-s0_)/2,th/2,yaw,(ya),(yb),TX_CONC,K_TUF,mat,1);}}while(0)
+  double s=0;
+  for(int i=0;i<nop;i++){const KOp*o=&op[i];KPC(s,o->s0,y0,y1);KPC(o->s0,o->s1,y0,o->y0);KPC(o->s0,o->s1,o->y1,y1);
+    if(o->win){const double sm=(o->s0+o->s1)/2,ty=o->y0+0.62*(o->y1-o->y0);
+      kOBox(mb,ax+ux*sm,az+uz*sm,0.08,th*0.18,yaw,o->y0,o->y1,TX_CONC,K_TUF,KM_CARVE,1);
+      kOBox(mb,ax+ux*sm,az+uz*sm,(o->s1-o->s0)/2,th*0.18,yaw,ty-0.08,ty+0.08,TX_CONC,K_TUF,KM_CARVE,0);}
+    s=o->s1;}
+  KPC(s,L,y0,y1);
+  #undef KPC
+}
+/* a round wall: chord segments between angles a0..a1 (x=sin a, z=cos a); win[] per segment: 0 solid, 1 window, 2 door */
+static void kRing(MB*mb,double cx,double cz,double rIn,double rOut,double y0,double y1,double a0,double a1,int seg,const int*kind,double wy0,double wy1,int mat){
+  const double rm=(rIn+rOut)/2,th=rOut-rIn,da=(a1-a0)/seg,ext=th*tan(da/2)+0.05;
+  for(int i=0;i<seg;i++){const double sa=a0+i*da,sb=sa+da,ax=cx+sin(sa)*rm,az=cz+cos(sa)*rm,bx=cx+sin(sb)*rm,bz=cz+cos(sb)*rm;
+    const double L=hyp2(bx-ax,bz-az),ux=(bx-ax)/L,uz=(bz-az)/L;const double Ax=ax-ux*ext/2,Az=az-uz*ext/2,Bx=bx+ux*ext/2,Bz=bz+uz*ext/2,LL=L+ext;
+    const int k=kind?kind[i]:0;
+    if(k==1){const KOp o={LL/2-0.7,LL/2+0.7,wy0,wy1,1};kWall(mb,Ax,Az,Bx,Bz,th,y0,y1,&o,1,mat);}
+    else if(k==2){const KOp o={LL/2-0.9,LL/2+0.9,y0,y0+3.2,0};kWall(mb,Ax,Az,Bx,Bz,th,y0,y1,&o,1,mat);}
+    else kWall(mb,Ax,Az,Bx,Bz,th,y0,y1,NULL,0,mat);}
+}
+/* square slab with a round hole, both faces, as a fan between the hole and the square */
+static void kSlab(MB*mb,double cx,double cz,double h,double hole,double y0,double y1,int mtop,Col3 ctop,int ttop,int mbot,Col3 cbot,int tbot,int coll){
+  const int S=32;
+  for(int i=0;i<S;i++){const double a0=i*TAU/S,a1=(i+1)*TAU/S;double P[2][2],Q[2][2];
+    for(int k=0;k<2;k++){const double a=k?a1:a0,sx=sin(a),sz=cos(a),m=maxd(fabs(sx),fabs(sz));P[k][0]=cx+sx*hole;P[k][1]=cz+sz*hole;Q[k][0]=cx+sx/m*h;Q[k][1]=cz+sz/m*h;}
+    for(int r=0;r<3;r++){const double t0=r/3.0,t1=(r+1)/3.0;   /* three rings, so the PSX renderer's affine warp stays small */
+      #define SL(k,t) (P[k][0]+(Q[k][0]-P[k][0])*(t)),(P[k][1]+(Q[k][1]-P[k][1])*(t))
+      double A0[2]={SL(0,t0)},A1[2]={SL(1,t0)},B1[2]={SL(1,t1)},B0[2]={SL(0,t1)};
+      #undef SL
+      mbMat=mtop;mbQuadN(mb,V(A0[0],y1,A0[1]),V(A1[0],y1,A1[1]),V(B1[0],y1,B1[1]),V(B0[0],y1,B0[1]),ttop,ctop,V(0,1,0),0);
+      mbMat=mbot;mbQuadN(mb,V(A0[0],y0,A0[1]),V(A1[0],y0,A1[1]),V(B1[0],y0,B1[1]),V(B0[0],y0,B0[1]),tbot,cbot,V(0,-1,0),0);}
+    mbMat=KM_CARVE;mbQuadN(mb,V(P[0][0],y0,P[0][1]),V(P[1][0],y0,P[1][1]),V(P[1][0],y1,P[1][1]),V(P[0][0],y1,P[0][1]),TX_CONC,K_TUF,V(-sin((a0+a1)/2),0,-cos((a0+a1)/2)),0);}
+  mbMat=0;
+  if(coll)kAddCol((KCol){.k=2,.x=(float)cx,.z=(float)cz,.hx=(float)h,.hz=(float)h,.c=(float)cx,.s=(float)cz,.r=(float)hole,.y0=(float)y0,.y1=(float)y1});
+}
+/* wedge between radii r0..r1, angles a0..a1, heights y0..y1 */
+static void kWedge(MB*mb,double cx,double cz,double r0,double r1,double a0,double a1,double y0,double y1,int tex,Col3 col,int mat){
+  V3 P[8];for(int k=0;k<8;k++){const double a=(k&1)?a1:a0,r=(k&2)?r1:r0;P[k]=V(cx+sin(a)*r,(k&4)?y1:y0,cz+cos(a)*r);}
+  const double am=(a0+a1)/2;mbMat=mat;
+  mbQuadN(mb,P[4],P[5],P[7],P[6],tex,col,V(0,1,0),0);mbQuadN(mb,P[0],P[1],P[3],P[2],tex,col,V(0,-1,0),0);
+  mbQuadN(mb,P[2],P[3],P[7],P[6],tex,col,V(sin(am),0,cos(am)),0);mbQuadN(mb,P[0],P[1],P[5],P[4],tex,col,V(-sin(am),0,-cos(am)),0);
+  mbQuadN(mb,P[0],P[2],P[6],P[4],tex,col,V(-cos(a0),0,sin(a0)),0);mbQuadN(mb,P[1],P[3],P[7],P[5],tex,col,V(cos(a1),0,-sin(a1)),0);
+  mbMat=0;
+}
+static void kSector(double cx,double cz,double r0,double r1,double a0,double a1,double y0,double y1){
+  kAddCol((KCol){.k=3,.x=(float)cx,.z=(float)cz,.hx=(float)r0,.hz=(float)r1,.c=(float)a0,.s=(float)a1,.y0=(float)y0,.y1=(float)y1});}
+static void kCylCol(double x,double z,double r,double y0,double y1){kAddCol((KCol){.k=0,.x=(float)x,.z=(float)z,.r=(float)r,.y0=(float)y0,.y1=(float)y1});}
+static void kCyl(MB*mb,double cx,double cz,double y0,double y1,double r0,double r1,int seg,int tex,Col3 col,int mat,int caps){mbMat=mat;mbCyl(mb,cx,cz,y0,y1,r0,r1,seg,tex,col,caps);mbMat=0;}
+/* pitched roof over a rectangle, ridge along x (alongX) or z, slate slopes and stone gables */
+static void kRoof(MB*mb,double x0,double z0,double x1,double z1,double y0,double rise,int alongX){
+  const double ym=y0+rise;
+  if(alongX){const double zm=(z0+z1)/2;mbMat=KM_SLATE;
+    mbQuadN(mb,V(x0,y0,z0),V(x1,y0,z0),V(x1,ym,zm),V(x0,ym,zm),TX_CONC,K_SLATE,V(0,z1-zm,-rise),0);
+    mbQuadN(mb,V(x0,y0,z1),V(x1,y0,z1),V(x1,ym,zm),V(x0,ym,zm),TX_CONC,K_SLATE,V(0,z1-zm,rise),0);
+    mbMat=KM_TUF;mbTri(mb,V(x0,y0,z0),V(x0,y0,z1),V(x0,ym,zm),TX_CONC,K_TUF,7,0,&(V3){{-1,0,0}},NULL);mbTri(mb,V(x1,y0,z0),V(x1,y0,z1),V(x1,ym,zm),TX_CONC,K_TUF,7,0,&(V3){{1,0,0}},NULL);}
+  else{const double xm=(x0+x1)/2;mbMat=KM_SLATE;
+    mbQuadN(mb,V(x0,y0,z0),V(x0,y0,z1),V(xm,ym,z1),V(xm,ym,z0),TX_CONC,K_SLATE,V(-rise,x1-xm,0),0);
+    mbQuadN(mb,V(x1,y0,z0),V(x1,y0,z1),V(xm,ym,z1),V(xm,ym,z0),TX_CONC,K_SLATE,V(rise,x1-xm,0),0);
+    mbMat=KM_TUF;mbTri(mb,V(x0,y0,z0),V(x1,y0,z0),V(xm,ym,z0),TX_CONC,K_TUF,7,0,&(V3){{0,0,-1}},NULL);mbTri(mb,V(x0,y0,z1),V(x1,y0,z1),V(xm,ym,z1),TX_CONC,K_TUF,7,0,&(V3){{0,0,1}},NULL);}
+  mbMat=0;
+  kAddCol((KCol){.k=1,.x=(float)((x0+x1)/2),.z=(float)((z0+z1)/2),.hx=(float)(fabs(x1-x0)/2),.hz=(float)(fabs(z1-z0)/2),.c=1,.s=0,.y0=(float)y0,.y1=(float)(y0+rise*0.7)}); /* bump into it, never stand on it */
+}
+/* a Chambord chimney: tall stack with slate inlays, a carved cornice and little arcades on top */
+static void kChimney(MB*mb,double x,double z,double y0,double h,double w,double d){
+  kBox(mb,x-w/2,y0,z-d/2,x+w/2,y0+h,z+d/2,TX_CONC,K_TUF,KM_INLAY,1);
+  kBox(mb,x-w/2-0.15,y0+h,z-d/2-0.15,x+w/2+0.15,y0+h+0.35,z+d/2+0.15,TX_CONC,K_TUF,KM_CARVE,0);
+  for(int sx=-1;sx<=1;sx+=2)for(int sz=-1;sz<=1;sz+=2)kBox(mb,x+sx*(w/2-0.1)-0.1,y0+h+0.35,z+sz*(d/2-0.1)-0.1,x+sx*(w/2-0.1)+0.1,y0+h+1.4,z+sz*(d/2-0.1)+0.1,TX_CONC,K_TUF,KM_CARVE,0);
+  kBox(mb,x-w/2-0.1,y0+h+1.4,z-d/2-0.1,x+w/2+0.1,y0+h+1.7,z+d/2+0.1,TX_CONC,K_TUF,KM_CARVE,0);
+  kCyl(mb,x,z,y0+h+1.7,y0+h+2.6,mind(w,d)*0.32,0.05,6,TX_CONC,K_SLATE,KM_SLATE,0);
+}
+/* a dormer on a roof edge facing (fx,fz) */
+static void kDormer(MB*mb,double x,double z,double y0,double fx,double fz){
+  const double yaw=atan2(fx,fz);
+  kOBox(mb,x,z,0.9,0.5,yaw,y0,y0+2.4,TX_CONC,K_TUF,KM_CARVE,1);
+  kOBox(mb,x+fx*0.52,z+fz*0.52,0.45,0.04,yaw,y0+0.5,y0+1.9,TX_FLAT,kc(TX_FLAT,40,46,58),0,0);
+  const double c=cos(yaw),s=sin(yaw),ex=c,ez=-s;mbMat=KM_SLATE;   /* little pointed gable */
+  mbTri(mb,V(x-ex+fx*0.55,y0+2.4,z-ez+fz*0.55),V(x+ex+fx*0.55,y0+2.4,z+ez+fz*0.55),V(x+fx*0.55,y0+3.6,z+fz*0.55),TX_CONC,K_TUF,7,1,NULL,NULL);
+  mbTri(mb,V(x-ex+fx*0.55,y0+2.4,z-ez+fz*0.55),V(x-ex-fx*0.5,y0+2.4,z-ez-fz*0.5),V(x+fx*0.55,y0+3.6,z+fz*0.55),TX_CONC,K_SLATE,7,1,NULL,NULL);
+  mbTri(mb,V(x+ex+fx*0.55,y0+2.4,z+ez+fz*0.55),V(x+ex-fx*0.5,y0+2.4,z+ez-fz*0.5),V(x+fx*0.55,y0+3.6,z+fz*0.55),TX_CONC,K_SLATE,7,1,NULL,NULL);
+  mbMat=0;
+}
+/* a pinnacle turret: small round tower with a cone and a gilt ball */
+static void kTurret(MB*mb,double x,double z,double y0,double r,double h){
+  kCyl(mb,x,z,y0,y0+h,r,r,10,TX_CONC,K_TUF,KM_TUF,0);kCylCol(x,z,r,y0,y0+h);
+  kCyl(mb,x,z,y0+h,y0+h+0.3,r+0.15,r+0.15,10,TX_CONC,K_TUF,KM_CARVE,1);
+  kCyl(mb,x,z,y0+h+0.3,y0+h+r*2.6,r+0.1,0.06,10,TX_CONC,K_SLATE,KM_SLATE,0);
+  mbMat=KM_GILT;{const int st=mb->n;mbIco(mb,0.16,TX_FLAT,K_GOLD);mbXf(mb,st,mT(x,y0+h+r*2.6+0.12,z));}mbMat=0;
+}
+/* a fireplace against a wall facing (fx,fz) */
+static void kFireplace(MB*mb,double x,double z,double y0,double fx,double fz,double ceil){
+  const double yaw=atan2(fx,fz),c=cos(yaw),s=sin(yaw);
+  #define LP(a,b) (x+c*(a)+s*(b)),(z-s*(a)+c*(b))
+  kOBox(mb,LP(-1.25,0.45),0.22,0.45,yaw,y0,y0+1.9,TX_CONC,K_TUF,KM_CARVE,1);
+  kOBox(mb,LP(1.25,0.45),0.22,0.45,yaw,y0,y0+1.9,TX_CONC,K_TUF,KM_CARVE,1);
+  kOBox(mb,LP(0,0.5),1.5,0.55,yaw,y0+1.9,y0+2.4,TX_CONC,K_TUF,KM_CARVE,0);
+  kOBox(mb,LP(0,0.3),1.35,0.35,yaw,y0+2.4,ceil,TX_CONC,K_TUF,KM_INLAY,0);
+  kOBox(mb,LP(0,0.12),1.0,0.1,yaw,y0,y0+1.85,TX_FLAT,kc(TX_FLAT,34,28,26),0,0);
+  kOBox(mb,LP(0,0.55),0.6,0.2,yaw,y0,y0+0.25,TX_PLANK,K_DARKW,KM_PARQ,0);
+  #undef LP
+}
+/* a canopy bed */
+static void kBed(MB*mb,double x,double z,double y0,double yaw,Col3 drape){
+  const double c=cos(yaw),s=sin(yaw);
+  #define LP(a,b) (x+c*(a)+s*(b)),(z-s*(a)+c*(b))
+  kOBox(mb,x,z,0.95,1.15,yaw,y0,y0+0.65,TX_PLANK,K_DARKW,KM_PARQ,1);
+  kOBox(mb,LP(0,0.05),0.9,1.05,yaw,y0+0.65,y0+0.85,TX_FLAT,K_WHITE,KM_WEAVE,0);
+  for(int a=-1;a<=1;a+=2)for(int b=-1;b<=1;b+=2)kOBox(mb,LP(a*0.9,b*1.1),0.07,0.07,yaw,y0,y0+2.9,TX_PLANK,K_DARKW,KM_CARVE,0);
+  kOBox(mb,x,z,1.0,1.2,yaw,y0+2.9,y0+3.2,TX_FLAT,drape,KM_WEAVE,0);
+  kOBox(mb,LP(0,-1.18),1.0,0.04,yaw,y0+0.85,y0+2.9,TX_FLAT,drape,KM_WEAVE,0);
+  #undef LP
+}
+static void kTable(MB*mb,double x,double z,double y0,double hx,double hz){
+  kBox(mb,x-hx,y0+0.74,z-hz,x+hx,y0+0.82,z+hz,TX_PLANK,K_WOOD,KM_PARQ,0);
+  for(int a=-1;a<=1;a+=2)for(int b=-1;b<=1;b+=2)kBox(mb,x+a*(hx-0.1)-0.05,y0,z+b*(hz-0.1)-0.05,x+a*(hx-0.1)+0.05,y0+0.74,z+b*(hz-0.1)+0.05,TX_PLANK,K_DARKW,KM_PARQ,0);
+  kAddCol((KCol){.k=1,.x=(float)x,.z=(float)z,.hx=(float)hx,.hz=(float)hz,.c=1,.s=0,.y0=(float)y0,.y1=(float)(y0+0.82)});
+}
+/* a tapestry on a wall facing (fx,fz) */
+static void kTapestry(MB*mb,double x,double z,double y0,double fx,double fz,double w,double h,Col3 col){
+  const double yaw=atan2(fx,fz);
+  kOBox(mb,x,z,w/2,0.03,yaw,y0,y0+h,TX_FLAT,col,KM_WEAVE,0);
+  kOBox(mb,x+fx*0.04,z+fz*0.04,w/2+0.1,0.05,yaw,y0+h,y0+h+0.12,TX_PLANK,K_DARKW,KM_PARQ,0);
+}
+/* the stone ring of a slipgate, facing yaw, standing on y */
+static void kGateRing(MB*mb,double x,double y,double z,double yaw,Col3 stone,int mat){
+  const double c=cos(yaw),s=sin(yaw),R=1.9,cy=y+2.15;
+  for(int i=0;i<18;i++){const double a0=i*TAU/18,a1=(i+1)*TAU/18;
+    for(int q=0;q<4;q++){ /* square-section ring: 4 faces per segment */
+      const double o[4][2]={{-0.22,-0.22},{0.22,-0.22},{0.22,0.22},{-0.22,0.22}};const int A=q,B=(q+1)&3;
+      V3 P[4];const double aa[2]={a0,a1};
+      for(int k=0;k<4;k++){const double a=aa[k==1||k==2],rr=R+o[(k<2)?A:B][0],dd=o[(k<2)?A:B][1],lx=sin(a)*rr,ly=cos(a)*rr;P[k]=V(x+c*lx+s*dd,cy+ly,z-s*lx+c*dd);}
+      const double am=(a0+a1)/2,mo[2]={(o[A][0]+o[B][0])/2,(o[A][1]+o[B][1])/2},nl=hyp2(mo[0],mo[1]);
+      const double nlx=sin(am)*mo[0]/nl,nly=cos(am)*mo[0]/nl,nd=mo[1]/nl;mbMat=mat;
+      mbQuadN(mb,P[0],P[1],P[2],P[3],TX_FLAT,stone,V(c*nlx+s*nd,nly,-s*nlx+c*nd),0);mbMat=0;}
+    if(i%3==0){const double a=a0,lx=sin(a)*(R+0.3),ly=cos(a)*(R+0.3);const int st=mb->n;mbMat=KM_GILT;mbOcta(mb,0.16,TX_FLAT,CL(1,0.8,0.3));mbMat=0;mbXf(mb,st,mT(x+c*lx,cy+ly,z-s*lx));}}
+  for(int sd=-1;sd<=1;sd+=2){const double px=x+c*sd*1.9,pz=z-s*sd*1.9;const int st=mb->n;mbMat=mat;mbBox(mb,-0.5,y-0.4,-0.5,0.5,y+0.35,0.5,TX_FLAT,stone,NULL);mbMat=0;
+    mbXf(mb,st,mC(2,mT(px,0,pz),mRY(yaw)));}
+}
+/* ---- the chateau ---- */
+static void kHelices(void){
+  const double da=TAU/KNS;
+  for(int hx=0;hx<2;hx++){const double a0=hx?M_PI:0;const int nst=hx?3*KNS:3*KNS+KUP;MB mb;mbInit(&mb,32);
+    for(int j=0;j<nst;j++){const double top=(j+1)*0.25,a=a0+j*da;const double r1=j>=3*KNS+3?3.0:4.4;
+      kWedge(&mb,0,0,1.2,r1,a,a+da,top-0.25,top,TX_CONC,K_TUF,KM_TUF);kSector(0,0,1.2,r1,a,a+da,top-0.28,top);
+      int nearF=0;for(int k=0;k<4;k++)if(fabs(top-KFY[k])<=0.5)nearF=1;
+      if(!hx&&fabs(top-31)<=0.5)nearF=1;
+      if(!nearF){kWedge(&mb,0,0,r1,r1+0.25,a,a+da,top,top+1.0,TX_CONC,K_TUF,KM_CARVE);kSector(0,0,r1-0.05,r1+0.3,a,a+da,top,top+1.0);}
+      if((j%14)==13){kAdd(&mb);mbInit(&mb,32);}}
+    kAdd(&mb);}
+  /* the open core: six slender columns and a band at every floor */
+  {MB mb;mbInit(&mb,32);for(int i=0;i<6;i++){const double a=i*TAU/6;kCyl(&mb,sin(a)*1.0,cos(a)*1.0,0,33.2,0.16,0.16,6,TX_CONC,K_TUF,KM_CARVE,0);}
+    for(int k=0;k<5;k++){const double y=k<4?KFY[k]:31;kCyl(&mb,0,0,y-0.6,y,1.25,1.25,12,TX_CONC,K_TUF,KM_CARVE,1);}
+    kCylCol(0,0,1.2,0,33.2);kAdd(&mb);}
+  /* the cage: eight pillars around the well on every floor, and a railing with gaps where the flights land */
+  for(int f=0;f<4;f++){MB mb;mbInit(&mb,32);const double y=KFY[f];
+    if(f<3)for(int i=0;i<8;i++){const double a=M_PI/8+i*M_PI/4,x=sin(a)*4.85,z=cos(a)*4.85;kCyl(&mb,x,z,y,y+6.5,0.3,0.3,8,TX_CONC,K_TUF,KM_CARVE,0);kCylCol(x,z,0.3,y,y+6.5);
+      kBox(&mb,x-0.42,y+6.1,z-0.42,x+0.42,y+6.5,z+0.42,TX_CONC,K_TUF,KM_CARVE,0);}
+    const int NS=36;const double dg=TAU/NS;
+    for(int i=0;i<NS;i++){const double a=i*dg,am=a+dg/2;int gap=0;
+      for(int h=0;h<2;h++){const double e=wrapA(am-(h?M_PI:0));if(e>-3.2*da&&e<2.2*da)gap=1;}
+      if(gap)continue;kWedge(&mb,0,0,KSR,KSR+0.3,a,a+dg,y,y+1.0,TX_CONC,K_TUF,KM_CARVE);kSector(0,0,KSR-0.05,KSR+0.35,a,a+dg,y,y+1.0);}
+    kAdd(&mb);}
+}
+static void kLantern(void){
+  MB mb;mbInit(&mb,32);const double da=TAU/KNS,aEnd=(3*KNS+KUP)*da;
+  for(int i=0;i<8;i++){const double a=i*M_PI/4+M_PI/8,x=sin(a)*5.1,z=cos(a)*5.1;kOBox(&mb,x,z,0.45,0.45,a,KTY,30.5,TX_CONC,K_TUF,KM_INLAY,1);
+    kOBox(&mb,sin(a+M_PI/8)*5.1,cos(a+M_PI/8)*5.1,1.6,0.35,a+M_PI/8+M_PI/2,28.6,30.5,TX_CONC,K_TUF,KM_CARVE,0);}
+  kSlab(&mb,0,0,5.7,3.0,30.5,31,KM_TILE,K_TILE,TX_BRICK,KM_CARVE,K_TUF,TX_CONC,1);
+  for(int i=0;i<32;i++){const double a=i*TAU/32;kWedge(&mb,0,0,5.3,5.6,a,a+TAU/32,31,32.0,TX_CONC,K_TUF,KM_CARVE);}
+  kAddCol((KCol){.k=3,.x=0,.z=0,.hx=5.25f,.hz=5.75f,.c=0,.s=(float)TAU,.y0=31,.y1=32});
+  for(int i=0;i<8;i++){const double a=aEnd+M_PI/8+i*M_PI/4,x=sin(a)*2.8,z=cos(a)*2.8;kCyl(&mb,x,z,31,33.2,0.16,0.16,6,TX_CONC,K_TUF,KM_CARVE,0);kCylCol(x,z,0.16,31,33.2);}
+  kRing(&mb,0,0,2.55,3.1,33.2,37,0,TAU,12,NULL,0,0,KM_INLAY);
+  kCyl(&mb,0,0,37,37.4,3.35,3.35,16,TX_CONC,K_TUF,KM_CARVE,1);
+  kCyl(&mb,0,0,37.4,40.6,3.2,0.35,16,TX_CONC,K_SLATE,KM_SLATE,0);
+  kCyl(&mb,0,0,33.0,33.2,3.0,3.0,16,TX_CONC,K_TUF,KM_COFFER,1);
+  /* the fleur-de-lis */
+  mbMat=KM_GILT;
+  {const int st=mb.n;mbIco(&mb,0.45,TX_FLAT,K_GOLD);mbXf(&mb,st,mT(0,40.9,0));}
+  for(int r=0;r<2;r++){const double yaw=r*M_PI/2;const int st=mb.n;
+    mbBox(&mb,-0.12,40.9,-0.05,0.12,43.4,0.05,TX_FLAT,K_GOLD,NULL);
+    for(int sd=-1;sd<=1;sd+=2){mbTri(&mb,V(sd*0.1,41.3,0),V(sd*1.05,42.2,0),V(sd*0.15,42.3,0),TX_FLAT,K_GOLD,7,1,NULL,NULL);mbTri(&mb,V(sd*1.05,42.2,0),V(sd*0.75,43.0,0),V(sd*0.15,42.3,0),TX_FLAT,K_GOLD,7,1,NULL,NULL);}
+    mbTri(&mb,V(-0.25,43.0,0),V(0.25,43.0,0),V(0,44.2,0),TX_FLAT,K_GOLD,7,1,NULL,NULL);
+    mbBox(&mb,-0.6,41.15,-0.08,0.6,41.35,0.08,TX_FLAT,K_GOLD,NULL);
+    mbXf(&mb,st,mRY(yaw));}
+  mbMat=0;
+  kAdd(&mb);
+}
+/* one floor of the keep: outer walls, tower rings, the cross of halls, and what is in them */
+static void kKeepFloor(int f){
+  const double y=KFY[f],yt=KFY[f+1]-0.5;MB mb;
+  /* outer walls between the towers */
+  for(int sd=0;sd<4;sd++){const double nx=sd==0?0:sd==1?0:sd==2?1:-1,nz=sd==0?1:sd==1?-1:0,tx=nz,tz=-nx;mbInit(&mb,32);
+    const double cx=nx*KB,cz=nz*KB,ax=cx-tx*8.5,az=cz-tz*8.5,bx=cx+tx*8.5,bz=cz+tz*8.5;
+    KOp op[3];for(int w=0;w<3;w++){const double s=2.8+w*5.7;op[w]=(KOp){s-0.8,s+0.8,y+1.0,y+4.6,1};}
+    if(f==0){op[1]=(KOp){7.2,9.8,y,y+3.8,0};}
+    kWall(&mb,ax,az,bx,bz,1.4,f==0?-1.7:y,KFY[f+1],op,3,KM_TUF);
+    /* string course and pilasters on the outside face */
+    kOBox(&mb,cx+nx*0.75,cz+nz*0.75,8.5,0.12,atan2(-tz,tx),KFY[f+1]-0.45,KFY[f+1]-0.1,TX_CONC,K_TUF,KM_CARVE,0);
+    for(int p=0;p<4;p++){const double s=p==0?0.9:p==1?5.65:p==2?11.35:16.1;kOBox(&mb,ax+tx*s+nx*0.76,az+tz*s+nz*0.76,0.32,0.08,atan2(-tz,tx),y+0.2,KFY[f+1]-0.45,TX_CONC,K_TUF,KM_CARVE,0);}
+    kAdd(&mb);}
+  /* tower rings, with three windows each floor */
+  for(int t=0;t<4;t++){const double sx=(t&1)?1:-1,sz=(t&2)?1:-1,ao=atan2(sx,sz);mbInit(&mb,32);
+    int kind[12]={0};kind[2]=kind[6]=kind[9]=1;if(f==0)kind[6]=1;
+    kRing(&mb,sx*KB,sz*KB,5.3,KTR,f==0?-1.7:y,KFY[f+1],ao-3*M_PI/4,ao+3*M_PI/4,12,kind,y+1.0,y+4.4,KM_TUF);
+    kCyl(&mb,sx*KB,sz*KB,KFY[f+1]-0.45,KFY[f+1]-0.1,KTR+0.12,KTR+0.12,24,TX_CONC,K_TUF,KM_CARVE,0);
+    if(f>0){kCyl(&mb,sx*KB,sz*KB,y-0.5,y,5.4,5.4,20,TX_PLANK,K_WOOD,KM_PARQ,1);kCylCol(sx*KB,sz*KB,5.4,y-0.5,y);}
+    kAdd(&mb);}
+  /* the cross: walls between the halls and the corner apartments, a door in each */
+  for(int q=0;q<4;q++){const double sx=(q&1)?1:-1,sz=(q&2)?1:-1;mbInit(&mb,32);
+    const KOp d={4.0,5.6,y,y+3.2,0};
+    kWall(&mb,sx*5,sz*5,sx*5,sz*(KB-0.7),0.8,y,yt,&d,1,KM_TUF);
+    kWall(&mb,sx*5,sz*5,sx*(KB-0.7),sz*5,0.8,y,yt,&d,1,KM_TUF);
+    /* a fireplace in every apartment, against the hall wall */
+    kFireplace(&mb,sx*5.45,sz*7.4,y,sx,0,yt);
+    kAdd(&mb);}
+  /* floors and ceilings */
+  mbInit(&mb,32);
+  if(f==0){kSlab(&mb,0,0,KB-0.6,KSR,-0.05,0.0,KM_TILE,K_TILE,TX_BRICK,KM_TILE,K_TILE,TX_BRICK,0);kCyl(&mb,0,0,-0.06,0,KSR+0.05,KSR+0.05,28,TX_BRICK,K_TILE,KM_TILE,1);}
+  kSlab(&mb,0,0,KB-0.6,KSR,yt,KFY[f+1],f==2?KM_TUF:KM_PARQ,f==2?K_TUFD:K_WOOD,f==2?TX_CONC:TX_PLANK,KM_TUF,K_TUFD,TX_CONC,1);
+  kAdd(&mb);
+  if(f<2){ /* French ceilings: oak beams across the halls */
+    mbInit(&mb,32);
+    for(int arm=0;arm<4;arm++){const double ax=arm==2?1:arm==3?-1:0,az=arm==0?1:arm==1?-1:0;
+      for(double s=6.2;s<14.2;s+=1.35){const double cx=ax*s,cz=az*s;if(ax!=0)kBox(&mb,cx-0.13,yt-0.38,-5,cx+0.13,yt,5,TX_PLANK,K_DARKW,KM_PARQ,0);else kBox(&mb,-5,yt-0.38,cz-0.13,5,yt,cz+0.13,TX_PLANK,K_DARKW,KM_PARQ,0);}}
+    kAdd(&mb);
+  }else{ /* the coffered barrel vaults of the second floor */
+    const int NVS=12;
+    for(int arm=0;arm<4;arm++){mbInit(&mb,32);const int alongZ=arm<2;const double sg=(arm==0||arm==2)?1:-1;const double s0=5,s1=KB-0.7;
+      for(int i=0;i<NVS;i++){const double p0=-M_PI/2+i*M_PI/NVS,p1=p0+M_PI/NVS;const double w0=5*sin(p0),h0=17.5+3*cos(p0),w1=5*sin(p1),h1=17.5+3*cos(p1);
+        V3 A,B,C,D;const double pm=(p0+p1)/2,nw=-sin(pm)/5,nh=-cos(pm)/3;
+        if(alongZ){A=V(w0,h0,sg*s0);B=V(w1,h1,sg*s0);C=V(w1,h1,sg*s1);D=V(w0,h0,sg*s1);mbMat=KM_COFFER;mbQuadN(&mb,A,B,C,D,TX_CONC,K_TUF,V(nw,nh,0),0);
+          mbMat=KM_TUF;mbQuadN(&mb,V(w0,h0,sg*s0),V(w1,h1,sg*s0),V(w1,yt,sg*s0),V(w0,yt,sg*s0),TX_CONC,K_TUF,V(0,0,-sg),0);}
+        else{A=V(sg*s0,h0,w0);B=V(sg*s0,h1,w1);C=V(sg*s1,h1,w1);D=V(sg*s1,h0,w0);mbMat=KM_COFFER;mbQuadN(&mb,A,B,C,D,TX_CONC,K_TUF,V(0,nh,nw),0);
+          mbMat=KM_TUF;mbQuadN(&mb,V(sg*s0,h0,w0),V(sg*s0,h1,w1),V(sg*s0,yt,w1),V(sg*s0,yt,w0),TX_CONC,K_TUF,V(-sg,0,0),0);}}
+      mbMat=0;kAdd(&mb);}
+  }
+  /* rooms */
+  mbInit(&mb,32);
+  if(f==0){
+    kTable(&mb,-10,0,0,3.2,0.6);for(int b=-1;b<=1;b+=2)kBox(&mb,-13,0,b*1.2-0.2,-7,0.45,b*1.2+0.2,TX_PLANK,K_WOOD,KM_PARQ,1);
+    for(int b=-1;b<=1;b+=2)kBox(&mb,b*4.2-0.25,0,-13.5,b*4.2+0.25,0.45,-6.5,TX_PLANK,K_WOOD,KM_PARQ,1);
+    for(int i=0;i<4;i++){const double x=7+i*2;for(int b=-1;b<=1;b+=2){kBox(&mb,x-0.35,3.0,b*4.55-0.06,x+0.35,3.7,b*4.55+0.06,TX_PLANK,K_DARKW,KM_PARQ,0);
+      for(int t=-1;t<=1;t+=2){kOBox(&mb,x+t*0.35,b*4.35,0.05,0.05,0,3.6,4.4,TX_FLAT,kc(TX_FLAT,226,214,190),0,0);kOBox(&mb,x+t*0.6,b*4.3,0.25,0.04,0,4.25,4.32,TX_FLAT,kc(TX_FLAT,226,214,190),0,0);}}}
+    for(int b=-1;b<=1;b+=2){kTapestry(&mb,b*4.55,11,1.2,-b,0,3.5,3.4,K_RED);kTapestry(&mb,-b*4.55,9,1.2,b,0,3,3.2,K_BLUE);}
+  }else if(f==1){
+    kBed(&mb,10.5,11,y,M_PI*0.25,K_BLUE);kBed(&mb,-10.5,-11,y,M_PI*1.25,K_RED);kBed(&mb,10.5,-11,y,-M_PI*0.25,kc(TX_FLAT,40,96,60));kBed(&mb,-10.5,11,y,M_PI*0.75,kc(TX_FLAT,120,40,110));
+    for(int b=-1;b<=1;b+=2){for(int i=0;i<3;i++)kBox(&mb,6.5+i*2.5,y,b*4.0-0.3,8.3+i*2.5,y+3.4,b*4.0+0.3,TX_PLANK,K_DARKW,KM_PARQ,1);}
+    for(int b=-1;b<=1;b+=2){kTapestry(&mb,b*4.55,-10,y+1.2,-b,0,4,3.6,kc(TX_FLAT,46,92,70));kTapestry(&mb,b*4.55,10,y+1.2,-b,0,4,3.6,kc(TX_FLAT,128,46,40));}
+    kTable(&mb,-10,0,y,1.2,1.2);
+  }else{
+    for(int b=-1;b<=1;b+=2){kTapestry(&mb,b*4.55,10,y+1.3,-b,0,4.5,3.4,kc(TX_FLAT,70,60,120));kTapestry(&mb,10,b*4.55,y+1.3,0,-b,4.5,3.4,kc(TX_FLAT,120,90,40));}
+    kTable(&mb,0,-10,y,0.9,2.2);
+  }
+  kAdd(&mb);
+}
+static void kKeepRoof(void){
+  MB mb;mbInit(&mb,32);
+  kSlab(&mb,0,0,KB,KSR,KTY-0.5,KTY,KM_TILE,kc(TX_BRICK,206,180,150),TX_BRICK,0,K_TUF,TX_CONC,1);
+  kAdd(&mb);
+  /* cornice and the balustrade round the terrace */
+  for(int sd=0;sd<4;sd++){const double nx=sd==0?0:sd==1?0:sd==2?1:-1,nz=sd==0?1:sd==1?-1:0,tx=nz,tz=-nx,yaw=atan2(-tz,tx);mbInit(&mb,32);
+    kOBox(&mb,nx*(KB+0.3),nz*(KB+0.3),8.6,0.6,yaw,KTY-0.6,KTY+0.1,TX_CONC,K_TUF,KM_CARVE,0);
+    kOBox(&mb,nx*(KB-0.25),nz*(KB-0.25),8.5,0.25,yaw,KTY,KTY+1.15,TX_CONC,K_TUF,KM_CARVE,1);
+    kAdd(&mb);}
+  /* low slate roofs on the arms of the cross, a dormer at the end of each */
+  mbInit(&mb,32);
+  kRoof(&mb,-3.5,6.5,3.5,13.5,KTY,4.2,0);kRoof(&mb,-3.5,-13.5,3.5,-6.5,KTY,4.2,0);kRoof(&mb,6.5,-3.5,13.5,3.5,KTY,4.2,1);kRoof(&mb,-13.5,-3.5,-6.5,3.5,KTY,4.2,1);
+  kDormer(&mb,0,13.3,KTY,0,1);kDormer(&mb,0,-13.3,KTY,0,-1);kDormer(&mb,13.3,0,KTY,1,0);kDormer(&mb,-13.3,0,KTY,-1,0);
+  kAdd(&mb);
+  /* the tower cones with their lanterns, the chimneys and the stair turrets */
+  for(int t=0;t<4;t++){const double sx=(t&1)?1:-1,sz=(t&2)?1:-1,cx=sx*KB,cz=sz*KB;mbInit(&mb,32);
+    kCyl(&mb,cx,cz,KTY-0.6,KTY+0.2,KTR+0.35,KTR+0.35,24,TX_CONC,K_TUF,KM_CARVE,1);
+    kCyl(&mb,cx,cz,KTY+0.2,KTY+10.5,KTR+0.1,0.5,24,TX_CONC,K_SLATE,KM_SLATE,0);kCylCol(cx,cz,KTR+0.2,KTY,KTY+10.5);
+    kTurret(&mb,cx,cz,KTY+10.0,0.55,1.6);
+    for(int d=0;d<3;d++){const double a=atan2(sx,sz)+(d-1)*0.9,dx=sin(a),dz=cos(a);kDormer(&mb,cx+dx*(KTR-0.6),cz+dz*(KTR-0.6),KTY+0.2,dx,dz);}
+    kChimney(&mb,sx*6.9,sz*12.3,KTY,5.2+hash2(t,1,1101)*2,1.1,1.6);
+    kChimney(&mb,sx*12.3,sz*6.9,KTY,4.6+hash2(t,2,1101)*2,1.6,1.1);
+    kChimney(&mb,sx*2.2,sz*9.8,KTY,6.2,0.9,1.3);
+    kTurret(&mb,sx*9.6,sz*9.6,KTY,0.95,4.6);
+    kAdd(&mb);}
+  kLantern();
+}
+/* a wing: ground floor hall you can walk through, upper windows blind on two storey wings, roof with dormers and chimneys.
+   outSide is the moat side (0 z0, 1 z1, 2 x0, 3 x1); the opposite long side faces the courtyard (an arcade if arcade) */
+static void kWing(double x0,double z0,double x1,double z1,double h,int alongX,int outSide,double courtDoor,double moatDoor,int arcade,int openEnd){
+  MB mb;mbInit(&mb,32);
+  const double th=1.0;
+  for(int sd=0;sd<4;sd++){double ax,az,bx,bz;
+    if(sd==0){ax=x0;az=z0;bx=x1;bz=z0;}else if(sd==1){ax=x0;az=z1;bx=x1;bz=z1;}else if(sd==2){ax=x0;az=z0;bx=x0;bz=z1;}else{ax=x1;az=z0;bx=x1;bz=z1;}
+    if(sd==openEnd)continue;
+    const double L=hyp2(bx-ax,bz-az);const int lng=(sd<2)==(alongX!=0),moat=sd==outSide,court=lng&&sd==(outSide^1);
+    if(arcade&&court){for(double s=0;s<=L+0.01;s+=4.5){const double px=ax+(bx-ax)*s/L,pz=az+(bz-az)*s/L;kBox(&mb,px-0.45,0,pz-0.45,px+0.45,4.6,pz+0.45,TX_CONC,K_TUF,KM_CARVE,1);}
+      kWall(&mb,ax,az,bx,bz,th,4.6,h,NULL,0,KM_TUF);continue;}
+    KOp op[24];int n=0;
+    if(lng)for(double s=3;s<L-2.5&&n<20;s+=5.5){const double dp=court?courtDoor:moat?moatDoor:NAN;const int dr=!isnan(dp)&&fabs((alongX?dp-x0:dp-z0)-s)<2.8;
+      op[n++]=dr?(KOp){s-1.2,s+1.2,0,3.6,0}:(KOp){s-0.75,s+0.75,1.0,4.4,1};}
+    kWall(&mb,ax,az,bx,bz,th,moat?-1.7:0,h,op,n,KM_TUF);
+    if(lng&&h>8){const double ox=sd==2?-1:sd==3?1:0,oz=sd==0?-1:sd==1?1:0;   /* blind upper windows: dark panes with the stone cross */
+      for(double s=3;s<L-2.5;s+=5.5){const double px=ax+(bx-ax)*s/L+ox*0.52,pz=az+(bz-az)*s/L+oz*0.52,hw=0.75,ux=(bx-ax)/L,uz=(bz-az)/L,yaw=atan2(-uz,ux);
+        kOBox(&mb,px,pz,hw,0.03,yaw,8,11.4,TX_FLAT,kc(TX_FLAT,36,42,54),0,0);
+        kOBox(&mb,px+ox*0.04,pz+oz*0.04,0.08,0.04,yaw,8,11.4,TX_CONC,K_TUF,KM_CARVE,0);kOBox(&mb,px+ox*0.04,pz+oz*0.04,hw,0.04,yaw,10.0,10.16,TX_CONC,K_TUF,KM_CARVE,0);}}
+  }
+  kAdd(&mb);mbInit(&mb,32);
+  if(h>8){kBox(&mb,x0+th/2,6.5,z0+th/2,x1-th/2,7.0,z1-th/2,TX_CONC,K_TUFD,KM_TUF,0);
+    for(double s=(alongX?x0:z0)+1.5;s<(alongX?x1:z1)-1;s+=1.4){if(alongX)kBox(&mb,s-0.12,6.15,z0+th/2,s+0.12,6.5,z1-th/2,TX_PLANK,K_DARKW,KM_PARQ,0);else kBox(&mb,x0+th/2,6.15,s-0.12,x1-th/2,6.5,s+0.12,TX_PLANK,K_DARKW,KM_PARQ,0);}}
+  else kBox(&mb,x0+th/2,h-0.5,z0+th/2,x1-th/2,h,z1-th/2,TX_PLANK,K_WOOD,KM_PARQ,0);
+  kBox(&mb,x0-0.3,h-0.1,z0-0.3,x1+0.3,h+0.35,z1+0.3,TX_CONC,K_TUF,KM_CARVE,0);
+  kRoof(&mb,x0-0.2,z0-0.2,x1+0.2,z1+0.2,h+0.35,alongX?(z1-z0)*0.55:(x1-x0)*0.55,alongX);
+  const double L=alongX?x1-x0:z1-z0;
+  for(double s=4;s<L-3;s+=7){for(int sd=-1;sd<=1;sd+=2){const double x=alongX?x0+s:(sd<0?x0:x1),z=alongX?(sd<0?z0:z1):z0+s;kDormer(&mb,x,z,h+0.35,alongX?0:sd,alongX?sd:0);}}
+  for(double s=9;s<L-5;s+=13){const double x=alongX?x0+s:(x0+x1)/2,z=alongX?(z0+z1)/2:z0+s;kChimney(&mb,x,z,h+1,4.5,1.0,1.4);}
+  kAdd(&mb);
+}
+/* the ground: courtyard setts, lawns, parterres, the avenue, the moat bed and the Cosson */
+static int kGroundMat(double x,double z,Col3*c,int*tex){
+  if(fabs(x)<5.5&&z<-92){*c=K_GRAV;*tex=TX_SAND;return KM_GRAVEL;}            /* the avenue */
+  if(z>40&&z<86&&fabs(x)<72){const double px=fmod(fabs(x),18),pz=fmod(z-40,12),r=hyp2(x,z-62);
+    if(px<2.6||pz<2.2||(r>6&&r<9.5)||fabs(x)<3){*c=K_GRAV;*tex=TX_SAND;return KM_GRAVEL;}}
+  if(fabs(z-96)<6.5){*c=kc(TX_DIRT,96,84,62);*tex=TX_DIRT;return KM_GRAVEL;}
+  *c=K_GRASS;*tex=TX_GRASS;return KM_LAWN;
+}
+static void kGround(void){
+  const double CS=12;
+  for(int bz=0;bz<13;bz++)for(int bx=0;bx<13;bx++){MB mb;mbInit(&mb,16);
+    for(int jz=0;jz<4;jz++)for(int jx=0;jx<4;jx++){const int ix=bx*4+jx-25,iz=bz*4+jz-25;if(ix>=25||iz>=25)continue;
+      const double x0=ix*CS,z0=4+iz*CS,x1=x0+CS,z1=z0+CS;
+      if(x0>=-84&&x1<=84&&z0>=-92&&z1<=40)continue;
+      const int sub=(z0<108&&z1>40&&fabs(x0+6)<90)||(fabs(x0+6)<14&&z1<=-92);const int n=sub?4:1;const double d=CS/n;
+      for(int a=0;a<n;a++)for(int b=0;b<n;b++){const double ax=x0+b*d,az=z0+a*d,cx=ax+d,cz=az+d;Col3 c;int tex;const int m=kGroundMat(ax+d/2,az+d/2,&c,&tex);
+        const double h00=kTerr(ax,az),h10=kTerr(cx,az),h11=kTerr(cx,cz),h01=kTerr(ax,cz);mbMat=m;
+        mbTri(&mb,V(ax,h00,az),V(cx,h10,az),V(cx,h11,cz),tex,c,3,0,&(V3){{0,1,0}},NULL);mbTri(&mb,V(ax,h00,az),V(cx,h11,cz),V(ax,h01,cz),tex,c,6,0,&(V3){{0,1,0}},NULL);}}
+    mbMat=0;kAdd(&mb);}
+  /* inside the walls */
+  for(int bz=0;bz<3;bz++)for(int bx=0;bx<4;bx++){MB mb;mbInit(&mb,16);
+    for(int jz=0;jz<5;jz++)for(int jx=0;jx<5;jx++){const double x0=-62+(bx*5+jx)*6.2,z0=-70+(bz*5+jz)*5.666,x1=x0+6.2,z1=z0+5.666;
+      if(x0>=-KB&&x1<=KB&&z0>=-KB&&z1<=KB)continue;
+      const int court=x0>=-53.5&&x1<=53.5&&z0>=-62.5&&z1<=6.5;mbMat=court?KM_COBBLE:KM_TILE;
+      mbQuadN(&mb,V(x0,0,z0),V(x1,0,z0),V(x1,0,z1),V(x0,0,z1),court?TX_ROAD:TX_BRICK,court?K_COB:K_TILE,V(0,1,0),0);}
+    mbMat=0;kAdd(&mb);}
+  {MB mb;mbInit(&mb,16);const double T[6][3]={{62,13,9},{-62,13,9},{62,-70,8},{-62,-70,8},{KB,KB,KTR},{-KB,KB,KTR}};
+    for(int i=0;i<6;i++)kCyl(&mb,T[i][0],T[i][1],-0.06,0,T[i][2]-0.4,T[i][2]-0.4,20,TX_BRICK,K_TILE,KM_TILE,1);kAdd(&mb);}
+  /* the moat bed and its stone banks */
+  {static const double S[4][4]={{-84,15,84,40},{-84,-92,84,-70},{-84,-70,-62,15},{62,-70,84,15}};
+    for(int i=0;i<4;i++){MB mb;mbInit(&mb,16);mbMat=KM_GRAVEL;
+      for(double x=S[i][0];x<S[i][2]-0.01;x+=11)for(double z=S[i][1];z<S[i][3]-0.01;z+=11){const double x1=mind(x+11,S[i][2]),z1=mind(z+11,S[i][3]);
+        mbQuadN(&mb,V(x,-1.7,z),V(x1,-1.7,z),V(x1,-1.7,z1),V(x,-1.7,z1),TX_DIRT,K_MUD,V(0,1,0),0);}
+      mbMat=0;kAdd(&mb);}
+    MB mb;mbInit(&mb,32);
+    const double gaps[3][4]={{-4.5,4.5,0,0},{-4,4,1,0},{-34.5,-25.5,2,0}};(void)gaps;
+    /* north bank (gap for the bridge), south bank (gap), west, east (gap) */
+    kBox(&mb,-84.8,-1.7,40,-4,0.9,40.8,TX_CONC,K_WST,KM_WSTONE,1);kBox(&mb,4,-1.7,40,84.8,0.9,40.8,TX_CONC,K_WST,KM_WSTONE,1);
+    kBox(&mb,-84.8,-1.7,-92.8,-4.5,0.9,-92,TX_CONC,K_WST,KM_WSTONE,1);kBox(&mb,4.5,-1.7,-92.8,84.8,0.9,-92,TX_CONC,K_WST,KM_WSTONE,1);
+    kBox(&mb,-84.8,-1.7,-92,-84,0.9,40,TX_CONC,K_WST,KM_WSTONE,1);
+    kBox(&mb,84,-1.7,-92,84.8,0.9,-34.5,TX_CONC,K_WST,KM_WSTONE,1);kBox(&mb,84,-1.7,-25.5,84.8,0.9,40,TX_CONC,K_WST,KM_WSTONE,1);
+    kAdd(&mb);}
+}
+/* bridges: deck, parapets and piers */
+static void kBridge(double x0,double z0,double x1,double z1,int alongZ){
+  MB mb;mbInit(&mb,32);
+  kBox(&mb,x0,-0.5,z0,x1,0.02,z1,TX_ROAD,K_COB,KM_COBBLE,1);
+  if(alongZ){for(int sd=0;sd<2;sd++){const double x=sd?x1-0.25:x0+0.25;kBox(&mb,x-0.25,0.02,z0,x+0.25,1.0,z1,TX_CONC,K_TUF,KM_TUF,1);}
+    for(double z=z0+5;z<z1-2;z+=6.5)kBox(&mb,x0+0.3,-1.8,z-1,x1-0.3,-0.5,z+1,TX_CONC,K_WST,KM_WSTONE,0);}
+  else{for(int sd=0;sd<2;sd++){const double z=sd?z1-0.25:z0+0.25;kBox(&mb,x0,0.02,z-0.25,x1,1.0,z+0.25,TX_CONC,K_TUF,KM_TUF,1);}
+    for(double x=x0+5;x<x1-2;x+=6.5)kBox(&mb,x-1,-1.8,z0+0.3,x+1,-0.5,z1-0.3,TX_CONC,K_WST,KM_WSTONE,0);}
+  kAdd(&mb);
+}
+static void kTree(MB*mb,double x,double z,double s,int seed){
+  const double g=kTerr(x,z);kCyl(mb,x,z,g-0.2,g+3.2*s,0.28*s,0.2*s,5,TX_BARK,CL(1,1,1),0,0);kCylCol(x,z,0.4*s,g,g+4);
+  const double t=hash2(seed,1,1201);const Col3 c=kc(TX_FLAT,lerp(40,74,t),lerp(92,128,t),lerp(36,50,t));
+  lushBlob(mb,x,g+4.6*s,z,2.4*s,2.2*s,2.4*s,c,seed);lushBlob(mb,x+0.8*s,g+5.9*s,z-0.4*s,1.6*s,1.5*s,1.6*s,c,seed+1);
+}
+static void kGrounds(void){
+  /* the forest all round, an avenue of limes down to the gate, topiary in the parterres */
+  for(int ring=0;ring<12;ring++){MB mb;mbInit(&mb,32);
+    for(int i=0;i<26;i++){const int id=ring*26+i;const double a=(ring+hash2(id,1,1211))*TAU/12,r=lerp(175,290,hash2(id,2,1211)),x=sin(a)*r,z=cos(a)*r;
+      if(fabs(x)<14&&z<0)continue;
+      if(fabs(z-96)<10)continue;
+      kTree(&mb,x,z,0.9+0.5*hash2(id,3,1211),id);}
+    kAdd(&mb);}
+  {MB mb;mbInit(&mb,32);for(double z=-104;z>-270;z-=13)for(int sd=-1;sd<=1;sd+=2)kTree(&mb,sd*9.5,z,0.85,(int)(-z*3+sd));kAdd(&mb);}
+  {MB mb;mbInit(&mb,32);
+    for(double x=-63;x<=63;x+=18)for(double z=46;z<=82;z+=12){if(hyp2(x,z-62)<12)continue;
+      kCyl(&mb,x,z,0,0.3,0.7,0.7,8,TX_LEAF,K_HEDGE,KM_LAWN,0);kCyl(&mb,x,z,0.3,2.6,0.75,0.05,8,TX_LEAF,K_HEDGE,KM_LAWN,0);kCylCol(x,z,0.6,0,2.6);}
+    /* the fountain basin in the middle of the parterres */
+    kRing(&mb,0,62,4.6,5.2,0,0.7,0,TAU,16,NULL,0,0,KM_CARVE);kCyl(&mb,0,62,-0.4,-0.38,4.7,4.7,16,TX_CONC,K_WST,KM_WSTONE,0);kCyl(&mb,0,62,0,1.6,0.5,0.35,8,TX_CONC,K_TUF,KM_CARVE,1);
+    kAdd(&mb);}
+  kBridge(-4,-92,4,-70,1);kBridge(-3.5,15,3.5,40,1);kBridge(62,-34,84,-26,0);kBridge(-4.5,86,4.5,106,1);
+  /* the slipgate home */
+  {MB mb;mbInit(&mb,32);kGateRing(&mb,0,0,KGZ,0,kc(TX_FLAT,150,140,170),KM_CARVE);
+    kCylCol(-1.9,KGZ,0.45,0,1);kCylCol(1.9,KGZ,0.45,0,1);
+    kCyl(&mb,0,KGZ,-0.1,0.12,4.2,4.4,20,TX_ROAD,K_COB,KM_COBBLE,0);kAdd(&mb);}
+}
+/* the outer buildings: wings, galleries, corner towers, chapel, gatehouse, chess board */
+static void kOuter(void){
+  kWing(-53.6,6,-19,15,14,1,1,-36.5,NAN,0,2);kWing(19,6,53.6,15,14,1,1,36.5,NAN,0,3);
+  kWing(53,-62,62,6,7,0,3,NAN,-30,1,-1);kWing(-62,-62,-53,6,7,0,2,NAN,NAN,1,-1);
+  kWing(-53,-70,-6,-62,7,1,0,NAN,NAN,1,-1);kWing(6,-70,53,-62,7,1,0,NAN,NAN,1,-1);
+  /* the east side door to its bridge */
+  /* Porte Royale: gatehouse with a passage and a lantern */
+  {MB mb;mbInit(&mb,32);
+    kBox(&mb,-6.5,-1.7,-72,-3,12,-60,TX_CONC,K_TUF,KM_TUF,1);kBox(&mb,3,-1.7,-72,6.5,12,-60,TX_CONC,K_TUF,KM_TUF,1);
+    kBox(&mb,-3,5.8,-72,3,12,-60,TX_CONC,K_TUF,KM_TUF,1);kBox(&mb,-3.1,5.3,-72.2,3.1,5.8,-59.8,TX_CONC,K_TUF,KM_CARVE,0);
+    for(int sd=-1;sd<=1;sd+=2)for(int e=0;e<2;e++){const double z=e?-59.7:-72.3;kBox(&mb,sd*4.75-0.4,0,z-0.12,sd*4.75+0.4,11.4,z+0.12,TX_CONC,K_TUF,KM_CARVE,0);}
+    kBox(&mb,-6.9,11.6,-72.4,6.9,12.2,-59.6,TX_CONC,K_TUF,KM_CARVE,0);
+    kRoof(&mb,-6.9,-72.4,6.9,-59.6,12.2,5,0);kTurret(&mb,0,-66,16.0,0.8,2.6);
+    kAdd(&mb);}
+  /* front corner towers: the chapel (west) and the king's cabinet (east) */
+  for(int sd=-1;sd<=1;sd+=2){MB mb;mbInit(&mb,32);const double cx=sd*62,cz=13;
+    int kind[16]={0};for(int i=0;i<16;i++)kind[i]=(i%2)?1:0;
+    const int door=sd<0?4:11;kind[door]=2;   /* toward the front wing */
+    kRing(&mb,cx,cz,7.8,9,-1.7,7,0,TAU,16,kind,1.2,5.4,KM_TUF);
+    int k2[16];for(int i=0;i<16;i++)k2[i]=(i%2)?1:0;kRing(&mb,cx,cz,7.8,9,7,18,0,TAU,16,k2,8.2,13.5,KM_TUF);
+    kCyl(&mb,cx,cz,17.4,18.4,9.3,9.3,28,TX_CONC,K_TUF,KM_CARVE,1);
+    kCyl(&mb,cx,cz,18.4,31,9.1,0.6,28,TX_CONC,K_SLATE,KM_SLATE,0);kTurret(&mb,cx,cz,30.5,0.7,2);
+    kCyl(&mb,cx,cz,17.0,17.4,7.9,7.9,24,TX_CONC,K_TUF,KM_COFFER,0);
+    for(int d=0;d<4;d++){const double a=d*M_PI/2+M_PI/4,dx=sin(a),dz=cos(a);kDormer(&mb,cx+dx*8.3,cz+dz*8.3,18.4,dx,dz);}
+    if(sd<0){ /* chapel: altar, pews, a gilt cross */
+      kBox(&mb,cx-1.6,0,cz+5.2,cx+1.6,1.1,cz+6.4,TX_CONC,K_TUF,KM_CARVE,1);
+      mbMat=KM_GILT;mbBox(&mb,cx-0.06,1.1,cz+5.7,cx+0.06,2.4,cz+5.9,TX_FLAT,K_GOLD,NULL);mbBox(&mb,cx-0.4,1.9,cz+5.7,cx+0.4,2.02,cz+5.9,TX_FLAT,K_GOLD,NULL);mbMat=0;
+      for(int r=0;r<5;r++)for(int s2=-1;s2<=1;s2+=2)kBox(&mb,cx+s2*2.8-1.6,0,cz-3+r*1.5,cx+s2*2.8+1.6,0.5,cz-2.6+r*1.5,TX_PLANK,K_WOOD,KM_PARQ,1);
+    }else{kFireplace(&mb,cx,cz+7.4,0,0,-1,4.5);kTable(&mb,cx,cz,0,1.4,0.8);}
+    kAdd(&mb);}
+  /* rear corner towers: low, unfinished, with a flat top */
+  for(int sd=-1;sd<=1;sd+=2){MB mb;mbInit(&mb,32);const double cx=sd*62,cz=-70;int kind[16]={0};for(int i=1;i<16;i+=3)kind[i]=1;
+    kRing(&mb,cx,cz,6.8,8,-1.7,10,0,TAU,16,kind,4,7,KM_TUF);kCyl(&mb,cx,cz,9.5,10.2,8.25,8.25,24,TX_CONC,K_TUF,KM_CARVE,0);
+    kCyl(&mb,cx,cz,9.4,9.6,6.9,6.9,20,TX_CONC,K_TUFD,KM_TUF,0);kAdd(&mb);}
+  /* the giant chess board in the courtyard */
+  {MB mb;mbInit(&mb,32);mbMat=KM_MARBLE;
+    for(int i=0;i<8;i++)for(int j=0;j<8;j++){const double x=24+i*1.5,z=-52+j*1.5;const Col3 c=((i+j)&1)?kc(TX_FLAT,232,226,214):kc(TX_FLAT,52,50,56);
+      mbQuadN(&mb,V(x,0.08,z),V(x+1.5,0.08,z),V(x+1.5,0.08,z+1.5),V(x,0.08,z+1.5),TX_FLAT,c,V(0,1,0),0);}
+    mbMat=KM_CARVE;mbBox(&mb,23.6,0,-52.4,36.4,0.07,-39.6,TX_CONC,K_TUF,NULL);mbMat=0;kAdd(&mb);}
+}
+/* ---- the enchanted things ---- */
+typedef struct{double x,y,z,yaw,hy,x0,z0,x1,z1,t,bow,clank;int patrol,line;}KArm;
+#define KNA 11
+static KArm karm[KNA];static int nKarm=0;
+#define KNC 96
+static double kcand[KNC][4];static int nKcand=0;
+typedef struct{int kind,side,i,j,pi,pj;double t;}KPiece;
+static KPiece kps[16];static double kChessT=2;
+typedef struct{double px,pz,tx,tz,nx,nz,range,y0,y1,ph;}KSal;
+static const KSal KSALS[10]={{0,-15.75,1,0,0,-1,6,1,12,0},{15.75,0,0,1,1,0,6,2,13,1.3},{-15.75,0,0,-1,-1,0,6,8,18,2.1},{0,15.75,-1,0,0,1,6,0.5,16,3.3},
+  {30,5.45,1,0,0,-1,9,1.5,6,4.1},{-30,5.45,1,0,0,-1,9,8,12,5.2},{52.45,-30,0,1,-1,0,14,5,6.6,6.3},{-52.45,-20,0,-1,1,0,14,5,6.6,0.7},{-30,-61.45,1,0,0,1,12,5,6.6,1.9},{30,-61.45,-1,0,0,1,12,5,6.6,2.6}};
+static Mesh M_KRING;static int kSeenN=0;static uint32_t kSeen[64];
+static double kBunny[6][5];   /* x z hop-t home-x home-z */
+static double kStagA=0,kStagFade=1;
+static const char*KLINES[]={"Halt! Who goes... oh, a gardener. Carry on.","I have guarded this hall since 1547. The pay is terrible.","Do not touch the tapestries. They bite.",
+  "Two flights on that staircase. I have never once met myself on it.","The salamanders keep the hearths warm. Do not feed them.","Four hundred and twenty-six rooms and not one sofa.",
+  "The king was here for seven weeks. We still talk about it.","The books upstairs fly. Mostly in the daytime.","Mind the moat. The koi are judgmental.","I squeak when I bow. Do not tell the others."};
+#define NKL ((int)(sizeof KLINES/sizeof KLINES[0]))
+static const char*KFACTS[]={"Chambord was begun in 1519 for King Francis I.","The double staircase: two flights wind round each other and never meet.",
+  "Leonardo da Vinci may have inspired the staircase. He died in 1519, the year work began.","426 rooms, 282 fireplaces, 77 staircases.",
+  "The salamander was Francis I's emblem. His motto: Nutrisco et extinguo, I nourish and I extinguish.","Moliere's Le Bourgeois gentilhomme was first played here, for Louis XIV, in 1670.",
+  "The park's wall runs about 32 km: the largest enclosed park in Europe.","Francis I spent only about seven weeks here in all.",
+  "The roof terraces let the court watch the hunts and the festivities.","In 1939 the Louvre's treasures, the Mona Lisa among them, were sheltered here.",
+  "The keep is a Greek cross: four halls meeting at the staircase, an apartment in each corner.","The lantern rises to about 56 m and ends in a fleur-de-lis."};
+#define NKF ((int)(sizeof KFACTS/sizeof KFACTS[0]))
+static int kFact=0;
+static void chDynInit(void){
+  nKarm=0;
+  static const double A[KNA][7]={ /* x z floor yaw patrol: x1 z1 */
+    {3.6,-7.5,0,-M_PI/2,0,0,0},{-3.6,-7.5,0,M_PI/2,0,0,0},{3.6,-12,0,-M_PI/2,0,0,0},{-3.6,-12,0,M_PI/2,0,0,0},
+    {-2.6,6.5,0,0,1,-2.6,13.2},{-9,3.8,1,M_PI,0,0,0},{-11.5,-3.8,1,0,0,0,0},{7,0.8,2,M_PI/2,1,13.4,0.8},
+    {2.6,-16.6,0,M_PI,0,0,0},{-2.6,-16.6,0,M_PI,0,0,0},{36,12,0,M_PI,1,46,12}};
+  for(int i=0;i<KNA;i++){KArm*a=&karm[nKarm++];memset(a,0,sizeof*a);a->x=a->x0=A[i][0];a->z=a->z0=A[i][1];a->y=KFY[(int)A[i][2]];a->yaw=A[i][3];a->patrol=(int)A[i][4];a->x1=A[i][5];a->z1=A[i][6];a->t=i*1.7;a->line=i%NKL;}
+  karm[KNA-1].y=0;
+  nKcand=0;
+  for(int f=0;f<3;f++)for(int arm=0;arm<8&&nKcand<KNC;arm++){
+    const double ax=arm==2?1:arm==3?-1:0,az=arm==0?1:arm==1?-1:0;const int apt=arm>=4;const double sx=(arm&1)?1:-1,sz=(arm&2)?1:-1;
+    const int n=apt?2:6;for(int k=0;k<n&&nKcand<KNC;k++){const int id=f*100+arm*10+k;double x,z;
+      if(apt){x=sx*(8+5*hash2(id,1,1301));z=sz*(8+5*hash2(id,2,1301));}
+      else{const double s=6.5+7*hash2(id,1,1301),w=(hash2(id,2,1301)-0.5)*7;x=ax?ax*s:w;z=az?az*s:w;}
+      kcand[nKcand][0]=x;kcand[nKcand][2]=z;kcand[nKcand][1]=KFY[f]+(f==2?3.6:4.0)+hash2(id,3,1301)*1.3;kcand[nKcand][3]=hash2(id,4,1301)*TAU;nKcand++;}}
+  for(int k=0;k<6&&nKcand<KNC;k++){kcand[nKcand][0]=-62+sin(k*1.1)*4.5;kcand[nKcand][2]=13+cos(k*1.1)*4.5;kcand[nKcand][1]=4+k*0.6;kcand[nKcand][3]=k;nKcand++;}
+  static const int KIND[8]={1,2,3,4,5,3,2,1};
+  for(int s=0;s<2;s++)for(int i=0;i<8;i++){KPiece*p=&kps[s*8+i];p->kind=KIND[i];p->side=s;p->i=p->pi=i;p->j=p->pj=s?7:0;p->t=1;}
+  for(int k=0;k<6;k++){kBunny[k][0]=kBunny[k][3]=-54+k*20.5;kBunny[k][1]=kBunny[k][4]=k&1?52:74;kBunny[k][2]=k*0.7;}
+  MB b;mbInit(&b,32);for(int i=0;i<24;i++){const double am=(i+0.5)*TAU/24,L=2*sin(M_PI/24)+0.012;const int st=b.n;
+    mbBox(&b,-L/2,-0.045,-0.045,L/2,0.045,0.045,TX_FLAT,W1,NULL);mbXf(&b,st,mC(2,mT(sin(am),cos(am),0),mRZ(-am)));}
+  M_KRING=mbMesh(&b);
+}
+static int kOcc(int i,int j){for(int k=0;k<16;k++)if(kps[k].i==i&&kps[k].j==j)return 1;return 0;}
+static void kDot(double x,double y,double z,double s){camXf(x,y,z,0);const double a=CV[0],b=CV[1],c=CV[2];cvSet(0,a-s,b-s*0.6,c,0,0);cvSet(5,a+s,b-s*0.6,c,0,0);cvSet(10,a,b+s,c,0,0);tri3(0);}
+/* swirling slipgate surface in the plane of a gate facing yaw */
+static void kGateSwirl(double x,double y,double z,double yaw,double t){
+  const double c=cos(yaw),s=sin(yaw),cy=y+2.15,R=1.72;
+  #define GP(lx,ly) (x+c*(lx)),(cy+(ly)),(z-s*(lx))
+  RT_SELF=1;cMat(TX_FLAT,46,14,84,1,0,1);
+  for(int i=0;i<24;i++){const double a0=i*TAU/24,a1=(i+1)*TAU/24;ctri(GP(0,0),GP(sin(a0)*R,cos(a0)*R),GP(sin(a1)*R,cos(a1)*R),0);}
+  RT_SELF=0;
+  for(int k=0;k<3;k++)for(int i=0;i<18;i++){const double r0=R*i/18,r1=R*(i+1)/18,a0=t*1.8+k*TAU/3+r0*2.4,a1=t*1.8+k*TAU/3+r1*2.4,w=0.22;
+    const double f=1-i/18.0;cMat(TX_FLAT,(k==1?60:140)*f,(k==2?200:90)*f,255*f,1,2,1);
+    ctri(GP(sin(a0)*r0,cos(a0)*r0),GP(sin(a1)*r1,cos(a1)*r1),GP(sin(a1+w)*r1,cos(a1+w)*r1),0);ctri(GP(sin(a0)*r0,cos(a0)*r0),GP(sin(a1+w)*r1,cos(a1+w)*r1),GP(sin(a0+w)*r0,cos(a0+w)*r0),0);}
+  for(int i=0;i<16;i++){const double a=t*(0.7+0.1*(i%5))+i*0.9,r=R*(0.4+0.6*hash2(i,1,1401));cMat(TX_FLAT,200,180,255,1,2,1);
+    const double fx=-s*0.05*(i%3);kDot(x+c*sin(a)*r+fx,cy+cos(a)*r,z-s*sin(a)*r+c*0.05*(i%3),0.04);}
+  #undef GP
+}
+static void kDrawArmour(const KArm*a){
+  static const double ST[3]={0.8,0.82,0.88},DK[3]={0.12,0.12,0.14},PLM[3]={0.86,0.12,0.14},WD[3]={0.45,0.3,0.18};
+  const double sw=a->patrol?sin(a->t*3.2)*0.4:0;
+  const M34 R=mC(3,mT(a->x,a->y,a->z),mRY(a->yaw),mT(0,0,0));
+  RT_MID=KM_GILT;
+  for(int s=-1;s<=1;s+=2){const M34 L=mMul(R,mC(2,mT(s*0.13,0.92,0),mRX(s*sw)));part3(L,0,-0.46,0,0.17,0.92,0.2,TX_FLAT,ST);part3(L,0,-0.88,0.06,0.18,0.1,0.32,TX_FLAT,ST);}
+  const M34 B=mMul(R,mC(2,mT(0,0.9,0),mRX(-a->bow)));
+  part3(B,0,0.05,0,0.5,0.22,0.34,TX_FLAT,ST);part3(B,0,0.4,0,0.56,0.56,0.34,TX_FLAT,ST);
+  for(int s=-1;s<=1;s+=2){part3(B,s*0.36,0.62,0,0.24,0.15,0.32,TX_FLAT,ST);const M34 Ar=mMul(B,mC(2,mT(s*0.37,0.58,0),mRX(-a->bow*1.2-s*sw*0.6)));part3(Ar,0,-0.3,0,0.13,0.58,0.15,TX_FLAT,ST);}
+  const M34 Hd=mMul(B,mC(2,mT(0,0.86,0),mRY(a->hy)));part3(Hd,0,0.02,0,0.3,0.36,0.32,TX_FLAT,ST);
+  RT_MID=0;part3(Hd,0,0.04,0.165,0.22,0.04,0.02,TX_FLAT,DK);part3(Hd,0,0.3,-0.04,0.06,0.26,0.34,TX_FLAT,PLM);
+  part3(B,0.5,0.3,0.18,0.05,2.6,0.05,TX_FLAT,WD);RT_MID=KM_GILT;part3(B,0.5,1.6,0.25,0.02,0.34,0.24,TX_FLAT,ST);RT_MID=0;
+}
+static void kDrawSal(const KSal*q,double t){
+  const double s=q->range*sin(t*0.23+q->ph),h=lerp(q->y0,q->y1,0.5+0.5*sin(t*0.17+q->ph*2)),ds=q->range*0.23*cos(t*0.23+q->ph),dh=(q->y1-q->y0)*0.5*0.17*cos(t*0.17+q->ph*2);
+  const double px=q->px+q->tx*s+q->nx*0.06,py=h,pz=q->pz+q->tz*s+q->nz*0.06;
+  double fx=q->tx*ds,fy=dh,fz=q->tz*ds;double l=hyp3(fx,fy,fz);if(l<1e-6){fx=q->tx;fy=0;fz=q->tz;l=1;}fx/=l;fy/=l;fz/=l;
+  const double nx=q->nx,ny=0,nz=q->nz,sx=ny*fz-nz*fy,sy=nz*fx-nx*fz,sz=nx*fy-ny*fx;
+  const M34 M=mRaw(sx,nx,fx,px,sy,ny,fy,py,sz,nz,fz,pz);
+  const double fl=0.8+0.2*sin(t*13+q->ph*5),BO[3]={1*fl,0.42*fl,0.08*fl},SP[3]={1,0.85,0.2};
+  drawMeshO(&M_UNIT,mMul(M,mRaw(0.13,0,0,0,0,0.07,0,0.04,0,0,0.44,0)),DO(.lit=1,.tint=BO));
+  drawMeshO(&M_UNIT,mMul(M,mRaw(0.11,0,0,0,0,0.07,0,0.05,0,0,0.13,0.27)),DO(.lit=1,.tint=BO));
+  const double wg=sin(t*6+q->ph)*0.5;const M34 T=mMul(M,mC(2,mT(0,0.03,-0.2),mRY(wg)));drawMeshO(&M_UNIT,mMul(T,mRaw(0.06,0,0,0,0,0.04,0,0,0,0,0.36,-0.18)),DO(.lit=1,.tint=BO));
+  for(int a=-1;a<=1;a+=2)for(int b=-1;b<=1;b+=2){const double st=sin(t*5+a*b+q->ph)*0.05;drawMeshO(&M_UNIT,mMul(M,mRaw(0.14,0,0,a*0.11,0,0.03,0,0.02,0,0,0.04,b*0.13+st)),DO(.lit=1,.tint=BO));}
+  for(int k=0;k<3;k++)drawMeshO(&M_UNIT,mMul(M,mRaw(0.025,0,0,0.02*(k-1),0,0.025,0,0.08,0,0,0.025,0.05-k*0.12)),DO(.lit=1,.tint=SP));
+}
+static void kDrawPiece(const KPiece*p){
+  const double u=clampd(p->t,0,1),e=u*u*(3-2*u),fi=lerp(p->pi,p->i,e),fj=lerp(p->pj,p->j,e),hop=sin(u*M_PI)*0.7;
+  const double x=24+fi*1.5+0.75,z=-52+fj*1.5+0.75,y=0.08+hop;
+  const double C[3]={p->side?0.2:0.94,p->side?0.2:0.92,p->side?0.23:0.86};
+  const M34 M=mC(2,mT(x,y,z),mRY(p->side?M_PI:0));RT_MID=KM_MARBLE;
+  part3(M,0,0.1,0,0.95,0.2,0.95,TX_FLAT,C);part3(M,0,0.3,0,0.7,0.2,0.7,TX_FLAT,C);
+  const double hgt=p->kind==5?1.6:p->kind==4?1.5:p->kind==3?1.3:1.0;part3(M,0,0.4+hgt/2,0,0.42,hgt,0.42,TX_FLAT,C);
+  if(p->kind==1){for(int k=0;k<4;k++){const double a=k*M_PI/2;part3(M,sin(a)*0.25,0.4+hgt+0.12,cos(a)*0.25,0.2,0.25,0.2,TX_FLAT,C);}part3(M,0,0.4+hgt,0,0.65,0.12,0.65,TX_FLAT,C);}
+  else if(p->kind==2){const M34 H=mMul(M,mC(2,mT(0,1.5,0.1),mRX(-0.5)));part3(H,0,0,0.2,0.36,0.4,0.8,TX_FLAT,C);part3(H,0,0.3,-0.1,0.12,0.3,0.2,TX_FLAT,C);}
+  else if(p->kind==3)drawMeshO(&M_OCTA,mMul(M,mC(2,mT(0,0.4+hgt+0.25,0),mS(0.28,0.42,0.28))),DO(.tint=C));
+  else if(p->kind==4){drawMeshO(&M_ICO,mMul(M,mC(2,mT(0,0.4+hgt+0.2,0),mS(0.32,0.25,0.32))),DO(.tint=C));for(int k=0;k<5;k++){const double a=k*TAU/5;part3(M,sin(a)*0.25,0.4+hgt+0.42,cos(a)*0.25,0.08,0.2,0.08,TX_FLAT,C);}}
+  else if(p->kind==5){part3(M,0,0.4+hgt+0.35,0,0.12,0.7,0.12,TX_FLAT,C);part3(M,0,0.4+hgt+0.45,0,0.45,0.12,0.12,TX_FLAT,C);}
+  RT_MID=0;
+}
+static void kDrawStag(double t){
+  const double a=kStagA,r=125,x=sin(a)*r,z=-26+cos(a)*r,y=kTerr(x,z),yaw=a+M_PI/2,k=kStagFade*(0.75+0.25*sin(t*2.3));
+  const double G[3]={0.42*k,0.55*k,0.72*k},AN[3]={0.6*k,0.66*k,0.8*k};const M34 M=mC(2,mT(x,y,z),mRY(yaw));
+  #define GB(M_,ox,oy,oz,sx,sy,sz,T) drawMeshO(&M_UNIT,mMul(M_,mRaw(sx,0,0,ox,0,sy,0,oy,0,0,sz,oz)),DO(.lit=1,.blend=2,.tint=T))
+  GB(M,0,1.45,0,0.55,0.6,1.5,G);
+  for(int a2=-1;a2<=1;a2+=2)for(int b=-1;b<=1;b+=2){const double sw=sin(t*4.2+(a2*b>0?0:M_PI))*0.45;const M34 L=mMul(M,mC(2,mT(a2*0.2,1.25,b*0.6),mRX(sw)));GB(L,0,-0.62,0,0.12,1.25,0.12,G);}
+  const M34 NK=mMul(M,mC(2,mT(0,1.75,0.7),mRX(-0.6)));GB(NK,0,0.4,0,0.26,0.9,0.3,G);
+  const M34 Hh=mMul(NK,mC(2,mT(0,0.9,0.1),mRX(0.9)));GB(Hh,0,0,0.18,0.24,0.26,0.55,G);
+  for(int s=-1;s<=1;s+=2){const M34 A=mMul(Hh,mC(3,mT(s*0.1,0.12,-0.05),mRZ(-s*0.5),mRX(-0.3)));GB(A,0,0.45,0,0.05,0.9,0.05,AN);
+    for(int tn=0;tn<3;tn++){const M34 T=mMul(A,mC(2,mT(0,0.3+tn*0.22,0),mRX(0.9)));GB(T,0,0.16,0,0.04,0.32,0.04,AN);}}
+  #undef GB
+}
+static void kDrawBooks(double t){
+  static const double BC[5][3]={{0.55,0.12,0.1},{0.12,0.25,0.5},{0.15,0.4,0.2},{0.5,0.35,0.1},{0.35,0.12,0.4}},PG[3]={0.95,0.92,0.82};
+  const double cx=9.6,cy=KFY[1]+3.4,cz=0;
+  for(int b=0;b<18;b++){const double th=t*0.55+b*TAU/18,r=2.3+0.5*sin(b*1.7+t*0.8),x=cx+sin(th)*r,z=cz+cos(th)*r*0.85,y=cy+0.9*sin(t*0.9+b*2.1);
+    const double fl=0.35+0.45*(0.5+0.5*sin(t*7+b));const M34 M=mC(3,mT(x,y,z),mRY(th+M_PI/2),mRX(0.15*sin(t+b)));
+    part3(M,0,0,0,0.04,0.05,0.3,TX_FLAT,PG);
+    for(int s=-1;s<=1;s+=2){const M34 C=mMul(M,mRZ(s*fl));part3(C,s*0.13,0,0,0.26,0.02,0.32,TX_FLAT,BC[b%5]);}}
+}
+static void kDrawArmillary(double t){
+  const double cx=9.6,cy=KFY[2]+3.0,cz=0;static const double GD[3]={1,0.78,0.3},BL[3]={0.2,0.35,0.9};
+  RT_MID=KM_GILT;
+  drawMeshO(&M_KRING,mC(4,mT(cx,cy,cz),mRY(t*0.35),mRX(0.4),mS(1.6,1.6,1.6)),DO(.tint=GD));
+  drawMeshO(&M_KRING,mC(4,mT(cx,cy,cz),mRY(-t*0.5),mRZ(1.1),mS(1.3,1.3,1.3)),DO(.tint=GD));
+  drawMeshO(&M_KRING,mC(4,mT(cx,cy,cz),mRX(t*0.7),mRY(M_PI/2),mS(1.0,1.0,1.0)),DO(.tint=GD));
+  drawMeshO(&M_KRING,mC(4,mT(cx,cy,cz),mRZ(0.41),mRX(M_PI/2),mS(1.85,1.85,1.85)),DO(.tint=GD));
+  drawMeshO(&M_ICO,mC(2,mT(cx,cy,cz),mS(0.34,0.34,0.34)),DO(.tint=GD));
+  RT_MID=0;
+  for(int k=0;k<5;k++){const double a=t*(0.9-k*0.12)+k*1.3,r=0.55+k*0.25;const double C[3]={0.4+0.12*k,0.55,1-0.1*k};drawMeshO(&M_ICO,mC(2,mT(cx+sin(a)*r,cy+0.2*sin(a*2),cz+cos(a)*r),mS(0.07,0.07,0.07)),DO(.lit=1,.tint=C));(void)BL;}
+  part3(mT(cx,KFY[2],cz),0,0.6,0,0.3,1.2,0.3,TX_PLANK,NULL);
+}
+static void kDrawOrnithopter(double t){
+  static const double WD[3]={0.62,0.42,0.24},SL[3]={0.95,0.88,0.7},SK[3]={0.9,0.7,0.55},RD[3]={0.6,0.12,0.1};
+  const double ph=t*0.22,r=19,x=sin(ph)*r,z=cos(ph)*r,y=49+2*sin(t*0.5),yaw=ph+M_PI/2,fl=sin(t*3.1)*0.55;
+  const M34 M=mC(3,mT(x,y,z),mRY(yaw),mRZ(0.18));
+  part3(M,0,0,0,0.28,0.28,3.2,TX_PLANK,WD);part3(M,0,0.25,-2.0,1.8,0.05,1.0,TX_FLAT,SL);part3(M,0,0.55,-2.1,0.05,0.6,0.9,TX_FLAT,SL);
+  for(int s=-1;s<=1;s+=2){const M34 Wg=mMul(M,mC(2,mT(s*0.15,0.1,0.2),mRZ(s*fl)));part3(Wg,s*2.3,0,0,4.6,0.04,1.7,TX_FLAT,SL);part3(Wg,s*2.3,0.04,0.8,4.6,0.08,0.08,TX_PLANK,WD);
+    for(int k=1;k<4;k++)part3(Wg,s*k*1.15,0.04,0.1,0.06,0.06,1.5,TX_PLANK,WD);}
+  part3(M,0,-0.35,0.3,0.3,0.4,0.6,TX_FLAT,RD);part3(M,0,0.0,0.45,0.2,0.2,0.2,TX_FLAT,SK);
+}
+static void kDrawKoi(double t){
+  static const double KC[3][3]={{1,0.45,0.12},{0.95,0.92,0.86},{1,0.78,0.2}};
+  const double X0=-73,X1=73,Z0=-81,Z1=27.5,P=2*(X1-X0)+2*(Z1-Z0);
+  for(int i=0;i<18;i++){const double p=fmod(t*(1.1+0.25*hash2(i,1,1501))+i*P/18+1000*P,P);double x,z,hx,hz;
+    if(p<X1-X0){x=X0+p;z=Z0;hx=1;hz=0;}else if(p<X1-X0+Z1-Z0){x=X1;z=Z0+(p-(X1-X0));hx=0;hz=1;}else if(p<2*(X1-X0)+Z1-Z0){x=X1-(p-(X1-X0)-(Z1-Z0));z=Z1;hx=-1;hz=0;}else{x=X0;z=Z1-(p-2*(X1-X0)-(Z1-Z0));hx=0;hz=-1;}
+    const double off=(hash2(i,2,1501)-0.5)*14+2*sin(t*0.4+i);x+=hz*off;z-=hx*off;if(hyp2(x-CX,z-CZ)>70)continue;
+    const double yaw=atan2(hx,hz)+0.25*sin(t*3+i),wg=sin(t*6+i)*0.4;const M34 M=mC(2,mT(x,-1.25-0.15*sin(t+i),z),mRY(yaw));const double*C=KC[i%3];
+    drawMeshO(&M_ICO,mMul(M,mS(0.14,0.1,0.38)),DO(.lit=1,.tint=C));const M34 T=mMul(M,mC(2,mT(0,0,-0.35),mRY(wg)));drawMeshO(&M_UNIT,mMul(T,mRaw(0.01,0,0,0,0,0.16,0,0,0,0,0.22,-0.1)),DO(.lit=1,.tint=C,.two=1));}
+}
+static void kDrawBunnies(double t){
+  static const double HG[3]={0.22,0.48,0.2};(void)t;
+  for(int k=0;k<6;k++){const double*b=kBunny[k];const double hp=clampd(b[2],0,1),y=sin(hp*M_PI)*0.9;const M34 M=mC(2,mT(b[0],y,b[1]),mRY(k*1.3+hp*0.4));RT_MID=KM_LAWN;
+    drawMeshO(&M_ICO,mMul(M,mC(2,mT(0,0.75,0),mS(0.75,0.65,0.9))),DO(.tint=HG));drawMeshO(&M_ICO,mMul(M,mC(2,mT(0,1.35,0.65),mS(0.42,0.4,0.42))),DO(.tint=HG));
+    for(int s=-1;s<=1;s+=2)part3(M,s*0.15,1.95,0.6,0.14,0.75,0.1,TX_LEAF,HG);RT_MID=0;}
+}
+static void kDrawFountain(double t){
+  for(int i=0;i<110;i++){const double T=3.2+1.6*hash2(i,1,1601),u=fmod(t/T+hash2(i,2,1601),1),a=hash2(i,3,1601)*TAU+u*1.2,r=0.6+3.2*hash2(i,4,1601)*(1-u*0.5);
+    const double x=sin(a)*r,z=62+cos(a)*r,y=0.2+u*9.5,f=(1-u)*(u<0.1?u*10:1);cMat(TX_FLAT,150*f,200*f,255*f,1,2,1);kDot(x,y,z,0.06);}
+}
+static void kDrawWisps(double t){
+  for(int i=0;i<14;i++){const double a=t*0.3+i*0.45,x=sin(a+i)*(3+i*0.4),z=KGZ+cos(a*1.3)*(2.5+i*0.3)+(i&1?3:-3),y=0.8+1.4*(0.5+0.5*sin(t*1.1+i*2.3));
+    const double f=0.6+0.4*sin(t*5+i);cMat(TX_FLAT,170*f,255*f,140*f,1,2,1);kDot(x,y,z,0.07);}
+}
+/* ---- where you are ---- */
+static void kWhereAt(double x,double y,double z,char*o,size_t n){
+  const int inKeep=(fabs(x)<KB+0.8&&fabs(z)<KB+0.8)||hyp2(fabs(x)-KB,fabs(z)-KB)<KTR;
+  if(inKeep&&y<-0.5){snprintf(o,n,"THE MOAT");return;}
+  if(inKeep){
+    if(y>30.4){snprintf(o,n,"THE LANTERN");return;}
+    if(y>20.4){snprintf(o,n,hyp2(x,z)<5.6?"THE LANTERN":"THE ROOF TERRACES");return;}
+    const int f=y<6?0:y<13?1:2;static const char*FL[3]={"GROUND FLOOR","FIRST FLOOR","SECOND FLOOR"};
+    if(hyp2(x,z)<5.2){snprintf(o,n,"THE DOUBLE STAIRCASE \xc2\xb7 %s",FL[f]);return;}
+    const char*r;
+    if(hyp2(fabs(x)-KB,fabs(z)-KB)<KTR-0.5)r="TOWER ROOM";
+    else if(fabs(x)<5)r=z>0?(f==0?"ENTRANCE HALL":"NORTH HALL"):(f==0?"GUARD HALL":"SOUTH HALL");
+    else if(fabs(z)<5)r=x>0?(f==0?"TROPHY HALL":f==1?"THE FLYING LIBRARY":"THE ARMILLARY"):(f==0?"BANQUET HALL":"WEST HALL");
+    else r=f==1?"ROYAL APARTMENT":"APARTMENT";
+    snprintf(o,n,"%s \xc2\xb7 %s%s",FL[f],r,f==2&&(fabs(x)<5||fabs(z)<5)?" \xc2\xb7 COFFERED VAULT":"");return;}
+  if(kFoot(x,z)){
+    if(hyp2(x+62,z-13)<9){snprintf(o,n,"THE CHAPEL");return;}
+    if(hyp2(x-62,z-13)<9){snprintf(o,n,"THE KING'S CABINET");return;}
+    if(z>5.5){snprintf(o,n,x>0?"FRANCIS I WING":"WEST WING");return;}
+    if(fabs(x)>52.5||z<-61.5){snprintf(o,n,fabs(x)<6.5&&z<-59?"PORTE ROYALE":"THE GALLERIES");return;}
+    snprintf(o,n,x>23&&x<37&&z>-53&&z<-39?"COURTYARD \xc2\xb7 THE CHESS GAME":"THE COURTYARD");return;}
+  if(kMoat(x,z)){snprintf(o,n,y>-0.4?"BRIDGE OVER THE MOAT":"THE MOAT");return;}
+  if(hyp2(x,z-KGZ)<9){snprintf(o,n,"THE SLIPGATE");return;}
+  if(z>40&&z<86&&fabs(x)<72){snprintf(o,n,"THE PARTERRES");return;}
+  if(fabs(z-96)<10){snprintf(o,n,"THE COSSON");return;}
+  if(z<-92&&fabs(x)<14){snprintf(o,n,"THE AVENUE");return;}
+  snprintf(o,n,hyp2(x,z)>170?"THE FOREST OF CHAMBORD":"THE PARK");
+}
+/* the dacha end: pick a free spot just outside one of the plots, set the stone ring there */
+static void sgSetup(void){
+  if(sgBuilt||!nPlots)return;sgBuilt=1;kCols();
+  for(int pi=0;pi<nPlots&&sgPlot<0;pi++){const Plot*p=&plots[pi];plotFrame(pi);
+    const double cand[3][2]={{0,p->hz+3.6},{-p->hx-3.6,0},{p->hx+3.6,0}};
+    for(int c=0;c<3&&sgPlot<0;c++){double wx,wz;lw(cand[c][0],cand[c][1],&wx,&wz);int ok=1;double lo=1e9,hi=-1e9;
+      for(double dz=-3;dz<=3&&ok;dz+=1)for(double dx=-3;dx<=3&&ok;dx+=1){const double px=wx+dx,pz=wz+dz;const int ce=cellAt(px,pz);
+        if(ce<0||ctype[ce]==T_TRENCH||ctype[ce]==T_ROAD||ctype[ce]==T_FOREST){ok=0;break;}
+        const IList*l=colsNear(px,pz);for(int i=0;i<l->n;i++)if(insideCol(&cols[l->v[i]],px,pz,0.6)){ok=0;break;}
+        if(waterLevelAt(px,pz)>terrainH(px,pz)-0.4)ok=0;const double h=terrainH(px,pz);lo=mind(lo,h);hi=maxd(hi,h);}
+      if(!ok||hi-lo>1.2)continue;
+      const double dx=wx-p->x,dz=wz-p->z;sgPlot=pi;sgX=wx;sgZ=wz;sgY=terrainH(wx,wz);
+      sgYaw=atan2(dx,dz);}}
+  if(sgPlot<0){sgPlot=0;plotFrame(0);lw(0,plots[0].hz+3.6,&sgX,&sgZ);sgY=terrainH(sgX,sgZ);sgYaw=plots[0].yaw;}
+  MB mb;mbInit(&mb,32);kGateRing(&mb,sgX,sgY,sgZ,sgYaw,CL(0.62,0.58,0.7),KM_CARVE);addStaticTo(&mb,I3,&PSTv,&nPST,&capPST);rtStaticsBuilt=-1;
+}
+static void chBuild(void){
+  if(chBuilt)return;chBuilt=1;kCols();
+  kHelices();for(int f=0;f<3;f++)kKeepFloor(f);kKeepRoof();kOuter();kGround();kGrounds();
+  chDynInit();
+}
+static void chBuildBVH(void){bvClear(&bvK);rtStaticList(&bvK,KSTv,nKST);bvBuild(&bvK);}
+static void sndGate(void){for(int i=0;i<5;i++)sndTone(i*0.07,0.5,OSC_SINE,440*pow(1.335,i),440*pow(1.335,i)*1.01,0.045,0,1);sndNoise(0,0.8,FT_BP,1800,0.7,0.05,0,0);}
+static void chEnter(void){
+  chBuild();
+  for(int i=0;i<nDrones;i++)if(drones[i].voice>=0)stopVoice(drones[i].voice);
+  nDrones=0;nMunis=0;nParts=0;
+  if(pRide>=0)critDismount();pSit=0;PL.crouch=0;
+  inCh=1;rtHistOK=0;setFar(240,70);
+  PL.x=0;PL.z=KGZ+3.5;PL.y=0;PL.ecam=PL.y+1.62;PL.yaw=0;PL.pitch=0.06;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.surface=0;PL.inTrench=PL.underRoof=PL.hidden=0;PL.mantleOn=0;
+  chPrevD=PL.z-KGZ;chGateCD=1.2;chFlash=1;chT=0;flashT=0;
+  sndGate();toast("THROUGH THE SLIPGATE",0xffc8a0ff,2.6);
+}
+static void chLeave(void){
+  inCh=0;rtHistOK=0;setFar(82,26);
+  const double fx=sin(sgYaw),fz=cos(sgYaw);PL.x=sgX+fx*2.6;PL.z=sgZ+fz*2.6;PL.yaw=sgYaw;PL.pitch=0;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.mantleOn=0;
+  PL.y=groundAt(PL.x,PL.z,terrainH(PL.x,PL.z)+0.5);PL.ecam=PL.y+1.62;
+  chPrevDH=2.6;chGateCD=1.2;chFlash=1;
+  sndGate();{char b[96];snprintf(b,sizeof b,"BACK AT %s",plots[sgPlot].n);toast(b,0xffc8a0ff,2.6);}
+}
+/* the dacha side: walk through the ring */
+static void sgUpdate(double dt){
+  if(sgPlot<0)return;chGateCD-=dt;chFlash=maxd(0,chFlash-dt*1.5);
+  const double dx=PL.x-sgX,dz=PL.z-sgZ,d=dx*sin(sgYaw)+dz*cos(sgYaw),l=dx*cos(sgYaw)-dz*sin(sgYaw);
+  if(chGateCD<=0&&chPrevDH*d<=0&&fabs(l)<1.4&&PL.y<sgY+2.6&&!bRace&&PL.alive)chEnter();
+  else chPrevDH=d;
+}
+static void chUse(void){
+  /* armour, books, chess, fountain, salamanders, bunnies, the gate */
+  int bi=-1;double bd=2.8;for(int i=0;i<nKarm;i++){const KArm*a=&karm[i];if(fabs(a->y-PL.y)>2)continue;const double d=hyp2(a->x-PL.x,a->z-PL.z);if(d<bd){bd=d;bi=i;}}
+  if(bi>=0){KArm*a=&karm[bi];a->bow=0.9;a->line=(a->line+1+(int)(frand()*3))%NKL;snprintf(chSay,sizeof chSay,"%s",KLINES[a->line]);chSayT=4.5;chSayI=bi;
+    sndNoise(0,0.18,FT_BP,2600,3,0.08,0,0);sndNoise(0.12,0.14,FT_BP,3400,3,0.06,0,0);return;}
+  if(fabs(PL.y-KFY[1])<2&&hyp2(PL.x-9.6,PL.z)<5.5){snprintf(chSay,sizeof chSay,"%s",KFACTS[kFact%NKF]);kFact++;chSayT=6;chSayI=-2;
+    for(int i=0;i<4;i++)sndNoise(i*0.05,0.06,FT_HP,3000,0.7,0.05,0,0);return;}
+  if(fabs(PL.y-KFY[2])<2&&hyp2(PL.x-9.6,PL.z)<5){snprintf(chSay,sizeof chSay,"The rings turn by themselves. The little planets hum when you lean close.");chSayT=4;chSayI=-2;
+    for(int i=0;i<3;i++)sndTone(i*0.15,0.6,OSC_SINE,523*pow(1.5,i),523*pow(1.5,i),0.04,0,1);return;}
+  if(PL.x>22&&PL.x<38&&PL.z>-54&&PL.z<-38&&PL.y<1.5){kChessT=0;snprintf(chSay,sizeof chSay,"The pieces ignore you and play on. Black is winning.");chSayT=3.5;chSayI=-2;return;}
+  if(hyp2(PL.x,PL.z-62)<7){score+=5;snprintf(chSay,sizeof chSay,"You toss a coin into the fountain. It falls upward. +5");chSayT=3;chSayI=-2;sndTone(0,0.4,OSC_SINE,1800,2400,0.04,0,0);return;}
+  for(int k=0;k<6;k++)if(hyp2(PL.x-kBunny[k][0],PL.z-kBunny[k][1])<3){kBunny[k][2]=0;snprintf(chSay,sizeof chSay,"The topiary rabbit hops. Leaves everywhere.");chSayT=2.5;chSayI=-2;return;}
+  if(hyp2(PL.x,PL.z-KGZ)<5){snprintf(chSay,sizeof chSay,"Walk through the ring to go back to the dacha.");chSayT=3;chSayI=-2;return;}
+  for(int i=0;i<10;i++){const KSal*q=&KSALS[i];if(fabs(q->nx*(PL.x-q->px)+q->nz*(PL.z-q->pz))<3&&hyp2(PL.x-q->px,PL.z-q->pz)<q->range+3){
+    snprintf(chSay,sizeof chSay,"\"Nutrisco et extinguo.\" The salamander winks.");chSayT=3;chSayI=-2;sndNoise(0,0.4,FT_LP,600,0.7,0.1,0,0);return;}}
+}
+static void chUpdate(double dt){
+  chT+=dt;chGateCD-=dt;chFlash=maxd(0,chFlash-dt*1.5);chSayT=maxd(0,chSayT-dt);
+  /* the gate home */
+  {const double d=PL.z-KGZ;if(chGateCD<=0&&chPrevD*d<=0&&fabs(PL.x)<1.4&&PL.y<2.6){chLeave();return;}chPrevD=d;}
+  /* armour: patrol, turn their heads to you, straighten up after a bow */
+  for(int i=0;i<nKarm;i++){KArm*a=&karm[i];a->bow=maxd(0,a->bow-dt*0.8);
+    if(a->patrol){a->t+=dt;const double u=0.5-0.5*cos(a->t*0.25),nx=lerp(a->x0,a->x1,u),nz=lerp(a->z0,a->z1,u);if(hyp2(nx-a->x,nz-a->z)>1e-4)a->yaw=atan2(nx-a->x,nz-a->z);a->x=nx;a->z=nz;
+      a->clank-=dt;if(a->clank<=0){a->clank=0.5;const double dd=hyp2(a->x-PL.x,a->z-PL.z);if(dd<14&&fabs(a->y-PL.y)<3)sndNoise(0,0.06,FT_BP,2200+frand()*600,4,0.05*(1-dd/14),clampd(sin(atan2(a->x-PL.x,a->z-PL.z)-PL.yaw),-1,1)*0.7,0);}}
+    const double dx=PL.x-a->x,dz=PL.z-a->z,d=hyp2(dx,dz);double want=0;if(d<9&&fabs(PL.y-a->y)<3)want=clampd(wrapA(atan2(dx,dz)-a->yaw),-1.2,1.2);a->hy+=(want-a->hy)*mind(1,dt*3);
+    if(d<0.75&&fabs(PL.y-a->y)<1.5){PL.x=a->x+dx/maxd(d,1e-3)*0.75;PL.z=a->z+dz/maxd(d,1e-3)*0.75;}}
+  /* chess plays itself */
+  for(int k=0;k<16;k++)kps[k].t=mind(1.2,kps[k].t+dt);
+  kChessT-=dt;if(kChessT<=0){kChessT=2.6+frand()*1.6;
+    for(int tries=0;tries<20;tries++){KPiece*p=&kps[(int)(frand()*16)];int di,dj;
+      if(p->kind==2){static const int KN[8][2]={{1,2},{2,1},{-1,2},{-2,1},{1,-2},{2,-1},{-1,-2},{-2,-1}};const int q=(int)(frand()*8);di=KN[q][0];dj=KN[q][1];}
+      else{di=(int)(frand()*3)-1;dj=(p->side?-1:1)*((int)(frand()*2));if(!di&&!dj)continue;if(p->kind>=3&&frand()<0.5){di*=2;dj*=2;}}
+      const int ni=p->i+di,nj=p->j+dj;if(ni<0||nj<0||ni>7||nj>7||kOcc(ni,nj))continue;
+      p->pi=p->i;p->pj=p->j;p->i=ni;p->j=nj;p->t=0;if(hyp2(PL.x-30,PL.z+46)<25)sndNoise(0.95,0.1,FT_BP,700,2,0.08,0,0);break;}}
+  /* topiary rabbits hop round their beds */
+  for(int k=0;k<6;k++){double*b=kBunny[k];const double was=b[2];b[2]+=dt*1.4;if(b[2]>3.0+k*0.3){b[2]=0;}
+    if(was<1&&b[2]<1){const double a=k*2.1+chT*0.3;b[0]+=sin(a)*dt*1.8;b[1]+=cos(a)*dt*1.8;}
+    b[0]=b[3]+clampd(b[0]-b[3],-4,4);b[1]=b[4]+clampd(b[1]-b[4],-3,3);}
+  /* the white stag walks the park, fades near you and comes back */
+  kStagA+=dt*1.4/125;{const double x=sin(kStagA)*125,z=-26+cos(kStagA)*125,d=hyp2(x-PL.x,z-PL.z);kStagFade+=((d<10?0:1)-kStagFade)*mind(1,dt*1.5);}
+  /* where you are; new places score */
+  kWhereAt(PL.x,PL.y,PL.z,chWhere,sizeof chWhere);
+  {uint32_t h=2166136261u;for(const char*p=chWhere;*p;p++)h=(h^(uint8_t)*p)*16777619u;int seen=0;for(int i=0;i<kSeenN;i++)if(kSeen[i]==h)seen=1;
+    if(!seen&&kSeenN<64){kSeen[kSeenN++]=h;if(kSeenN>1){score+=25;char b[120];snprintf(b,sizeof b,"%s \xc2\xb7 +25",chWhere);toast(b,0xffffd78a,2.2);}chSeen=kSeenN;}}
+  /* the prompt */
+  chPrompt[0]=0;
+  {int near=0;for(int i=0;i<nKarm;i++)if(fabs(karm[i].y-PL.y)<2&&hyp2(karm[i].x-PL.x,karm[i].z-PL.z)<2.8)near=1;
+    if(near)snprintf(chPrompt,sizeof chPrompt,"*F* talk to the armour");
+    else if(fabs(PL.y-KFY[1])<2&&hyp2(PL.x-9.6,PL.z)<5.5)snprintf(chPrompt,sizeof chPrompt,"*F* catch a flying book");
+    else if(fabs(PL.y-KFY[2])<2&&hyp2(PL.x-9.6,PL.z)<5)snprintf(chPrompt,sizeof chPrompt,"*F* touch the armillary");
+    else if(hyp2(PL.x,PL.z-62)<7)snprintf(chPrompt,sizeof chPrompt,"*F* toss a coin");
+    else if(hyp2(PL.x,PL.z-KGZ)<5)snprintf(chPrompt,sizeof chPrompt,"Walk through the ring to go home");}
+  /* sounds: birds outside, a chime now and then */
+  birdT-=dt;if(birdT<=0){birdT=rnd(1.2,4);if(PL.y<1||PL.y>20){if(!(fabs(PL.x)<KB&&fabs(PL.z)<KB&&PL.y<20))sndChirp(rnd(-1,1));}}
+  PL.hp=mind(100,PL.hp+dt*2);
+}
+/* ---- drawing ---- */
+static void kWaterTri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,double dep){
+  const double ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;double nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nzz=ux*vy-uy*vx;double nl=hyp3(nx,ny,nzz);if(nl==0)nl=1;nx/=nl;ny/=nl;nzz/=nl;if(ny<0){nx=-nx;ny=-ny;nzz=-nzz;}
+  const double mx=(ax+bx+cx)/3,my=(ay+by+cy)/3,mz=(az+bz+cz)/3;double ex=mx-CX,ey=my-CY,ez=mz-CZ;double el=hyp3(ex,ey,ez);if(el==0)el=1;ex/=el;ey/=el;ez/=el;
+  const double dn=ex*nx+ey*ny+ez*nzz,dk=clampd(dep/1.2,0,1);
+  if(MODE==RTM){MCR=lerp(40,18,dk);MCG=lerp(110,70,dk);MCB=lerp(110,86,dk);MA=0.62+0.2*dk;MBL=3;MTWO=1;}
+  else{const double ry=ey-2*dn*ny,sp=(ex-2*dn*nx)*LX+ry*LY+(ez-2*dn*nzz)*LZ,fr=0.1+0.9*pow(1+mind(0,dn),4),t=ry>0?sqrt(mind(1,asin(mind(1,ry))/1.25)):0;
+    double r=lerp(44,18,dk),g=lerp(130,74,dk),b=lerp(126,92,dk);r=lerp(r,lerp(LFOG[0],LZEN[0],t),fr);g=lerp(g,lerp(LFOG[1],LZEN[1],t),fr);b=lerp(b,lerp(LFOG[2],LZEN[2],t),fr);
+    double a=0.7+0.2*dk;const double spec=sp>0?pow(sp,10)*0.5+pow(sp,60)*1.4:0;if(spec>0.01){r+=spec*255;g+=spec*250;b+=spec*230;a=maxd(a,mind(1,spec));}
+    if(MODE==3){setWire(60,150,200);}
+    MCR=r>255?255:r;MCG=g>255?255:g;MCB=b>255?255:b;MA=a;MBL=3;MTWO=1;}
+  camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(0);
+}
+static double kWave(double x,double z){return -0.9+0.03*sin(x*0.9+lushT*1.3)+0.025*sin(z*1.1-lushT*1.1)+0.015*sin((x+z)*2.3+lushT*2.1);}
+static void kWaterRect(double x0,double z0,double x1,double z1,double cs,double dep){
+  const double cx=(x0+x1)/2,cz=(z0+z1)/2,r=hyp2(x1-x0,z1-z0)/2;if(hyp2(cx-CX,cz-CZ)-r>FAR)return;
+  for(double x=x0;x<x1-0.01;x+=cs)for(double z=z0;z<z1-0.01;z+=cs){const double xa=mind(x+cs,x1),za=mind(z+cs,z1);if(hyp2(x+cs/2-CX,z+cs/2-CZ)>FAR+cs)continue;
+    const double h00=kWave(x,z),h10=kWave(xa,z),h11=kWave(xa,za),h01=kWave(x,za);
+    kWaterTri(x,h00,z,xa,h10,z,xa,h11,za,dep);kWaterTri(x,h00,z,xa,h11,za,x,h01,za,dep);}
+}
+static void chRender(void){
+  if(MODE==3){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
+  triCount=0;
+  if(LUSHY)lushInit();
+  drawSky();memset(zb,0,sizeof(float)*W*H);
+  setWire(230,212,160);drawStatics(KSTv,nKST);
+  /* the enchanted things */
+  const double t=chT;
+  setWire(255,220,140);
+  for(int i=0;i<nKcand;i++){const double*c=kcand[i];if(hyp3(c[0]-CX,c[1]-CY,c[2]-CZ)>36)continue;const double y=c[1]+0.12*sin(t*1.3+c[3]);static const double WX[3]={0.96,0.94,0.86},FL[3]={1,0.8,0.35},GL[3]={0.22,0.13,0.04};
+    part3(mT(c[0],y,c[2]),0,0,0,0.06,0.28,0.06,TX_FLAT,WX);const double fk=1+0.15*sin(t*17+c[3]*7);
+    drawMeshO(&M_ICO,mC(2,mT(c[0],y+0.2,c[2]),mS(0.035*fk,0.075*fk,0.035*fk)),DO(.lit=1,.tint=FL));drawMeshO(&M_ICO,mC(2,mT(c[0],y+0.2,c[2]),mS(0.2,0.2,0.2)),DO(.lit=1,.blend=2,.tint=GL));}
+  setWire(200,210,230);for(int i=0;i<nKarm;i++)if(hyp2(karm[i].x-CX,karm[i].z-CZ)<45)kDrawArmour(&karm[i]);
+  setWire(255,140,60);for(int i=0;i<10;i++)if(hyp2(KSALS[i].px-CX,KSALS[i].pz-CZ)<80)kDrawSal(&KSALS[i],t);
+  setWire(240,240,240);if(hyp2(30-CX,-46-CZ)<90)for(int k=0;k<16;k++)kDrawPiece(&kps[k]);
+  setWire(200,160,255);if(hyp2(9.6-CX,-CZ)<30)kDrawBooks(t);
+  setWire(255,210,90);if(hyp2(9.6-CX,-CZ)<30)kDrawArmillary(t);
+  setWire(230,200,150);kDrawOrnithopter(t);
+  setWire(160,200,255);if(kStagFade>0.03)kDrawStag(t);
+  setWire(255,150,80);kDrawKoi(t);
+  setWire(90,200,90);if(hyp2(-CX,62-CZ)<120)kDrawBunnies(t);
+  if(thirdPerson){setWire(255,120,60);drawSoldier();}
+  /* water: the moat, the Cosson, the fountain */
+  kWaterRect(-84,15,84,40,4.2,0.8);kWaterRect(-84,-92,84,-70,4.2,0.8);kWaterRect(-84,-70,-62,15,4.4,0.8);kWaterRect(62,-70,84,15,4.4,0.8);
+  kWaterRect(-260,89,260,103,6.5,1.4);
+  {const double cx=0,cz=62;for(int i=0;i<16;i++){const double a0=i*TAU/16,a1=(i+1)*TAU/16;kWaterTri(cx,0.25,cz,cx+sin(a0)*4.6,0.25,cz+cos(a0)*4.6,cx+sin(a1)*4.6,0.25,cz+cos(a1)*4.6,0.5);}}
+  if(hyp2(-CX,62-CZ)<120)kDrawFountain(t);
+  if(hyp2(-CX,KGZ-CZ)<90){kDrawWisps(t);kGateSwirl(0,0,KGZ,0,t);}
+  if(MODE==RTM)rtResolve();
+  if(LUSHY)drawFlare();
+}
+/* the dacha side, drawn with PEACE */
+static void sgDraw(void){
+  if(sgPlot<0||hyp2(sgX-CX,sgZ-CZ)>FAR+5)return;
+  kGateSwirl(sgX,sgY,sgZ,sgYaw,peaceT);
+  for(int i=0;i<10;i++){const double a=peaceT*0.5+i*0.63,r=2.6+0.6*sin(peaceT+i),y=sgY+0.6+1.8*(0.5+0.5*sin(peaceT*1.2+i*1.9)),f=0.6+0.4*sin(peaceT*5+i);
+    cMat(TX_FLAT,190*f,150*f,255*f,1,2,1);kDot(sgX+sin(a)*r,y,sgZ+cos(a)*r,0.06);}
 }
 
 /* ---- switching ---- */
 static void togglePeace(void){
   if(gstate!=GS_PLAY||!PL.alive)return;
+  if(inCh){toast("THE SLIPGATE IS THE WAY HOME",0xffc8a0ff,2);return;}
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();pMeadows();}beachBuild();
+    if(!peaceBuilt){peaceBuild();peaceSettle();pMeadows();}beachBuild();sgSetup();
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=0.5;pSit=0;
     toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,3);toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,4);toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,4);
+    if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,4);}
     sndTone(0,0.5,OSC_SINE,523,523,0.06,0,1);sndTone(0.25,0.5,OSC_SINE,659,659,0.06,0,1);sndTone(0.5,0.9,OSC_SINE,784,784,0.06,0,1);
   }else{
     if(pRide>=0){critDismount();}beachOff();pSit=0;PL.crouch=0;spawnT=6;fpvT=18;nextObjective();
@@ -4551,10 +5321,9 @@ static void togglePeace(void){
   }
 }
 
-static void peaceReset(void){peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){if(inCh){inCh=0;setFar(82,26);}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
-  if(gstate==GS_ESCAPE){renderEscape();return;}
   double cx,cy,cz,yaw,pit;
   if(gstate==GS_MENU){const double a=menuT*0.045;cx=96+sin(a)*46;cz=96+cos(a)*46;cy=terrainH(cx,cz)+17;yaw=atan2(96-cx,96-cz);pit=-0.26;}
   else{
@@ -4563,12 +5332,13 @@ static void render3D(void){
     if(!PL.alive&&!thirdPerson){const double k=mind(1,PL.deathT*1.4);cx=PL.x;cz=PL.z;cy=lerp(PL.ecam,PL.y+0.35,k);yaw=PL.yaw;pit=lerp(PL.pitch,0.55,k);}
     else if(thirdPerson){
       const double head=PL.y+lerp(1.6,1.05,PL.ch),fx=sin(PL.yaw)*cos(PL.pitch),fy=sin(PL.pitch),fz=cos(PL.yaw)*cos(PL.pitch),rx=cos(PL.yaw),rz=-sin(PL.yaw);
-      const double dd=PL.alive?3.6:3.6+PL.deathT;cx=PL.x-fx*dd+rx*0.6;cz=PL.z-fz*dd+rz*0.6;cy=head+0.35-fy*dd;const double g=surfaceH(cx,cz)+0.4;if(cy<g)cy=g;yaw=PL.yaw;pit=PL.pitch;
+      const double dd=PL.alive?3.6:3.6+PL.deathT;cx=PL.x-fx*dd+rx*0.6;cz=PL.z-fz*dd+rz*0.6;cy=head+0.35-fy*dd;const double g=inCh?-1e9:surfaceH(cx,cz)+0.4;if(cy<g)cy=g;yaw=PL.yaw;pit=PL.pitch;
     }else{cx=PL.x;cz=PL.z;cy=PL.ecam-fabs(sin(PL.bob))*0.05*PL.bobAmt-PL.landDip*0.3;yaw=PL.yaw;pit=PL.pitch;}
   }
   if(shake>0){yaw+=rnd(-1,1)*shake*0.02;pit+=rnd(-1,1)*shake*0.02;cy+=rnd(-1,1)*shake*0.05;}
   setCamera(cx,cy,cz,yaw,pit);
   SNAP=AFF=MODE==2;
+  if(inCh){chRender();return;}
   if(MODE==3){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
   triCount=0;
   if(LUSHY){
@@ -5043,46 +5813,28 @@ static void tri2(double x,double y,double s,double a,uint32_t col){const double 
 static int projectPt(double x,double y,double z,double*o){const double dx=x-CX,dy=y-CY,dz=z-CZ,px=dx*M00+dz*M02,py=dx*M10+dy*M11+dz*M12,pz=dx*M20+dy*M21+dz*M22;
   if(pz<0.3)return 0;
   o[0]=HW+px*FOC/pz;o[1]=HH-py*FOC/pz;o[2]=pz;return 1;}
-/* ---- escape HUD ---- */
-static void vignette(int r,int g,int b,double a){const int A=(int)(mind(0.75,a)*256);const uint32_t c=((uint32_t)r<<16)|((uint32_t)g<<8)|(uint32_t)b;
-  for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const int t=vigMap[i];if(t)blendPx(fb+i,c,(A*t)/255);}}
-static void drawEscapeHUD(void){
-  const double s=UI,w=CW,h=CH;char b[160];const int blink=((int)(ES.gt*6))%2;
-  if(ES.burn>0.02)vignette(255,90,0,ES.burn*0.7);
-  if(ES.hurt>0.02)vignette(160,0,0,ES.hurt*0.7);
-  if(ES.flash>0.01)fillRect(0,0,w,h,ES.ph==EP_OUT?RGBA(255,255,255,mind(0.9,ES.flash)):RGBA(255,160,60,mind(0.9,ES.flash)));
-  const int outro=ES.ph==EP_OUT||(ES.ph==EP_DONE&&ES.res==ER_ESCAPED);
-  if(outro){
-    const double t=ES.st;if(t>2.6){const double a=clampd(1-(t-2.6)*1.1,0,1);if(a>0)fillRect(0,0,w,h,RGBA(255,250,235,a*0.6));}
-    if(ES.ph==EP_OUT){txt(t<2.0?"ALL ABOARD":"THE BIG ONE",w/2,h*0.22,HEX(0xffd400),30*s,AL_CENTER);
-      snprintf(b,sizeof b,"%d of %d survivors rescued",ES.saved,VO_N);txt(b,w/2,h*0.22+28*s,HEX(0xf2efe4),16*s,AL_CENTER);}
-  }else if(ES.ph==EP_BOOM||(ES.ph==EP_DONE&&ES.res==ER_BOOM)){
-    const double a=ES.ph==EP_BOOM?clampd(ES.pt/0.9,0,1):1;fillRect(0,0,w,h,RGBA(255,236,200,a*0.92));
-    if(ES.ph==EP_BOOM)txt("THE VOLCANO BLEW",w/2,h*0.4,HEX(0xff3b30),34*s,AL_CENTER);
-  }else if(ES.ph==EP_WRECK)txt(ES.burn>0.3?"MELTED":"HULL BREACHED",w/2,h*0.4,HEX(0xff3b30),34*s,AL_CENTER);
-  if(ES.ph==EP_INTRO){
-    if(ES.pt<0.8)fillRect(0,0,w,h,RGBA(0,0,0,1-ES.pt/0.8));
-    txt("VOLCANO ISLAND",w/2,h*0.26,HEX(0xff9a1f),44*s,AL_CENTER);
-    snprintf(b,sizeof b,"The big one blows in %d seconds. Pick up the %d survivors and reach the boat.",(int)VO_TIME,VO_N);txt(b,w/2,h*0.26+30*s,HEX(0xe8e4d2),15*s,AL_CENTER);
-    const int n=3-(int)floor(ES.pt/0.8);if(n>0){snprintf(b,sizeof b,"%d",n);txt(b,w/2,h*0.5,HEX(0xffffff),64*s,AL_CENTER);}
-  }
-  if(ES.ph==EP_RACE||ES.ph==EP_INTRO){
-    const double left=ES.left;const uint32_t col=left<15?(blink?HEX(0xff3b30):HEX(0xffffff)):left<40?HEX(0xff9a1f):HEX(0xffd400);
-    snprintf(b,sizeof b,"ERUPTION %.1f",left);txt(b,w/2,40*s,col,26*s,AL_CENTER);
-    const double bw=mind(w*0.5,420*s);bar(w/2-bw/2,52*s,bw,8*s,clampd(left/VO_TIME,0,1),HEX(0xff6a1f));
-    snprintf(b,sizeof b,"SURVIVORS %d/%d \xc2\xb7 %s",ES.saved,VO_N,ES.saved?"BOAT IS WAITING":"FIND THE FLARES");txt(b,w/2,78*s,HEX(0xcfc8a8),13*s,AL_CENTER);
-    /* arrows along the top: every survivor still out there, and the boat */
-    {const double c0=w/2,y0=100*s,cw=mind(w*0.6,520*s),span=M_PI*0.9;
-      for(int i=0;i<=VO_N;i++){double tx,tz;uint32_t c;if(i<VO_N){if(ES.got[i])continue;tx=VPPL[i][0];tz=VPPL[i][1];c=HEX(0xff5a3c);}else{if(!ES.saved)continue;tx=VBOAT[0];tz=VBOAT[1];c=HEX(0x7dff8a);}
-        const double an=wrapA(atan2(tx-ES.x,tz-ES.z)-ES.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0,7*s,M_PI,c);
-        if(i==VO_N){snprintf(b,sizeof b,"BOAT %dm",(int)jsround(hyp2(tx-ES.x,tz-ES.z)));txt(b,x,y0+18*s,c,12*s,AL_CENTER);}}}
-    snprintf(b,sizeof b,"%d KM/H",(int)jsround(ES.spd*3.6));txt(b,16*s,34*s,ES.boost?HEX(0x9fd8ff):HEX(0xe8e4d2),22*s,AL_LEFT);
-    txt("HULL",16*s,h-56*s,HEX(0xe8e4d2),12*s,AL_LEFT);bar(64*s,h-66*s,200*s,12*s,ES.hull/100,ES.hull>35?HEX(0x5fd35f):HEX(0xff4433));
-    txt("BOOST",16*s,h-32*s,HEX(0xe8e4d2),12*s,AL_LEFT);bar(64*s,h-41*s,200*s,8*s,ES.en/100,HEX(0x3aa0ff));
-    if(ES.ph==EP_RACE&&ES.pt<6)txt("A/D steer \xc2\xb7 W/S throttle \xc2\xb7 SHIFT or SPACE boost \xc2\xb7 stay off the lava \xc2\xb7 ESC skip",w/2,h*0.8,HEX(0xe8e4d2),14*s,AL_CENTER);
-  }
-  for(int i=0;i<nToasts;i++){const Toast*t=&toasts[i];gAlpha=mind(1,t->t/0.4);txt(t->s,w/2,h*0.64+i*24*s,t->c,17*s,AL_CENTER);gAlpha=1;}
-  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-8*s,RGBA(230,226,200,.5),11*s,AL_CENTER);
+/* HUD */
+static void chHUD(double c0,double y0,double cw,double span){
+  const double s=UI,w=CW,h=CH;char b[200];
+  {const double an=wrapA(atan2(0-PL.x,KGZ-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0xc8a0ff));
+    snprintf(b,sizeof b,"\xe2\x96\xb6 SLIPGATE HOME  %dm",(int)jsround(hyp2(PL.x,PL.z-KGZ)));txt(b,c0,y0+44*s,HEX(0xc8a0ff),14*s,AL_CENTER);}
+  txt("CHATEAU DE CHAMBORD",16*s,30*s,HEX(0xffd78a),20*s,AL_LEFT);
+  txt(chWhere,16*s,52*s,HEX(0xf2efe4),14*s,AL_LEFT);
+  snprintf(b,sizeof b,"SCORE %d \xc2\xb7 PLACES %d",(int)floor(score),chSeen);txt(b,16*s,72*s,HEX(0xb9b39a),12*s,AL_LEFT);
+  bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
+  if(chT<5.5){const double a=clampd(mind(chT/0.8,(5.5-chT)/1.2),0,1);gAlpha=a;
+    txt("CHATEAU DE CHAMBORD",w/2,h*0.3,HEX(0xffd78a),44*s,AL_CENTER);txt("1519 \xc2\xb7 enchanted \xc2\xb7 walk anywhere, F to use things, the slipgate behind you goes home",w/2,h*0.3+30*s,HEX(0xe8e4d2),15*s,AL_CENTER);gAlpha=1;}
+  if(chFlash>0.01)fillRect(0,0,w,h,RGBA(220,190,255,mind(0.85,chFlash)));
+  /* speech */
+  if(chSayT>0){gAlpha=mind(1,chSayT/0.5);
+    double X=w/2,Y=h*0.78;if(chSayI>=0){double pp[3];const KArm*a=&karm[chSayI];if(projectPt(a->x,a->y+2.3,a->z,pp)&&pp[2]<20){X=pp[0]/W*w;Y=pp[1]/H*h;}}
+    const double fs=14*s,tw=textW(chSay,fs,0)+20*s;fillRect(X-tw/2,Y-34*s,tw,30*s,RGBA(20,16,30,.8));strokeRect(X-tw/2,Y-34*s,tw,30*s,1,RGBA(200,160,255,.6));
+    txt(chSay,X,Y-13*s,HEX(0xf2efe4),fs,AL_CENTER);gAlpha=1;}
+  if(chPrompt[0]){const double fs=17*s,y=h*0.58;const char*p=chPrompt;int key=0;if(!strncmp(p,"*F* ",4)){p+=4;key=1;}
+    const double tw=textW(p,fs,0),kw=key?fs*1.4+8*s:0,x0=w/2-(tw+kw)/2;
+    fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,.45));
+    if(key){fillRect(x0,y-fs-1*s,fs*1.4,fs+6*s,HEX(0xffd400));txt("F",x0+fs*0.7,y,HEX(0x1a1a12),fs,AL_CENTER);}
+    txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
 }
 
 /* PEACE HUD: harvest stats, basket, prompt, speech bubbles, the nearest dacha on the compass */
@@ -5123,6 +5875,8 @@ static void drawPeaceHUD(double c0,double y0,double cw,double span){
   if(!bRace){int bi=-1;double bd=1e9;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const double d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>9){bd=d;bi=i;}}
     if(bi>=0){const Plot*p=&plots[bi];const double an=wrapA(atan2(p->x-PL.x,p->z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
       snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",p->n,(int)jsround(bd));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}}
+  if(sgPlot>=0){const double an=wrapA(atan2(sgX-PL.x,sgZ-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,6*s,M_PI,HEX(0xc8a0ff));
+    const double d=hyp2(sgX-PL.x,sgZ-PL.z);if(d<60){snprintf(b,sizeof b,"SLIPGATE %dm",(int)jsround(d));txt(b,x,y0-28*s,HEX(0xc8a0ff),11*s,AL_CENTER);}}
   /* speech bubbles over the gardeners */
   for(int i=0;i<nGard;i++){const Gard*g=&gard[i];if(g->lineT<=0)continue;double pp[3];if(!projectPt(g->x,terrainH(g->x,g->z)+2.2,g->z,pp)||pp[2]>22)continue;
     const double X=pp[0]/W*w,Y=pp[1]/H*h,fs=13*s,tw=textW(g->line,fs,0)+16*s;gAlpha=mind(1,g->lineT/0.5);
@@ -5156,7 +5910,6 @@ static void drawPeaceHUD(double c0,double y0,double cw,double span){
 }
 static void drawHUD(void){
   const double s=UI,w=CW,h=CH;char b[160];
-  if(gstate==GS_ESCAPE){drawEscapeHUD();return;}
   if(gstate==GS_MENU){snprintf(b,sizeof b,"%s \xc2\xb7 %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-12*s,RGBA(230,226,200,.6),12*s,AL_CENTER);return;}
   const double hv=PL.hurt+(PL.alive&&PL.hp<30?0.25+0.15*sin(gameT*7):0);
   if(hv>0.02){const int A=(int)(mind(0.75,hv*0.7)*256);
@@ -5185,6 +5938,7 @@ static void drawHUD(void){
     const double an=wrapA(atan2(d->x-PL.x,d->z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0+20*s,5*s,0,d->type==DT_FPV?HEX(0xff9a1f):HEX(0xff3b30));}
   if(OBJ.on){const double an=wrapA(atan2(OBJ.x-PL.x,OBJ.z-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
     snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",OBJ.n,(int)jsround(hyp2(OBJ.x-PL.x,OBJ.z-PL.z)));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}
+  if(inCh){chHUD(c0,y0,cw,span);goto toasts;}
   if(peace){drawPeaceHUD(c0,y0,cw,span);goto toasts;}
   /* stats */
   snprintf(b,sizeof b,"SCORE %d",(int)floor(score));txt(b,16*s,30*s,HEX(0xffd400),20*s,AL_LEFT);
@@ -5263,17 +6017,13 @@ static double menuLayout(double m,int draw){
     if(draw){textBold=0;drawText(sub,cx-tw/2+ls/2,by+y+fs*0.95,HEX(0xcfc8a8),fs,ls);textBold=1;}y+=fs*1.15;}
   if(ovKind==OV_MENU)y+=14*m;
   else{
-    y+=14*m;const double big=clampd(CW/m*0.07,32,46)*m,lh=big*1.7,ls=3*m;const int esc=ovKind==OV_DEAD&&ES.res==ER_ESCAPED;const char*t=ovKind==OV_PAUSE?"PAUSED":esc?"ESCAPED.":"DRONED.";const uint32_t c=ovKind==OV_PAUSE?HEX(0xffd400):esc?HEX(0x7dff8a):HEX(0xff5a3c);
+    y+=14*m;const double big=clampd(CW/m*0.07,32,46)*m,lh=big*1.7,ls=3*m;const char*t=ovKind==OV_PAUSE?"PAUSED":"DRONED.";const uint32_t c=ovKind==OV_PAUSE?HEX(0xffd400):HEX(0xff5a3c);
     if(draw){const double tw=textW(t,big,ls),x=cx-tw/2+ls/2,base=by+y+lh/2+big*0.32;drawText(t,x+3*m,base+3*m,HEX(0x000000),big,ls);drawText(t,x,base,c,big,ls);}
     y+=lh;
     if(ovKind==OV_DEAD){const double fs=16*m,lh2=fs*1.7;char t1[16];fmtTime(t1,sizeof t1,gameT);
       snprintf(b,sizeof b,"Survived *%s* \xc2\xb7 Checkpoints *%d* \xc2\xb7 Drones downed *%d*",t1,cps,kills);y+=richText(b,cx,by+y,fs,lh2,innerW,HEX(0xf2efe4),HEX(0xffd400),draw);
       snprintf(b,sizeof b,"Score *%d* \xc2\xb7 Best *%d*",(int)floor(score),best);y+=richText(b,cx,by+y,fs,lh2,innerW,HEX(0xf2efe4),HEX(0xffd400),draw);
-      b[0]=0;
-      if(ES.res==ER_ESCAPED)snprintf(b,sizeof b,"Off Volcano Island with *%d/%d* rescued and *%.1fs* to spare \xc2\xb7 +%d",ES.saved,VO_N,ES.left,ES.bonus);
-      else if(ES.res==ER_BOOM)snprintf(b,sizeof b,"The volcano blew with *%d/%d* rescued \xc2\xb7 +%d",ES.saved,VO_N,ES.bonus);
-      else if(ES.res==ER_WRECK)snprintf(b,sizeof b,"Wrecked on Volcano Island with *%d/%d* rescued \xc2\xb7 +%d",ES.saved,VO_N,ES.bonus);
-      if(b[0])y+=richText(b,cx,by+y,fs,lh2,innerW,ES.res==ER_ESCAPED?HEX(0x7dff8a):HEX(0xff9a1f),HEX(0xffd400),draw);}
+}
     y+=8*m;
   }
   /* renderer row */
@@ -5439,8 +6189,8 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case 'r':if(gstate==GS_PLAY){if(peace){if(!rep)peaceEat();}else startReload();}break;
     case ' ':if(!rep)PL.jumpBuf=0.18;break;
     case XK_Return:case XK_KP_Enter:if(gstate!=GS_PLAY&&ovVisible)goAction();break;
-    case 'p':if(!rep&&gstate==GS_PLAY)togglePeace();else if(gstate==GS_ESCAPE)ceSkip();break;
-    case XK_Escape:if(gstate==GS_PLAY)pauseGame();else if(gstate==GS_ESCAPE)ceSkip();break;
+    case 'p':if(!rep&&gstate==GS_PLAY)togglePeace();break;
+    case XK_Escape:if(gstate==GS_PLAY)pauseGame();break;
     case XK_F11:if(!rep)toggleFullscreen();break;
   }
 }
@@ -5542,13 +6292,12 @@ static void saveBest(void){for(int alt=0;alt<2;alt++){char p[512];bestPath(p,siz
 
 static void update(double dt){
   if(gstate==GS_PAUSE)return;
-  if(gstate==GS_ESCAPE){updateEscape(dt);int j=0;for(int i=0;i<nToasts;i++){toasts[i].t-=dt;if(toasts[i].t>0)toasts[j++]=toasts[i];}nToasts=j;return;}
   if(gstate==GS_PLAY){
-    gameT+=dt;updateConceal();updatePlayer(dt);weapon(dt);if(peace)updatePeace(dt);else director(dt);
+    gameT+=dt;if(!inCh)updateConceal();updatePlayer(dt);weapon(dt);if(inCh)chUpdate(dt);else if(peace){updatePeace(dt);sgUpdate(dt);}else director(dt);
     if(PL.alive&&!peace)score+=dt*wave;
     if(PL.alive&&PL.hp<30){hbT-=dt;if(hbT<=0){hbT=0.85;sndTone(0,0.12,OSC_SINE,60,45,0.2,0,0);sndTone(0.18,0.12,OSC_SINE,55,40,0.14,0,0);}}
     ambT-=dt;if(ambT<=0&&!peace){ambT=rnd(5,13);sndExplosion(rnd(300,900),rnd(-1,1),rnd(0.8,1.6));}
-  }else if(gstate==GS_DEAD){PL.deathT+=dt;if(PL.deathT>1.2)releaseMouse();if(PL.deathT>2.2&&!deadShown){deadShown=1;startEscape();}}
+  }else if(gstate==GS_DEAD){PL.deathT+=dt;if(PL.deathT>2.2&&!deadShown)droneToPeace();}
   else if(gstate==GS_MENU){menuT+=dt;menuDemo(dt);}
   updateDrones(dt);updateMunis(dt);updateParts(dt);updateObjective(dt);
   shake=maxd(0,shake-dt*2.2);flashT=maxd(0,flashT-dt*2.5);PL.hurt=maxd(0,PL.hurt-dt*0.9);PL.hitT=maxd(0,PL.hitT-dt);PL.landDip=maxd(0,PL.landDip-dt*1.5);
