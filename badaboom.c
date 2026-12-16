@@ -560,6 +560,8 @@ static Static*statics=NULL;static int nStatics=0,capStatics=0;
 static Static*PSTv=NULL;static int nPST=0,capPST=0;   /* PEACE mode: dachas and gardens */
 static int peace=0,pSit=0,pRide=-1;   /* pRide: the mammoth you're on */
 static int inCh=0;   /* in the Chambord world (through the slipgate, PEACE only) */
+static int chWorld=0; /* which slipgate world inCh means: 0 Chambord, 1 the Tallwood */
+static double trTerr(double x,double z);static void trUpdate(double dt);static void trRender(void);static void trHUD(double c0,double y0,double cw,double span);static void trUse(void);static int trHold(void);
 static double chGround(double x,double z,double feet);static double chPush(double x,double z,double feet,double*ox,double*oz);
 static int bBuild=0;static double beachH(double x,double z);   /* the beach south of the map (PEACE) */
 typedef struct{double x,z,r,y0,y1;}Canopy;
@@ -1047,7 +1049,7 @@ static void togglePeace(void);
 static void updatePeace(double dt);
 static void drawPeace(void);
 static void peaceReset(void);
-static void sgDraw(void);static void chUse(void);
+static void sgDraw(void);static void chUse(void);static void tgDraw(void);
 static void rideUpdate(double dt);
 static int bRace,nSki; /* jet ski race state (beach section) */
 static int pTgtB=-1;static int beachTarget(double best);static void beachUse(int k);static void beachUpdate(double dt);static void drawBeach(void);
@@ -1141,6 +1143,7 @@ static void updateConceal(void){
 static void updatePlayer(double dt){
   if(!PL.alive)return;
   if(pRide>=0){rideUpdate(dt);return;}
+  if(trHold())return;   /* on a vine, a zip line or the slide, or at a synth rack */
   if(peace&&bRace&&nSki){PL.vx=PL.vz=PL.vy=0;PL.jumpBuf=0;return;} /* on a jet ski: raceUpdate drives you */
   if(pSit){if(K[KC_W]||K[KC_A]||K[KC_S]||K[KC_D]||K[KC_UP]||K[KC_DOWN]||PL.jumpBuf>0){pSit=0;PL.crouch=0;PL.jumpBuf=0;}
     else{PL.vx=PL.vz=0;PL.ch+=(1-PL.ch)*mind(1,dt*10);PL.bobAmt=0;return;}}
@@ -1442,6 +1445,94 @@ static struct{
 }AU;
 static struct pw_thread_loop*pwLoop=NULL;static struct pw_stream*pwStream=NULL;
 
+/* ---- modular synth racks (the Tallwood): every area of that world has its own patch making its sound,
+ *  and the player can turn its knobs. A patch: a 16-step sequencer -> two oscillators -> a state-variable
+ *  filter swept by an envelope -> a VCA -> a ping-pong echo, plus a drone, a wood-knock percussion voice and
+ *  an LFO the player can patch to the filter, the pitch, the pan, the volume or the echo time. The game
+ *  thread writes the knobs (p[]) and the area gain (gainT) under AU.mu; the audio thread does the rest. ---- */
+enum{MP_VOL,MP_TEMPO,MP_ROOT,MP_SCALE,MP_WAVE,MP_OCT,MP_DENS,MP_CUT,MP_RES,MP_DEC,MP_LRATE,MP_LDEPTH,MP_LDEST,MP_ECHO,MP_FB,MP_DRONE,MP_KNOCK,MP_N};
+enum{MW_SINE,MW_TRI,MW_SAW,MW_SQR,MW_BELL,MW_N};
+enum{ML_CUT,ML_PITCH,ML_PAN,ML_AMP,ML_ECHO,ML_N};
+#define MS_MAX 10
+#define MS_DL 48000   /* up to a second of echo */
+#define MS_NSC 7
+static const int8_t MSC[MS_NSC][8]={{0,2,4,7,9},{0,3,5,7,10},{0,2,3,5,7,9,10},{0,2,4,6,7,9,11},{0,2,4,6,8,10},{0,1,5,7,10},{0,2,3,7,8}};
+static const int MSCN[MS_NSC]={5,5,7,7,6,5,5};
+static const char*const MSCNAME[MS_NSC]={"MAJOR PENTATONIC","MINOR PENTATONIC","DORIAN","LYDIAN","WHOLE TONE","IN SEN","HIRAJOSHI"};
+static const char*const MWNAME[MW_N]={"SINE","TRIANGLE","SAW","SQUARE","FM BELL"};
+static const char*const MLNAME[ML_N]={"FILTER","PITCH","PAN","VOLUME","ECHO TIME"};
+typedef struct{
+  float p[MP_N];                      /* the knobs, 0..1 */
+  double gain,gainT;                  /* how much of this area you hear: the game sets gainT, the audio glides to it */
+  double stepPh,o1,o2,od,ol,env,kenv,kph,kf,lp,bp,klp,kbp,freq,dt,fcut,dly;
+  int step;int8_t deg[16];float prob[16],kprob[16];
+  int dw;NRng nr;
+  float scope[256];int sw,sdec;       /* the last few milliseconds, for the rack's screen */
+  volatile int shown;                 /* the step the LEDs show */
+}MSyn;
+static MSyn MS[MS_MAX];static int nMS=0;
+static float msDL[MS_MAX][2][MS_DL];
+static int msNote(const MSyn*m,int deg){const int sc=clampi((int)(m->p[MP_SCALE]*MS_NSC),0,MS_NSC-1),n=MSCN[sc];const int o=deg/n;
+  return 45+(int)(m->p[MP_ROOT]*11.99)+12*((int)(m->p[MP_OCT]*3.99)-1)+MSC[sc][deg%n]+12*o;}
+/* a new melody: a random walk over the scale, with the chance each step plays and each knock lands */
+static void msMutate(MSyn*m,uint32_t seed){
+  uint32_t s=seed*2654435761u+12345u;
+  #define MR() (s^=s<<13,s^=s>>17,s^=s<<5,(double)s/4294967296.0)
+  int d=4+(int)(MR()*4);
+  for(int i=0;i<16;i++){d+=(int)(MR()*5)-2;if(MR()<0.15)d+=MR()<0.5?4:-4;d=clampi(d,0,13);m->deg[i]=(int8_t)d;
+    m->prob[i]=(float)(i%4==0?MR()*0.45:MR());m->kprob[i]=(float)(i%4==0?MR()*0.2:i%2==0?0.25+MR()*0.5:0.5+MR()*0.5);}
+  #undef MR
+}
+static void msInit(MSyn*m,const float*preset,uint32_t seed){
+  memset(m,0,sizeof*m);memcpy(m->p,preset,sizeof m->p);m->nr.s=seed*747796405u+1u;m->freq=220;m->fcut=800;
+  msMutate(m,seed);
+}
+static double msOsc(int w,double ph,double dt,double env){
+  switch(w){
+  case MW_SINE:return sin(TAU*ph);
+  case MW_TRI:return 1-4*fabs(ph-0.5);
+  case MW_SAW:return 2*ph-1-polyblep(ph,dt);
+  case MW_SQR:{double v=ph<0.5?1:-1;v+=polyblep(ph,dt);double p2=ph+0.5;if(p2>=1)p2-=1;return v-polyblep(p2,dt);}
+  default:return sin(TAU*ph+2.4*env*sin(TAU*ph*3.5));   /* FM bell: the brightness falls with the envelope */
+  }
+}
+static void msRun1(MSyn*m,double*L,double*R){
+  m->gain+=(m->gainT-m->gain)*0.00004;
+  if(m->gain<1e-5&&m->gainT<1e-5){m->gain=0;return;}
+  const float*p=m->p;const double bpm=50+130*p[MP_TEMPO],spb=SR*60.0/(bpm*4);
+  m->stepPh+=1.0/spb;
+  if(m->stepPh>=1){m->stepPh-=1;m->step=(m->step+1)&15;const int s=m->step;m->shown=s;
+    if(m->prob[s]<p[MP_DENS]){m->freq=440*pow(2,(msNote(m,m->deg[s])-69)/12.0);m->env=1;}
+    if(m->kprob[s]<p[MP_KNOCK]*0.9){m->kenv=1;m->kph=0;m->kf=s%4==0?140:s%2==0?420+60*(s&4):900+90*(s&6);}}
+  const double lfo=sin(TAU*m->ol)*p[MP_LDEPTH];m->ol+=(0.04+8*p[MP_LRATE]*p[MP_LRATE])/SR;if(m->ol>=1)m->ol-=1;
+  const int dst=clampi((int)(p[MP_LDEST]*ML_N),0,ML_N-1),w=clampi((int)(p[MP_WAVE]*MW_N),0,MW_N-1);
+  /* oscillators: the second a hair sharp, an octave up for the bell */
+  const double f=m->freq*(dst==ML_PITCH?pow(2,lfo*0.25):1),d1=f/SR,d2=f*(w==MW_BELL?2.0:1.006)/SR;
+  double s=msOsc(w,m->o1,d1,m->env)+0.55*msOsc(w,m->o2,d2,m->env);m->o1+=d1;if(m->o1>=1)m->o1-=1;m->o2+=d2;if(m->o2>=1)m->o2-=1;
+  /* filter: cutoff from the knob, opened by the envelope, swept by the LFO when patched there */
+  double fc=60*pow(120,p[MP_CUT])*(1+3*m->env*m->env);if(dst==ML_CUT)fc*=pow(4,lfo);fc=clampd(fc,30,7000);
+  m->fcut+=(fc-m->fcut)*0.01;const double F=2*sin(M_PI*m->fcut/SR),Q=2.0-1.9*p[MP_RES];
+  m->lp+=F*m->bp;const double hp=s-m->lp-Q*m->bp;m->bp+=F*hp;s=m->lp;
+  m->env*=1-1.0/(SR*(0.03+2.2*p[MP_DEC]*p[MP_DEC]));
+  double v=s*m->env*0.22;if(dst==ML_AMP)v*=1-0.5*(lfo+fabs(p[MP_LDEPTH]));
+  /* knock: a resonant noise tick and a falling sine, like a mallet on a hollow branch */
+  if(m->kenv>1e-4){const double kd=m->kf/SR;m->kph+=kd*(0.6+m->kenv);if(m->kph>=1)m->kph-=1;
+    const double KF=2*sin(M_PI*clampd(m->kf*2.2,40,6000)/SR);m->klp+=KF*m->kbp;const double kh=nrand(&m->nr)*0.6-m->klp-0.12*m->kbp;m->kbp+=KF*kh;
+    v+=(sin(TAU*m->kph)*0.5+m->kbp*0.35)*m->kenv*0.3;m->kenv*=1-1.0/(SR*(m->kf<200?0.12:0.05));}
+  /* drone: root and fifth an octave down, breathing slowly */
+  if(p[MP_DRONE]>0.01){const double rf=440*pow(2,(msNote(m,0)-12-69)/12.0);m->od+=rf/SR;if(m->od>=1)m->od-=1;
+    v+=(sin(TAU*m->od)+0.5*sin(TAU*m->od*1.5)+0.25*sin(TAU*m->od*2))*p[MP_DRONE]*0.05*(0.75+0.25*sin(TAU*m->ol*0.5+1));}
+  /* pan, then a ping-pong echo three steps long */
+  const double pan=dst==ML_PAN?clampd(lfo,-1,1)*0.8:0,pl=cos((pan+1)*0.25*M_PI),pr=sin((pan+1)*0.25*M_PI);
+  double dlt=3*spb;if(dst==ML_ECHO)dlt*=1+0.25*lfo;dlt=clampd(dlt,200,MS_DL-2);m->dly+=(dlt-m->dly)*0.0002;if(m->dly<100)m->dly=dlt;
+  float*b0=msDL[m-MS][0],*b1=msDL[m-MS][1];double rp=m->dw-m->dly;if(rp<0)rp+=MS_DL;const int i0=(int)rp,i1=(i0+1)%MS_DL;const double fr=rp-i0;
+  const double eL=b0[i0]+(b0[i1]-b0[i0])*fr,eR=b1[i0]+(b1[i1]-b1[i0])*fr,fb=p[MP_FB]*0.85;
+  b0[m->dw]=(float)(v+eR*fb);b1[m->dw]=(float)(eL*fb);m->dw=(m->dw+1)%MS_DL;
+  const double mx=p[MP_ECHO],g=m->gain*p[MP_VOL]*1.15,oL=(v*pl+eL*mx)*g,oR=(v*pr+eR*mx)*g;
+  *L+=oL;*R+=oR;
+  if(++m->sdec>=4){m->sdec=0;m->scope[m->sw]=(float)((oL+oR)*2.5);m->sw=(m->sw+1)&255;}
+}
+static void msRunAll(double*L,double*R){for(int i=0;i<nMS;i++)msRun1(&MS[i],L,R);}
 static double compCurve(double x){const double T=-24,Kn=30,R=12;const double d=x-T;
   if(2*d<-Kn)return x;
   if(2*fabs(d)<=Kn){const double e=d+Kn/2;return x+(1/R-1)*e*e/(2*Kn);}return T+d/R;}
@@ -1473,6 +1564,7 @@ static void synthRender(float*out,int n){
       double s=oscRun(OSC_SAW,v->ph1,d1)+oscRun(OSC_SAW,v->ph2,d2);v->ph1+=d1;if(v->ph1>=1)v->ph1-=1;v->ph2+=d2;if(v->ph2>=1)v->ph2-=1;
       s=bqRun(&v->bq,s)*v->g;L+=s*v->pl;R+=s*v->pr;
     }
+    msRunAll(&L,&R);   /* the Tallwood's synth racks */
     { /* ambient wind: looped noise -> bandpass 380 Hz -> gain 0.045 */
       const double w=bqRun(&AU.wind,nrand(&AU.wrng))*0.045;L+=w;R+=w;}
     L*=AU.outGain;R*=AU.outGain;
@@ -2036,13 +2128,13 @@ static int rtStaticsBuilt=-1;
  *  hollows get an occlusion term, and the polished ones (parquet, marble, gilt, wet stone) get a mirror ray traced
  *  through the scene off the bumped normal. Sun visibility is traced and accumulated per pixel on its own, so the
  *  denoiser never smears the relief. */
-enum{KM_NONE,KM_TUF,KM_SLATE,KM_INLAY,KM_PARQ,KM_TILE,KM_COFFER,KM_CARVE,KM_GILT,KM_COBBLE,KM_MARBLE,KM_GRAVEL,KM_LAWN,KM_WSTONE,KM_WEAVE,KM_COUNT};
+enum{KM_NONE,KM_TUF,KM_SLATE,KM_INLAY,KM_PARQ,KM_TILE,KM_COFFER,KM_CARVE,KM_GILT,KM_COBBLE,KM_MARBLE,KM_GRAVEL,KM_LAWN,KM_WSTONE,KM_WEAVE,KM_BARK,KM_COUNT};
 /* per material: gloss, metal, relief march step (m), occlusion per metre of hollow */
-static const float KMG[KM_COUNT]={0,0,0.10f,0.03f,0.30f,0.12f,0,0,0.9f,0,0.55f,0,0,0.16f,0};
-static const float KMM[KM_COUNT]={0,0,0,0,0,0,0,0,1,0,0,0,0,0,0};
-static const float KMS[KM_COUNT]={0,0.012f,0.008f,0.008f,0.003f,0.005f,0.06f,0.014f,0.002f,0.014f,0.002f,0.004f,0.012f,0.012f,0.002f};
-static const float KMF[KM_COUNT]={0,0.08f,0.05f,0.12f,0.03f,0.04f,0.15f,0.06f,0.03f,0.1f,0.04f,0.03f,0.05f,0.08f,0.02f};
-static const float KMA[KM_COUNT]={0,11,26,16,40,30,2.4f,8,0,8,30,40,9,11,60};
+static const float KMG[KM_COUNT]={0,0,0.10f,0.03f,0.30f,0.12f,0,0,0.9f,0,0.55f,0,0,0.16f,0,0};
+static const float KMM[KM_COUNT]={0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0};
+static const float KMS[KM_COUNT]={0,0.012f,0.008f,0.008f,0.003f,0.005f,0.06f,0.014f,0.002f,0.014f,0.002f,0.004f,0.012f,0.012f,0.002f,0.02f};
+static const float KMF[KM_COUNT]={0,0.08f,0.05f,0.12f,0.03f,0.04f,0.15f,0.06f,0.03f,0.1f,0.04f,0.03f,0.05f,0.08f,0.02f,0.16f};
+static const float KMA[KM_COUNT]={0,11,26,16,40,30,2.4f,8,0,8,30,40,9,11,60,5};
 static float*rtDn=NULL,*rtDa=NULL,*rtDc=NULL,*rtDm=NULL,*rtSv=NULL,*rtSvp=NULL,*rtSpec=NULL,*rtRf=NULL;  /* rtSpec: sun glint, rtRf: traced mirror (-1: take the neighbours') */
 static inline double kss(double a,double b,double x){double t=(x-a)/(b-a);t=t<0?0:t>1?1:t;return t*t*(3-2*t);}
 /* features smaller than about two pixels fade out instead of shimmering */
@@ -2121,6 +2213,10 @@ static KS kSample(int m,double u,double v,double fp,int ho){ /* ho: height only,
     if(!ho)kTint(&s,1+0.32*(hash2((int)floor(u/0.035),(int)floor(v/0.035),993)-0.5)*f,0.04*(vnoise(u*3,v*3,994,0)-0.5));}break;
   case KM_LAWN:{const double f=kfade(0.05,fp);s.h=(0.02*(vnoise(u*9,v*9,1001,0)-1)+0.012*(vnoise(u*31,v*27,1002,0)-0.5))*f;
     if(!ho)kTint(&s,1+0.3*(vnoise(u*1.7,v*1.7,1003,0)-0.5)+0.22*(vnoise(u*24,v*24,1004,0)-0.5)*f,0.1*(vnoise(u*0.6,v*0.6,1005,0)-0.5));}break;
+  case KM_BARK:{ /* giant-tree bark (the Tallwood): deep wandering furrows between corky plates */
+    const double f=kfade(0.08,fp),w=u*1.7+1.3*(vnoise(u*0.6,v*0.12,1021,0)-0.5),ridge=fabs(sin(w*M_PI)),pl=vnoise(u*2.5,v*0.7,1022,0);
+    s.h=(-0.07*(1-pow(ridge,0.5))+0.018*(pl-0.5)+0.006*(vnoise(u*9,v*4,1023,0)-0.5))*f;
+    if(!ho){kTint(&s,0.92+0.22*(pl-0.5)+0.1*ridge*f,0.04);kMix(&s,0.5,0.4,0.34,(1-ridge)*(1-ridge)*f*0.8);}}break;
   case KM_WEAVE:{ /* tapestry: millefleur ground of tiny flowers, wool weave */
     const double f=kfade(0.02,fp),cs=0.22,fu=u/cs,fv=v/cs;const int cu=(int)floor(fu),cv=(int)floor(fv);
     const double du=(fu-cu-0.5-0.3*(hash2(cu,cv,1011)-0.5))*cs,dv=(fv-cv-0.5-0.3*(hash2(cu,cv,1012)-0.5))*cs,fl=kss(0.045,0.03,hyp2(du,dv))*kfade(0.08,fp);
@@ -4401,7 +4497,7 @@ static void drawPeace(void){
   for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<70)drawGardener(&gard[i]);
   setWire(255,240,200);for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<50)drawHen(&hens[i]);
   drawBeach();
-  sgDraw();
+  sgDraw();tgDraw();
 }
 
 /* =====================================================================
@@ -4471,7 +4567,7 @@ static double kTerr(double x,double z){
   return h;
 }
 static double chGround(double x,double z,double feet){
-  double g=kTerr(x,z);const IList*l=kNear(x,z);
+  double g=chWorld?trTerr(x,z):kTerr(x,z);const IList*l=kNear(x,z);
   for(int i=0;i<l->n;i++){const KCol*k=&kcol[l->v[i]];if(k->y1<=g||feet<k->y1-STEP)continue;if(kIn(k,x,z,0))g=k->y1;}
   return g;
 }
@@ -5190,6 +5286,7 @@ static void sgUpdate(double dt){
   else chPrevDH=d;
 }
 static void chUse(void){
+  if(chWorld){trUse();return;}
   /* armour, books, chess, fountain, salamanders, bunnies, the gate */
   int bi=-1;double bd=2.8;for(int i=0;i<nKarm;i++){const KArm*a=&karm[i];if(fabs(a->y-PL.y)>2)continue;const double d=hyp2(a->x-PL.x,a->z-PL.z);if(d<bd){bd=d;bi=i;}}
   if(bi>=0){KArm*a=&karm[bi];a->bow=0.9;a->line=(a->line+1+(int)(frand()*3))%NKL;snprintf(chSay,sizeof chSay,"%s",KLINES[a->line]);chSayT=4.5;chSayI=bi;
@@ -5206,6 +5303,7 @@ static void chUse(void){
     snprintf(chSay,sizeof chSay,"\"Nutrisco et extinguo.\" The salamander winks.");chSayT=3;chSayI=-2;sndNoise(0,0.4,FT_LP,600,0.7,0.1,0,0);return;}}
 }
 static void chUpdate(double dt){
+  if(chWorld){trUpdate(dt);return;}
   chT+=dt;chGateCD-=dt;chFlash=maxd(0,chFlash-dt*1.5);chSayT=maxd(0,chSayT-dt);
   /* the gate home */
   {const double d=PL.z-KGZ;if(chGateCD<=0&&chPrevD*d<=0&&fabs(PL.x)<1.4&&PL.y<2.6){chLeave();return;}chPrevD=d;}
@@ -5266,6 +5364,7 @@ static void kWaterRect(double x0,double z0,double x1,double z1,double cs,double 
     kWaterTri(x,h00,z,xa,h10,z,xa,h11,za,dep);kWaterTri(x,h00,z,xa,h11,za,x,h01,za,dep);}
 }
 static void chRender(void){
+  if(chWorld){trRender();return;}
   if(MODE==3){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
   triCount=0;
   if(LUSHY)lushInit();
@@ -5304,16 +5403,1042 @@ static void sgDraw(void){
     cMat(TX_FLAT,190*f,150*f,255*f,1,2,1);kDot(sgX+sin(a)*r,y,sgZ+cos(a)*r,0.06);}
 }
 
+/* =====================================================================
+ *  THE TALLWOOD (C only). In PEACE a second slipgate, ringed in green
+ *  stone, hums behind another dacha. Through it is a forest of giant
+ *  trees 300 m tall. Treehouses stand on platforms ringed round their
+ *  trunks, joined by rope bridges, a hollow-log tunnel, elevators on
+ *  ropes, swinging vines, zip lines, a spiral slide and root stairs.
+ *  Strange, happy creatures live up there and go about their business:
+ *  each makes something, carries it across the network to trade with a
+ *  neighbour and brings the swap home. Every area (each tree and the
+ *  forest floor) has its own modular synth making its sound; walk up to
+ *  its rack and press F to turn the knobs.
+ *  It reuses the Chambord machinery (colliders, statics, the BVH, the
+ *  water and the gate): inCh stays 1, chWorld says which world, and
+ *  trSwap() swaps the live lists with a stash on the way in and out.
+ * ===================================================================== */
+#define TRN 8
+#define TNL 6
+#define TGZ (-70.0)   /* the slipgate home, on the forest floor south of the Grandmother Tree */
+#define TPX (-20.0)   /* the Mirror Pond */
+#define TPZ 95.0
+#define TPR 24.0
+#define TNS 56        /* root stair steps, 0.25 m each, up to the low ring */
+static const double TLY[TNL]={14,52,96,148,204,262};
+static const char*const TLN[TNL]={"THE LOW RING","THE BRANCH RING","THE MARKET RING","THE CLOUD RING","THE SKY RING","THE CROWN RING"};
+typedef struct{double x,z,r0;const char*n;int lv,style;double bark[3],leaf[3],wood[3],roof[3];}TTree;
+static const TTree TT[TRN]={
+  {0,0,17,"THE GRANDMOTHER TREE",0x3f,0,{150,84,60},{52,124,50},{178,126,80},{186,74,58}},
+  {125,55,13,"THE LANTERN OAK",0x17,1,{112,88,66},{214,148,44},{164,116,72},{132,66,128}},
+  {-128,48,12,"THE MOSSBELL SPRUCE",0x1b,2,{98,88,74},{40,112,104},{150,122,92},{72,132,92}},
+  {70,-112,12,"THE HONEYCOMB ASH",0x0d,3,{142,130,112},{132,172,62},{212,164,74},{232,172,44}},
+  {-88,-104,12,"THE MUSHROOM TOWER",0x07,4,{122,98,92},{124,96,156},{184,154,124},{204,62,62}},
+  {18,168,13,"THE WHISTLING PINE",0x2d,0,{122,82,58},{32,94,62},{170,122,82},{62,92,164}},
+  {-205,-55,11,"THE STARGAZER CEDAR",0x29,1,{132,112,102},{124,154,174},{152,132,122},{44,54,116}},
+  {200,-50,11,"THE BLOSSOM ELM",0x13,2,{102,82,72},{242,164,194},{192,152,122},{232,124,164}},
+};
+enum{TE_BRIDGE,TE_LOG,TE_VINE,TE_ZIP,TE_STAIR,TE_LIFT,TE_SLIDE};
+typedef struct{int a,ka,b,kb,type;}TConn;
+static const TConn TCON[]={
+  {0,1,1,1,TE_BRIDGE},{0,3,2,3,TE_BRIDGE},{0,2,3,2,TE_BRIDGE},{0,1,4,1,TE_BRIDGE},{0,5,5,5,TE_BRIDGE},{1,2,5,2,TE_BRIDGE},
+  {1,4,7,4,TE_BRIDGE},{2,3,6,3,TE_BRIDGE},{2,1,4,1,TE_BRIDGE},{3,0,7,0,TE_BRIDGE},{3,2,4,2,TE_LOG},
+  {0,1,2,1,TE_VINE},{4,2,6,3,TE_VINE},{1,0,7,0,TE_VINE},{5,2,0,2,TE_VINE},{3,3,7,4,TE_VINE},{2,4,6,5,TE_VINE},
+  {0,5,7,1,TE_ZIP},{5,3,1,0,TE_ZIP},{6,3,2,0,TE_ZIP},{1,4,3,0,TE_ZIP}};
+#define TNC ((int)(sizeof TCON/sizeof TCON[0]))
+/* things the creatures make and trade: one per tree, two from the floor */
+#define TNI 10
+static const char*const TIN[TNI]={"acorn bread","lantern jam","moss cushions","honeycomb","puffball soup","whistle flutes","star charts","blossom tea","glow pebbles","pond pearls"};
+static const double TIC[TNI][3]={{0.8,0.55,0.3},{1,0.6,0.15},{0.35,0.7,0.35},{1,0.8,0.2},{0.9,0.85,0.75},{0.6,0.45,0.3},{0.3,0.4,0.9},{1,0.6,0.75},{0.4,1,0.9},{0.95,0.95,1}};
+/* the world's pieces */
+typedef struct{int t,k;double a,x,y,z,yaw;int style,item;}THouse;
+#define TMH 96
+static THouse thouse[TMH];static int nTH=0;
+typedef struct{int c;double a[2],x[2],y[2],z[2],len,sag;int fl;}TSpan;   /* a bridge, vine or zip: ends 0 and 1 */
+static TSpan tspan[TNC];
+typedef struct{int t,ns,stop[TNL+1],fl,w[4],gate[TNL+1];double a,cx,cz,sy[TNL+1],per,ph,y,py;int dock;double left;}TLift;
+static TLift tlift[TRN];
+typedef struct{int side,busy;double sw,swT;}TVineS;
+static TVineS tvine[TNC];
+static double tStairA[TRN];      /* angle of the top step of each root stair */
+static double tSlA,tSlR;         /* the spiral slide round the Mushroom Tower, from the branch ring */
+#define TSLT 1.625               /* turns */
+typedef struct{double x,y,z,r,g,b,s;}TLamp;
+static TLamp*tlamp=NULL;static int nTL=0,capTL=0;
+typedef struct{double x,y,z,yaw;int area;}TRack;
+static TRack track[TRN+1];
+static int trBuilt=0,trMade=0;
+static double trT=0;
+/* the stash: whichever of Chambord and the Tallwood is not live */
+static struct{KCol*col;int n,cap;IList grid[KGN*KGN];Static*st;int nst,capst;BVH bv;}trStash;
+static void trSwap(void){
+  {KCol*c=kcol;kcol=trStash.col;trStash.col=c;int t=nKcol;nKcol=trStash.n;trStash.n=t;t=capKcol;capKcol=trStash.cap;trStash.cap=t;}
+  for(int i=0;i<KGN*KGN;i++){const IList l=kgrid[i];kgrid[i]=trStash.grid[i];trStash.grid[i]=l;}
+  {Static*s=KSTv;KSTv=trStash.st;trStash.st=s;int t=nKST;nKST=trStash.nst;trStash.nst=t;t=capKST;capKST=trStash.capst;trStash.capst=t;}
+  {const BVH b=bvK;bvK=trStash.bv;trStash.bv=b;}
+}
+static double trR(int t,double y){const double u=clampd(y/300,0,1);return TT[t].r0*(1-0.6*pow(u,0.8))*(1+0.12*exp(-maxd(y,0)/4));}
+static double trRo(int t,int k){return trR(t,TLY[k])+9;}
+static void trAt(int t,double r,double a,double*x,double*z){*x=TT[t].x+sin(a)*r;*z=TT[t].z+cos(a)*r;}
+static double trAng(int t,double x,double z){return atan2(x-TT[t].x,z-TT[t].z);}
+static double trRsi(int t){return TT[t].r0*1.12+0.4;}
+static double trRc(int t){return trRo(t,0)+1.9;}
+static double trTerr(double x,double z){
+  double h=1.4*(vnoise(x/38+3,z/38+7,4401,0)-0.5)+0.6*(vnoise(x/13,z/13,4402,0)-0.5);
+  for(int t=0;t<TRN;t++){const double d=hyp2(x-TT[t].x,z-TT[t].z),R=trRc(t)+6;if(d<R+16)h*=kss(R,R+16,d);}
+  {const double d=hyp2(x,z-TGZ);if(d<22)h*=kss(10,22,d);}
+  {const double d=hyp2(x-TPX,(z-TPZ)*1.3);h-=2.6*kss(TPR+8,TPR-6,d);}
+  const double r=hyp2(x,z);if(r>240)h+=5*kss(240,300,r)*(0.5+vnoise(x/30,z/30,4403,0));
+  return h;
+}
+/* ---- building helpers ---- */
+static Col3 tcol(int tex,const double*c,double k){return kc(tex,c[0]*k,c[1]*k,c[2]*k);}
+static void tSec(int t,double r0,double r1,double a0,double a1,double y0,double y1){
+  kAddCol((KCol){.k=3,.x=(float)TT[t].x,.z=(float)TT[t].z,.hx=(float)r0,.hz=(float)r1,.c=(float)a0,.s=(float)a1,.y0=(float)y0,.y1=(float)y1});}
+static int tBoxC(double cx,double cz,double hx,double hz,double yaw,double y0,double y1){
+  kAddCol((KCol){.k=1,.x=(float)cx,.z=(float)cz,.hx=(float)hx,.hz=(float)hz,.c=(float)cos(yaw),.s=(float)sin(yaw),.y0=(float)y0,.y1=(float)y1});return nKcol-1;}
+/* a square prism from a to b, w0 wide at a and w1 at b */
+static void tBeam(MB*mb,V3 a,V3 b,double w0,double w1,int tex,Col3 col,int mat){
+  double d[3]={b.v[0]-a.v[0],b.v[1]-a.v[1],b.v[2]-a.v[2]};const double l=hyp3(d[0],d[1],d[2]);if(l<1e-6)return;for(int k=0;k<3;k++)d[k]/=l;
+  double u[3]={0,1,0};if(fabs(d[1])>0.9){u[0]=1;u[1]=0;}
+  double s1[3]={d[1]*u[2]-d[2]*u[1],d[2]*u[0]-d[0]*u[2],d[0]*u[1]-d[1]*u[0]};const double sl=hyp3(s1[0],s1[1],s1[2]);for(int k=0;k<3;k++)s1[k]/=sl;
+  const double s2[3]={s1[1]*d[2]-s1[2]*d[1],s1[2]*d[0]-s1[0]*d[2],s1[0]*d[1]-s1[1]*d[0]};
+  static const double C[4][2]={{-1,-1},{1,-1},{1,1},{-1,1}};V3 A[4],B[4];
+  for(int i=0;i<4;i++){A[i]=V(a.v[0]+(s1[0]*C[i][0]+s2[0]*C[i][1])*w0/2,a.v[1]+(s1[1]*C[i][0]+s2[1]*C[i][1])*w0/2,a.v[2]+(s1[2]*C[i][0]+s2[2]*C[i][1])*w0/2);
+    B[i]=V(b.v[0]+(s1[0]*C[i][0]+s2[0]*C[i][1])*w1/2,b.v[1]+(s1[1]*C[i][0]+s2[1]*C[i][1])*w1/2,b.v[2]+(s1[2]*C[i][0]+s2[2]*C[i][1])*w1/2);}
+  mbMat=mat;
+  for(int i=0;i<4;i++){const int j=(i+1)&3;const double nx=s1[0]*(C[i][0]+C[j][0])+s2[0]*(C[i][1]+C[j][1]),ny=s1[1]*(C[i][0]+C[j][0])+s2[1]*(C[i][1]+C[j][1]),nz=s1[2]*(C[i][0]+C[j][0])+s2[2]*(C[i][1]+C[j][1]);
+    mbQuadN(mb,A[i],A[j],B[j],B[i],tex,col,V(nx,ny,nz),0);}
+  mbQuadN(mb,B[0],B[1],B[2],B[3],tex,col,V(d[0],d[1],d[2]),0);
+  mbMat=0;
+}
+/* a lumpy ellipsoid: leaf clumps, mushroom caps, domes (lower half skipped when half) */
+static void tBlob(MB*mb,double cx,double cy,double cz,double rx,double ry,double rz,int lon,int lat,double bump,int seed,int tex,Col3 col,int mat,int half){
+  #define BP(i,j) blobP[(j)*(lon+1)+(i)]
+  V3 blobP[(24+1)*(14+1)];if(lon>24)lon=24;if(lat>14)lat=14;
+  for(int j=0;j<=lat;j++)for(int i=0;i<=lon;i++){const double th=(half?0.5:1.0)*M_PI*j/lat,ph=TAU*(i%lon)/lon;const double k=1+bump*(hash2(i%lon,j,seed)-0.5)*(j>0&&j<lat);
+    BP(i,j)=V(cx+sin(th)*sin(ph)*rx*k,cy+cos(th)*ry*k,cz+sin(th)*cos(ph)*rz*k);}
+  mbMat=mat;
+  for(int j=0;j<lat;j++)for(int i=0;i<lon;i++){V3 a=BP(i,j),b=BP(i+1,j),c=BP(i+1,j+1),d=BP(i,j+1);const V3 n=V((a.v[0]+c.v[0])/2-cx,(a.v[1]+c.v[1])/2-cy,(a.v[2]+c.v[2])/2-cz);
+    const double sh=0.86+0.28*hash2(i,j,seed+1);const Col3 cc=CL(col.r*sh,col.g*sh,col.b*sh);
+    if(j==0)mbTri(mb,a,c,d,tex,cc,7,0,&n,NULL);else mbQuadN(mb,a,b,c,d,tex,cc,n,0);}
+  if(half){V3 n=V(0,-1,0);for(int i=0;i<lon;i++)mbTri(mb,V(cx,cy,cz),BP(i,lat),BP(i+1,lat),tex,col,7,0,&n,NULL);}
+  mbMat=0;
+  #undef BP
+}
+static void tLamp(double x,double y,double z,double r,double g,double b,double s){
+  if(nTL==capTL){capTL=capTL?capTL*2:512;tlamp=realloc(tlamp,sizeof(TLamp)*capTL);}tlamp[nTL++]=(TLamp){x,y,z,r,g,b,s};}
+/* ---- reservations: which angles of each ring are taken ---- */
+#define TRES 48
+static double tres[TRN][TNL+1][TRES][2];static int ntres[TRN][TNL+1];  /* level TNL = the forest floor round the tree */
+static void tReserve(int t,int k,double a,double hw){if(ntres[t][k]<TRES){tres[t][k][ntres[t][k]][0]=a;tres[t][k][ntres[t][k]][1]=hw;ntres[t][k]++;}}
+static double tClear(int t,int k,double a,double hw){double m=1e9;for(int i=0;i<ntres[t][k];i++)m=mind(m,fabs(wrapA(a-tres[t][k][i][0]))-tres[t][k][i][1]-hw);return m;}
+/* the free angle with the most room, near pref if it has room there */
+static double tFree(int t,int k,double hw,double pref){double best=pref,bc=-1e9;
+  for(int i=0;i<180;i++){const double a=pref+i*TAU/180,c=tClear(t,k,a,hw)-0.02*fabs(wrapA(a-pref));if(c>bc){bc=c;best=a;}}return wrapA(best);}
+static int tmini(int a,int b){return a<b?a:b;}
+static int tHas(int t,int k){return (TT[t].lv>>k)&1;}
+/* ---- the trees ---- */
+static void tTrunk(int t){
+  const TTree*T=&TT[t];const int S=28;
+  for(int part=0;part<5;part++){MB mb;mbInit(&mb,32);
+    for(int j=part*10;j<part*10+10;j++){const double y0=j*6.0,y1=y0+6;
+      for(int i=0;i<S;i++){const double a0=i*TAU/S,a1=(i+1)*TAU/S,am=(a0+a1)/2;
+        #define TRV(ii,jj,a,y) V(T->x+sin(a)*trR(t,y)*(1+0.07*(hash2((ii)%S,jj,t*31+7)-0.5)),y,T->z+cos(a)*trR(t,y)*(1+0.07*(hash2((ii)%S,jj,t*31+7)-0.5)))
+        const double sh=0.85+0.25*hash2(i,j,t*31+8);mbMat=KM_BARK;
+        mbQuadN(&mb,TRV(i,j,a0,y0),TRV(i+1,j,a1,y0),TRV(i+1,j+1,a1,y1),TRV(i,j+1,a0,y1),TX_BARK,tcol(TX_BARK,T->bark,sh),V(sin(am),0.05,cos(am)),0);
+        if(j==49){mbTri(&mb,TRV(i,j+1,a0,y1),TRV(i+1,j+1,a1,y1),V(T->x,y1+22,T->z),TX_BARK,tcol(TX_BARK,T->bark,sh*0.9),7,0,&(V3){{sin(am),0.4,cos(am)}},NULL);}
+        #undef TRV
+      }
+      kCylCol(T->x,T->z,trR(t,y0)*0.985,y0,y1);}
+    mbMat=0;kAdd(&mb);}
+  /* buttress roots, clear of the stair, the lift and the paths */
+  {MB mb;mbInit(&mb,32);for(int i=0;i<9;i++){const double a=i*TAU/9+t;if(tClear(t,TNL,a,0.12)<0)continue;
+      const double r0=T->r0,len=r0*(0.7+0.3*hash2(i,t,4411));double x0,z0,x1,z1;trAt(t,r0*0.9,a,&x0,&z0);trAt(t,r0*0.9+len,a,&x1,&z1);
+      tBeam(&mb,V(x0,6.5,z0),V(x1,-0.2,z1),2.6,0.9,TX_BARK,tcol(TX_BARK,T->bark,0.9),KM_BARK);
+      double cx,cz;trAt(t,r0*0.9+len*0.45,a,&cx,&cz);tBoxC(cx,cz,0.7,len*0.45,a,-1,2.6);}
+    kAdd(&mb);}
+  /* branches and the crown; a branch never crosses a ring */
+  for(int part=0;part<3;part++){MB mb;mbInit(&mb,32);
+    for(int b=part;b<15;b+=3){double hb=120+12*b+8*hash2(b,t,4412);int bad=1;
+      for(int tries=0;tries<6&&bad;tries++){bad=0;for(int k=0;k<TNL;k++)if(tHas(t,k)&&hb>TLY[k]-24&&hb<TLY[k]+5)bad=1;if(bad)hb+=7;}
+      if(bad||hb>290)continue;
+      const double ab=b*2.39996+t*1.3,len=34+30*hash2(b,t,4413),rise=12+16*hash2(b,t,4414),rb=trR(t,hb);
+      double x0,z0,x1,z1,xm,zm;trAt(t,rb*0.6,ab,&x0,&z0);trAt(t,rb+len,ab,&x1,&z1);trAt(t,rb+len*0.55,ab+0.08,&xm,&zm);
+      const Col3 bc=tcol(TX_BARK,T->bark,0.95);
+      tBeam(&mb,V(x0,hb,z0),V(xm,hb+rise*0.4,zm),rb*0.5,rb*0.26,TX_BARK,bc,KM_BARK);tBeam(&mb,V(xm,hb+rise*0.4,zm),V(x1,hb+rise,z1),rb*0.26,1.2,TX_BARK,bc,KM_BARK);
+      const double R=13+9*hash2(b,t,4415);tBlob(&mb,x1,hb+rise+R*0.25,z1,R,R*0.62,R,10,6,0.35,t*100+b,TX_LEAF,tcol(TX_LEAF,T->leaf,0.85+0.3*hash2(b,t,4416)),KM_LAWN,0);
+      tBlob(&mb,xm,hb+rise*0.4+R*0.35,zm,R*0.6,R*0.4,R*0.6,8,5,0.35,t*100+b+50,TX_LEAF,tcol(TX_LEAF,T->leaf,0.8),KM_LAWN,0);}
+    kAdd(&mb);}
+  {MB mb;mbInit(&mb,32);const double cr=30+T->r0;
+    tBlob(&mb,T->x,312,T->z,cr,cr*0.62,cr,14,8,0.3,t*100+90,TX_LEAF,tcol(TX_LEAF,T->leaf,1),KM_LAWN,0);
+    for(int i=0;i<5;i++){const double a=i*TAU/5+t*0.7;double x,z;trAt(t,cr*0.75,a,&x,&z);tBlob(&mb,x,292+6*hash2(i,t,4417),z,cr*0.55,cr*0.4,cr*0.55,10,6,0.35,t*100+91+i,TX_LEAF,tcol(TX_LEAF,T->leaf,0.85),KM_LAWN,0);}
+    kAdd(&mb);}
+  /* hanging vines off the branches, for looks */
+  {MB mb;mbInit(&mb,32);const Col3 vc=kc(TX_LEAF,40,96,44);
+    for(int i=0;i<14;i++){const double a=i*2.1+t,r=trR(t,150)+12+40*hash2(i,t,4418),top=150+120*hash2(i,t,4419),L=25+45*hash2(i,t,4420);double x,z;trAt(t,r,a,&x,&z);
+      int clash=0;for(int k=0;k<TNL;k++)if(tHas(t,k)&&TLY[k]<top&&TLY[k]>top-L&&r<trRo(t,k)+3)clash=1;if(clash)continue;
+      for(int s=0;s<2;s++){const double c=s?0.5:0,dx=sin(a+M_PI/2+c)*0.35,dz=cos(a+M_PI/2+c)*0.35;
+        mbQuadN(&mb,V(x-dx,top,z-dz),V(x+dx,top,z+dz),V(x+dx*0.4,top-L,z+dz*0.4),V(x-dx*0.4,top-L,z-dz*0.4),TX_LEAF,vc,V(dz,0,-dx),1);}}
+    kAdd(&mb);}
+}
+/* the ring platform round a trunk at level k: plank deck on struts, a railing with gaps where things leave */
+static void tRing(int t,int k){
+  const TTree*T=&TT[t];const double y=TLY[k],rt=trR(t,y),ri=rt-0.5,ro=rt+9;const int S=40;
+  const Col3 dk=tcol(TX_PLANK,T->wood,1),dd=tcol(TX_PLANK,T->wood,0.6),rl=tcol(TX_PLANK,T->wood,0.8);
+  double h0=0,h1=0;const double rsi=trRsi(t),rso=rsi+3.2;
+  if(k==0){const double da=0.75/((rsi+rso)/2);h1=tStairA[t]+0.04;h0=tStairA[t]-12*da;}
+  MB mb;mbInit(&mb,32);
+  for(int i=0;i<S;i++){const double a0=i*TAU/S,a1=(i+1)*TAU/S,am=(a0+a1)/2;
+    const int hole=k==0&&fabs(wrapA(am-(h0+h1)/2))<(h1-h0)/2+TAU/S*0.5;
+    double rr[2][2]={{ri,ro},{0,0}};int nr=1;if(hole){rr[0][0]=rso+0.05;if(rsi-0.05-ri>0.6){rr[1][0]=ri;rr[1][1]=rsi-0.05;nr=2;}}
+    for(int q=0;q<nr;q++){const double r0=rr[q][0],r1=rr[q][1];
+      #define RP(r,a,yy) V(T->x+sin(a)*(r),yy,T->z+cos(a)*(r))
+      mbMat=KM_PARQ;mbQuadN(&mb,RP(r0,a0,y),RP(r1,a0,y),RP(r1,a1,y),RP(r0,a1,y),TX_PLANK,dk,V(0,1,0),0);
+      mbMat=0;mbQuadN(&mb,RP(r0,a0,y-0.5),RP(r1,a0,y-0.5),RP(r1,a1,y-0.5),RP(r0,a1,y-0.5),TX_PLANK,dd,V(0,-1,0),0);
+      mbQuadN(&mb,RP(r1,a0,y-0.5),RP(r1,a1,y-0.5),RP(r1,a1,y),RP(r1,a0,y),TX_PLANK,dd,V(sin(am),0,cos(am)),0);
+      if(q==0&&hole)mbQuadN(&mb,RP(r0,a0,y-0.5),RP(r0,a1,y-0.5),RP(r0,a1,y),RP(r0,a0,y),TX_PLANK,dd,V(-sin(am),0,-cos(am)),0);
+      tSec(t,r0,r1,a0,a1,y-0.5,y);}
+    /* railing, unless something leaves here */
+    if(tClear(t,k,am,(TAU/S)*0.5)>0){
+      double px,pz;trAt(t,ro-0.12,a0,&px,&pz);mbMat=KM_CARVE;mbBox(&mb,px-0.09,y,pz-0.09,px+0.09,y+1.15,pz+0.09,TX_PLANK,rl,"b");
+      tBeam(&mb,RP(ro-0.12,a0,y+1.1),RP(ro-0.12,a1,y+1.1),0.14,0.14,TX_PLANK,rl,KM_PARQ);tBeam(&mb,RP(ro-0.12,a0,y+0.55),RP(ro-0.12,a1,y+0.55),0.06,0.06,TX_PLANK,rl,0);
+      tSec(t,ro-0.3,ro,a0,a1,y,y+1.15);
+      if(i%3==1){double lx,lz;trAt(t,ro-0.12,am,&lx,&lz);tLamp(lx,y+1.6,lz,1,0.78,0.38,0.16);tBeam(&mb,V(lx,y+1.15,lz),V(lx,y+1.48,lz),0.03,0.03,TX_FLAT,CL(0.2,0.2,0.2),0);}}
+    #undef RP
+  }
+  /* struts under the deck */
+  for(int i=0;i<10;i++){const double a=(i+0.5)*TAU/10;double x0,z0,x1,z1;trAt(t,rt*0.97,a,&x0,&z0);trAt(t,ro-1.2,a,&x1,&z1);
+    tBeam(&mb,V(x0,y-8,z0),V(x1,y-0.45,z1),0.5,0.35,TX_PLANK,dd,KM_PARQ);}
+  kAdd(&mb);
+}
+/* the root stair: a helix of wedge steps round the trunk from the floor up to the low ring */
+static void tStair(int t){
+  const TTree*T=&TT[t];const double rsi=trRsi(t),rso=rsi+3.2,da=0.75/((rsi+rso)/2),a0=tStairA[t]-TNS*da;
+  MB mb;mbInit(&mb,32);const Col3 sc=tcol(TX_PLANK,T->wood,0.9),bc=tcol(TX_BARK,T->bark,0.8);
+  for(int j=0;j<TNS;j++){const double top=(j+1)*0.25,a=a0+j*da;
+    kWedge(&mb,T->x,T->z,rsi,rso,a,a+da*1.04,top-0.22,top,TX_PLANK,sc,KM_PARQ);tSec(t,rsi,rso,a,a+da,top-0.28,top);
+    if(j%3==0){double x,z;trAt(t,rso-0.15,a,&x,&z);mbBox(&mb,x-0.07,top,z-0.07,x+0.07,top+1.1,z+0.07,TX_PLANK,sc,"b");}
+    if(j%2==0){double x,z;trAt(t,rso-0.2,a,&x,&z);if(top>1)tBeam(&mb,V(x,0,z),V(x,top-0.22,z),0.35,0.3,TX_BARK,bc,KM_BARK);}}
+  for(int j=0;j<TNS-1;j+=3){double xa,za,xb,zb;trAt(t,rso-0.15,a0+j*da,&xa,&za);trAt(t,rso-0.15,a0+tmini(j+3,TNS-1)*da,&xb,&zb);
+    tBeam(&mb,V(xa,(j+1)*0.25+1.05,za),V(xb,(tmini(j+3,TNS-1)+1)*0.25+1.05,zb),0.08,0.08,TX_PLANK,sc,0);}
+  kAdd(&mb);
+}
+/* a treehouse on a ring at angle a (its door faces the trunk) */
+static void tHouseBuild(MB*mb,const TTree*T,double x,double y,double z,double a,int style,int item,int seed){
+  const double ox=sin(a),oz=cos(a),tx=cos(a),tz=-sin(a);const int t=seed%97,k=seed/97;
+  const Col3 wc=tcol(TX_PLANK,T->wood,1.05),rc=tcol(TX_FLAT,T->roof,1),dc=kc(TX_FLAT,70,46,32),win=kc(TX_FLAT,255,214,120);
+  double hd=1.8;
+  switch(style){
+  case 0:{ /* cottage: plank walls, a pitched shingle roof, a round door and a chimney */
+    kOBox(mb,x,z,2.3,1.8,a,y,y+2.9,TX_PLANK,wc,KM_PARQ,1);
+    const double ry=y+2.9;mbMat=KM_SLATE;
+    #define HP(lt,lr,yy) V(x+tx*(lt)+ox*(lr),yy,z+tz*(lt)+oz*(lr))
+    mbQuadN(mb,HP(-2.6,-2.2,ry),HP(2.6,-2.2,ry),HP(2.6,0,ry+1.9),HP(-2.6,0,ry+1.9),TX_FLAT,rc,V(-ox,1,-oz),0);
+    mbQuadN(mb,HP(-2.6,2.2,ry),HP(2.6,2.2,ry),HP(2.6,0,ry+1.9),HP(-2.6,0,ry+1.9),TX_FLAT,rc,V(ox,1,oz),0);
+    mbMat=KM_PARQ;mbTri(mb,HP(-2.3,-1.8,ry),HP(-2.3,1.8,ry),HP(-2.3,0,ry+1.6),TX_PLANK,wc,7,0,&(V3){{-tx,0,-tz}},NULL);mbTri(mb,HP(2.3,-1.8,ry),HP(2.3,1.8,ry),HP(2.3,0,ry+1.6),TX_PLANK,wc,7,0,&(V3){{tx,0,tz}},NULL);mbMat=0;
+    {const V3 c=HP(1.2,0.8,ry);mbBox(mb,c.v[0]-0.25,ry,c.v[2]-0.25,c.v[0]+0.25,ry+2.6,c.v[2]+0.25,TX_BRICK,kc(TX_BRICK,150,80,60),"b");}
+    for(int s=-1;s<=1;s+=2){const V3 c=HP(s*2.32,0,y+1.7);kOBox(mb,c.v[0],c.v[2],0.04,0.45,a,y+1.3,y+2.1,TX_FLAT,win,0,0);}
+    #undef HP
+    break;}
+  case 1:{ /* lantern pod: a round house under a tall cone, lit windows all round */
+    hd=2.1;kCyl(mb,x,z,y,y+3.2,2.1,2.1,12,TX_PLANK,wc,KM_PARQ,0);kCylCol(x,z,2.1,y,y+3.2);
+    kCyl(mb,x,z,y+3.2,y+6.4,2.6,0.1,12,TX_FLAT,rc,KM_SLATE,1);
+    for(int i=0;i<4;i++){const double b=a+M_PI/4+i*M_PI/2;tLamp(x+sin(b)*2.15,y+1.9,z+cos(b)*2.15,1,0.75,0.3,0.28);}
+    tLamp(x,y+6.7,z,1,0.85,0.4,0.22);break;}
+  case 2:{ /* moss hut: round walls under a mossy dome */
+    hd=2.0;kCyl(mb,x,z,y,y+2.6,2.0,2.0,12,TX_PLANK,wc,KM_PARQ,0);kCylCol(x,z,2.0,y,y+2.6);
+    tBlob(mb,x,y+2.5,z,2.5,1.9,2.5,12,5,0.25,t*1000+k*10+(int)(a*7),TX_LEAF,tcol(TX_LEAF,T->leaf,0.9),KM_LAWN,1);
+    tBlob(mb,x+ox*0.3,y+4.5,z+oz*0.3,0.5,0.6,0.5,6,4,0.2,7,TX_FLAT,rc,0,0);break;}
+  case 3:{ /* honey hall: hexagonal, golden, a little cone on top */
+    hd=2.1;kCyl(mb,x,z,y,y+3.0,2.3,2.3,6,TX_FLAT,tcol(TX_FLAT,T->roof,1),KM_CARVE,0);kCylCol(x,z,2.2,y,y+3.0);
+    kCyl(mb,x,z,y+3.0,y+3.3,2.6,2.6,6,TX_PLANK,wc,KM_PARQ,1);kCyl(mb,x,z,y+3.3,y+5.2,2.2,0.3,6,TX_FLAT,tcol(TX_FLAT,T->roof,0.75),KM_SLATE,1);
+    tLamp(x-ox*2.3,y+2.2,z-oz*2.3,1,0.8,0.2,0.18);break;}
+  default:{ /* mushroom house: a pale stem with a door, a big spotted cap */
+    hd=1.7;kCyl(mb,x,z,y,y+3.0,1.7,1.5,12,TX_FLAT,kc(TX_FLAT,236,226,206),KM_CARVE,0);kCylCol(x,z,1.7,y,y+3.0);
+    const Col3 cc=tcol(TX_FLAT,T->roof,1);tBlob(mb,x,y+2.8,z,3.4,2.0,3.4,14,5,0.12,t*1000+k*10+(int)(a*7),TX_FLAT,cc,KM_GILT,1);
+    for(int i=0;i<7;i++){const double b=i*0.9+a,rr=1.2+1.6*hash2(i,k,4431);tBlob(mb,x+sin(b)*rr,y+2.8+2.0*sqrt(maxd(0,1-rr*rr/11.6))-0.05,z+cos(b)*rr,0.32,0.12,0.32,6,3,0,1,TX_FLAT,kc(TX_FLAT,250,246,236),0,0);}
+    tLamp(x-ox*1.75,y+2.4,z-oz*1.75,0.6,0.9,1,0.16);break;}
+  }
+  /* round door, an awning and a shop counter with its goods, toward the trunk */
+  {const double dx=x-ox*(hd+0.03),dz=z-oz*(hd+0.03);kOBox(mb,dx,dz,0.55,0.03,a,y,y+1.9,TX_FLAT,dc,KM_PARQ,0);
+    tBlob(mb,dx,y+1.9,dz,0.55,0.4,0.05,8,3,0,1,TX_FLAT,dc,0,1);
+    const double cx=x-ox*(hd+0.75)+tx*1.3,cz=z-oz*(hd+0.75)+tz*1.3;kTable(mb,cx,cz,y,0.55,0.3);
+    for(int i=0;i<4;i++)kBox(mb,cx-0.4+i*0.24,y+0.82,cz-0.12,cx-0.24+i*0.24,y+0.98+0.06*(i&1),cz+0.12,TX_FLAT,kc(TX_FLAT,TIC[item][0]*235,TIC[item][1]*235,TIC[item][2]*235),0,0);
+    const Col3 aw=(t+k)&1?kc(TX_FLAT,220,70,60):kc(TX_FLAT,70,120,200);mbMat=KM_WEAVE;
+    mbQuadN(mb,V(x-ox*hd+tx*1.6,y+2.5,z-oz*hd+tz*1.6),V(x-ox*hd-tx*1.6,y+2.5,z-oz*hd-tz*1.6),V(x-ox*(hd+1.3)-tx*1.6,y+2.1,z-oz*(hd+1.3)-tz*1.6),V(x-ox*(hd+1.3)+tx*1.6,y+2.1,z-oz*(hd+1.3)+tz*1.6),TX_FLAT,aw,V(-ox,1,-oz),1);mbMat=0;}
+}
+/* ---- bridges, the log, vines and zip lines ---- */
+static double tSpanY(const TSpan*s,double u){return lerp(s->y[0],s->y[1],u)-s->sag*4*u*(1-u);}
+static void tSpanPt(const TSpan*s,double u,double*x,double*y,double*z){*x=lerp(s->x[0],s->x[1],u);*z=lerp(s->z[0],s->z[1],u);*y=tSpanY(s,u);}
+static void tSpans(void){
+  for(int c=0;c<TNC;c++){const TConn*C=&TCON[c];TSpan*s=&tspan[c];s->c=c;
+    s->a[0]=trAng(C->a,TT[C->b].x,TT[C->b].z);s->a[1]=trAng(C->b,TT[C->a].x,TT[C->a].z);
+    const int br=C->type==TE_BRIDGE||C->type==TE_LOG;const double in=br?0.4:0.7;
+    trAt(C->a,trRo(C->a,C->ka)-in,s->a[0],&s->x[0],&s->z[0]);trAt(C->b,trRo(C->b,C->kb)-in,s->a[1],&s->x[1],&s->z[1]);
+    s->y[0]=TLY[C->ka];s->y[1]=TLY[C->kb];s->len=hyp2(s->x[1]-s->x[0],s->z[1]-s->z[0]);
+    s->sag=C->type==TE_BRIDGE?0.022*s->len:C->type==TE_VINE?mind(0.16*s->len,mind(s->y[0],s->y[1])-5):C->type==TE_ZIP?0.035*s->len:0;
+    if(C->type==TE_VINE)tvine[c].side=0;}
+}
+static void tSpanBuild(int c){
+  const TConn*C=&TCON[c];const TSpan*s=&tspan[c];const TTree*T=&TT[C->a];
+  const double ux=(s->x[1]-s->x[0])/s->len,uz=(s->z[1]-s->z[0])/s->len,px=-uz,pz=ux,yaw=atan2(-uz,ux);
+  MB mb;mbInit(&mb,32);
+  if(C->type==TE_BRIDGE||C->type==TE_LOG){
+    const int n=(int)ceil(s->len/2.0);const Col3 pk=tcol(TX_PLANK,T->wood,1),pk2=tcol(TX_PLANK,T->wood,0.82),rp=kc(TX_FLAT,150,120,80);
+    for(int i=0;i<n;i++){const double u0=(double)i/n,u1=(double)(i+1)/n,um=(u0+u1)/2;double x,y,z;tSpanPt(s,um,&x,&y,&z);
+      kOBox(&mb,x,z,s->len/n/2+0.04,1.15,yaw,y-0.18,y,TX_PLANK,(i&1)?pk:pk2,KM_PARQ,1);
+      for(int sd=-1;sd<=1;sd+=2)tBoxC(x+px*sd*1.2,z+pz*sd*1.2,s->len/n/2,0.08,yaw,y,y+1.2);
+      if(C->type==TE_BRIDGE&&i%2==0)for(int sd=-1;sd<=1;sd+=2){const double qx=x+px*sd*1.2,qz=z+pz*sd*1.2;mbBox(&mb,qx-0.06,y,qz-0.06,qx+0.06,y+1.2,qz+0.06,TX_PLANK,pk2,"b");}}
+    if(C->type==TE_BRIDGE)for(int sd=-1;sd<=1;sd+=2)for(int h=0;h<2;h++){const double hy=h?1.15:0.6;
+      for(int i=0;i<n;i+=2){const int j=i+2<n?i+2:n;double x0,y0,z0,x1,y1,z1;tSpanPt(s,(double)i/n,&x0,&y0,&z0);tSpanPt(s,(double)j/n,&x1,&y1,&z1);
+        tBeam(&mb,V(x0+px*sd*1.2,y0+hy,z0+pz*sd*1.2),V(x1+px*sd*1.2,y1+hy,z1+pz*sd*1.2),0.07,0.07,TX_FLAT,rp,0);}}
+    if(C->type==TE_LOG){ /* the hollow log: a tube of bark round the deck, glow mushrooms inside */
+      const int SG=12;const double R=2.5,cy=s->y[0]+0.9;const Col3 bk=tcol(TX_BARK,TT[C->b].bark,0.8),in=kc(TX_PLANK,120,86,60);
+      for(int i=0;i<n;i++){const double u0=(double)i/n,u1=(double)(i+1)/n;
+        for(int g=0;g<SG;g++){const double b0=g*TAU/SG,b1=(g+1)*TAU/SG,bm=(b0+b1)/2;if(sin(bm)< -0.85)continue;
+          #define LP(u,b) V(lerp(s->x[0],s->x[1],u)+px*cos(b)*R,cy+sin(b)*R,lerp(s->z[0],s->z[1],u)+pz*cos(b)*R)
+          mbMat=KM_BARK;mbQuadN(&mb,LP(u0,b0),LP(u1,b0),LP(u1,b1),LP(u0,b1),TX_BARK,bk,V(px*cos(bm),sin(bm),pz*cos(bm)),0);
+          mbMat=0;mbQuadN(&mb,LP(u0,b0),LP(u1,b0),LP(u1,b1),LP(u0,b1),TX_PLANK,in,V(-px*cos(bm),-sin(bm),-pz*cos(bm)),0);
+          #undef LP
+        }
+        if(i%4==2){double x,y,z;tSpanPt(s,(u0+u1)/2,&x,&y,&z);const int sd=(i/4)&1?1:-1;tLamp(x+px*sd*1.6,y+0.5,z+pz*sd*1.6,0.4,1,0.8,0.2);
+          tBlob(&mb,x+px*sd*1.7,y+0.35,z+pz*sd*1.7,0.35,0.18,0.35,6,3,0,i,TX_FLAT,kc(TX_FLAT,120,255,210),0,1);}}}
+  }else if(C->type==TE_ZIP){ /* a post at each end; the cable sags between them */
+    const Col3 pc=tcol(TX_BARK,T->bark,0.9),cb=kc(TX_FLAT,60,60,64);
+    for(int e=0;e<2;e++){const double ex=s->x[e]+(e?-ux:ux)*0.6,ez=s->z[e]+(e?-uz:uz)*0.6,ey=s->y[e];
+      tBeam(&mb,V(ex,ey-1,ez),V(ex,ey+4.2,ez),0.35,0.3,TX_BARK,pc,KM_BARK);tBeam(&mb,V(ex-px*0.8,ey+3.9,ez-pz*0.8),V(ex+px*0.8,ey+3.9,ez+pz*0.8),0.25,0.25,TX_BARK,pc,KM_BARK);}
+    const int n=24;for(int i=0;i<n;i++){const double u0=(double)i/n,u1=(double)(i+1)/n;
+      tBeam(&mb,V(lerp(s->x[0],s->x[1],u0),lerp(s->y[0]+3.4,s->y[1]+2.6,u0)-s->sag*4*u0*(1-u0),lerp(s->z[0],s->z[1],u0)),
+                V(lerp(s->x[0],s->x[1],u1),lerp(s->y[0]+3.4,s->y[1]+2.6,u1)-s->sag*4*u1*(1-u1),lerp(s->z[0],s->z[1],u1)),0.06,0.06,TX_FLAT,cb,0);}
+  }else{ /* a vine: a knot of leaves high above where it hangs from */
+    double ax=(s->x[0]+s->x[1])/2,az=(s->z[0]+s->z[1])/2;const double ay=maxd(s->y[0],s->y[1])+30+0.22*s->len;
+    tBlob(&mb,ax,ay+4,az,9,6,9,10,5,0.4,c*7,TX_LEAF,kc(TX_LEAF,50,120,50),KM_LAWN,0);
+    for(int e=0;e<2;e++){double x,z;trAt(e?C->b:C->a,trRo(e?C->b:C->a,e?C->kb:C->ka)-0.3,s->a[e],&x,&z);const double y=s->y[e];
+      tBeam(&mb,V(x,y,z),V(x,y+2.6,z),0.22,0.16,TX_BARK,tcol(TX_BARK,TT[e?C->b:C->a].bark,0.8),0);tLamp(x,y+2.8,z,0.5,1,0.4,0.14);}
+  }
+  kAdd(&mb);
+}
+/* ---- elevators: a car on a rope up a guide shaft beside the trunk, calling at every ring ---- */
+#define TLDW 3.5   /* seconds at each stop */
+#define TLV 11.0   /* average speed between stops, m/s */
+static void tLiftSetup(int t){
+  TLift*L=&tlift[t];L->t=t;L->ns=0;L->sy[L->ns]=0.2;L->stop[L->ns++]=-1;
+  for(int k=0;k<TNL;k++)if(tHas(t,k)){L->sy[L->ns]=TLY[k];L->stop[L->ns++]=k;}
+  trAt(t,trRc(t),L->a,&L->cx,&L->cz);
+  L->per=0;for(int i=0;i<2*(L->ns-1);i++){const int a=i<L->ns-1?i:2*(L->ns-1)-i,b=i<L->ns-1?i+1:2*(L->ns-1)-i-1;L->per+=TLDW+maxd(4,fabs(L->sy[b]-L->sy[a])/TLV);}
+  L->ph=hash2(t,1,4441)*L->per;L->y=L->py=L->sy[0];L->dock=0;
+}
+static double tLiftAt(const TLift*L,double time,int*dock,double*left){
+  double u=fmod(time+L->ph,L->per);
+  for(int i=0;i<2*(L->ns-1);i++){const int a=i<L->ns-1?i:2*(L->ns-1)-i,b=i<L->ns-1?i+1:2*(L->ns-1)-i-1;const double M=maxd(4,fabs(L->sy[b]-L->sy[a])/TLV);
+    if(u<TLDW){*dock=a;*left=TLDW-u;return L->sy[a];}u-=TLDW;
+    if(u<M){*dock=-1;*left=0;const double e=u/M,s=e*e*(3-2*e);return lerp(L->sy[a],L->sy[b],s);}u-=M;}
+  *dock=0;*left=0;return L->sy[0];
+}
+static void tLiftBuild(int t){
+  TLift*L=&tlift[t];const TTree*T=&TT[t];const double a=L->a,ox=sin(a),oz=cos(a),tx=cos(a),tz=-sin(a),rc=trRc(t),top=L->sy[L->ns-1];
+  MB mb;mbInit(&mb,32);const Col3 pk=tcol(TX_PLANK,T->wood,0.95),bk=tcol(TX_BARK,T->bark,0.85),ir=kc(TX_FLAT,70,66,62);
+  /* jetties out to the shaft, with a gate that only opens when the car is there */
+  for(int i=1;i<L->ns;i++){const int k=L->stop[i];const double y=TLY[k],r0=trRo(t,k)-0.4,r1=rc-1.8;
+    if(r1-r0>0.05){const double rm=(r0+r1)/2;double x,z;trAt(t,rm,a,&x,&z);kOBox(&mb,x,z,1.8,(r1-r0)/2,a,y-0.3,y,TX_PLANK,pk,KM_PARQ,1);
+      for(int sd=-1;sd<=1;sd+=2)if(r1-r0>0.6){tBoxC(x+tx*sd*1.85,z+tz*sd*1.85,0.08,(r1-r0)/2,a,y,y+1.15);kOBox(&mb,x+tx*sd*1.85,z+tz*sd*1.85,0.06,(r1-r0)/2,a,y+1.0,y+1.12,TX_PLANK,pk,0,0);}}
+    double gx,gz;trAt(t,r1-0.05,a,&gx,&gz);L->gate[i]=tBoxC(gx,gz,1.8,0.06,a,y,y+1.2);}
+  L->gate[0]=-1;
+  /* guide rails, the beam and wheel at the top */
+  for(int sd=-1;sd<=1;sd+=2){double x,z;trAt(t,rc+1.95,a,&x,&z);x+=tx*sd*1.9;z+=tz*sd*1.9;tBeam(&mb,V(x,-0.5,z),V(x,top+9,z),0.22,0.22,TX_FLAT,ir,0);kCylCol(x,z,0.15,-0.5,top+9);}
+  {double x0,z0;trAt(t,trR(t,top+9)*0.9,a,&x0,&z0);tBeam(&mb,V(x0,top+9,z0),V(L->cx+ox*2.2,top+9,L->cz+oz*2.2),0.7,0.5,TX_BARK,bk,KM_BARK);
+    const int st=mb.n;mbCyl(&mb,0,0,-0.18,0.18,1.0,1.0,14,TX_FLAT,kc(TX_FLAT,120,90,50),1);mbXf(&mb,st,mC(3,mT(L->cx,top+8.2,L->cz),mRY(a),mRX(M_PI/2)));}
+  kAdd(&mb);
+  /* the car's own colliders, moved every frame */
+  L->fl=tBoxC(L->cx,L->cz,1.8,1.8,a,0,0.2);
+  L->w[0]=tBoxC(L->cx+ox*1.75,L->cz+oz*1.75,1.8,0.07,a,0.2,1.3);
+  L->w[1]=tBoxC(L->cx+tx*1.75,L->cz+tz*1.75,0.07,1.8,a,0.2,1.3);L->w[2]=tBoxC(L->cx-tx*1.75,L->cz-tz*1.75,0.07,1.8,a,0.2,1.3);
+  L->w[3]=tBoxC(L->cx-ox*1.75,L->cz-oz*1.75,1.8,0.07,a,-9999,-9999);
+}
+static void tColY(int i,double y0,double y1){if(i>=0&&i<nKcol){kcol[i].y0=(float)y0;kcol[i].y1=(float)y1;}}
+static void tLiftMove(TLift*L,double time){
+  L->py=L->y;L->y=tLiftAt(L,time,&L->dock,&L->left);const double y=L->y;
+  tColY(L->fl,y-0.3,y);for(int i=0;i<3;i++)tColY(L->w[i],y,y+1.3);
+  if(L->dock>=0)tColY(L->w[3],-9999,-9999);else tColY(L->w[3],y,y+1.3);
+  for(int i=1;i<L->ns;i++){const double sy=L->sy[i];if(L->dock==i)tColY(L->gate[i],-9999,-9999);else tColY(L->gate[i],sy,sy+1.2);}
+}
+/* ---- the spiral slide round the Mushroom Tower, from the branch ring to the floor ---- */
+#define TSLK 1
+static void tSlidePt(double u,double*x,double*y,double*z,double*a){const double an=tSlA+u*TSLT*TAU;*a=an;trAt(4,tSlR,an,x,z);*y=0.35+(TLY[TSLK]-0.35)*(1-u)*(1-0.12*u*(1-u));}
+static void tSlideBuild(void){
+  MB mb;mbInit(&mb,32);const int n=150;const Col3 c1=kc(TX_FLAT,236,200,60),c2=kc(TX_FLAT,220,80,60),st=tcol(TX_BARK,TT[4].bark,0.8);
+  for(int i=0;i<n;i++){const double u0=(double)i/n,u1=(double)(i+1)/n;double x0,y0,z0,a0,x1,y1,z1,a1;tSlidePt(u0,&x0,&y0,&z0,&a0);tSlidePt(u1,&x1,&y1,&z1,&a1);
+    const Col3 cc=(i/3)&1?c1:c2;
+    #define SP(r,a,y) V(TT[4].x+sin(a)*(r),y,TT[4].z+cos(a)*(r))
+    mbQuadN(&mb,SP(tSlR-1,a0,y0+0.15),SP(tSlR+1,a0,y0-0.1),SP(tSlR+1,a1,y1-0.1),SP(tSlR-1,a1,y1+0.15),TX_FLAT,cc,V(0,1,0),1);
+    mbQuadN(&mb,SP(tSlR+1,a0,y0-0.1),SP(tSlR+1.1,a0,y0+1.0),SP(tSlR+1.1,a1,y1+1.0),SP(tSlR+1,a1,y1-0.1),TX_FLAT,cc,V(-sin(a0),0,-cos(a0)),1);
+    mbQuadN(&mb,SP(tSlR-1,a0,y0+0.15),SP(tSlR-1.05,a0,y0+0.7),SP(tSlR-1.05,a1,y1+0.7),SP(tSlR-1,a1,y1+0.15),TX_FLAT,cc,V(sin(a0),0,cos(a0)),1);
+    if(i%8==4&&y0>2.5){tBeam(&mb,SP(trR(4,y0-2)*0.95,a0,y0-3.5),SP(tSlR,a0,y0-0.15),0.4,0.3,TX_BARK,st,KM_BARK);}
+    #undef SP
+  }
+  {double x,z;const double r0=trRo(4,TSLK)-0.4,r1=tSlR-0.9;trAt(4,(r0+r1)/2,tSlA,&x,&z);const double y=TLY[TSLK];
+    kOBox(&mb,x,z,1.3,(r1-r0)/2,tSlA,y-0.3,y,TX_PLANK,tcol(TX_PLANK,TT[4].wood,1),KM_PARQ,1);
+    for(int sd=-1;sd<=1;sd+=2)tBoxC(x+cos(tSlA)*sd*1.35,z-sin(tSlA)*sd*1.35,0.08,(r1-r0)/2,tSlA,y,y+1.15);
+    double ex,ez;trAt(4,r1+0.1,tSlA,&ex,&ez);tLamp(ex,y+2.2,ez,1,0.9,0.4,0.2);}
+  kAdd(&mb);
+}
+/* ---- the synth racks: a wooden cabinet of modules under a brass horn ---- */
+static void tRackBuild(MB*mb,double x,double y,double z,double yaw,const double*wood){
+  const double fx=sin(yaw),fz=cos(yaw);const Col3 wc=kc(TX_PLANK,wood[0],wood[1],wood[2]);
+  kOBox(mb,x,z,1.55,0.34,yaw,y+0.55,y+2.45,TX_PLANK,wc,KM_PARQ,1);
+  for(int sx=-1;sx<=1;sx+=2)for(int sz=-1;sz<=1;sz+=2)kOBox(mb,x+cos(yaw)*sx*1.4+fx*sz*0.25,z-sin(yaw)*sx*1.4+fz*sz*0.25,0.07,0.07,yaw,y,y+0.56,TX_PLANK,wc,KM_PARQ,0);
+  static const double MC[8][3]={{60,60,70},{70,50,50},{50,64,74},{66,66,50},{50,70,56},{72,56,74},{58,58,58},{74,62,48}};
+  for(int m=0;m<8;m++){const double lx=-1.4+0.175+m*0.35;kOBox(mb,x+cos(yaw)*lx+fx*0.35,z-sin(yaw)*lx+fz*0.35,0.165,0.015,yaw,y+0.62,y+2.2,TX_FLAT,kc(TX_FLAT,MC[m][0],MC[m][1],MC[m][2]),KM_GILT,0);}
+  kOBox(mb,x+fx*0.35,z+fz*0.35,1.45,0.015,yaw,y+2.24,y+2.4,TX_FLAT,kc(TX_FLAT,30,30,34),0,0);
+  kCyl(mb,x-fx*0.05,z-fz*0.05,y+2.45,y+2.9,0.1,0.1,8,TX_FLAT,kc(TX_FLAT,200,160,70),KM_GILT,0);
+  kCyl(mb,x-fx*0.05,z-fz*0.05,y+2.9,y+3.7,0.12,0.8,14,TX_FLAT,kc(TX_FLAT,220,176,80),KM_GILT,0);
+}
+/* ---- the forest floor ---- */
+static const TTree TFLOOR={TPX,TPZ,TPR,"THE MOSSY FLOOR",0,4,{110,90,70},{60,120,60},{170,140,110},{150,110,200}};
+static int tFloorFree(double x,double z,double pad){
+  for(int t=0;t<TRN;t++)if(hyp2(x-TT[t].x,z-TT[t].z)<trRc(t)+pad+2)return 0;
+  if(hyp2(x,z-TGZ)<10+pad)return 0;if(hyp2(x-TPX,(z-TPZ)*1.3)<TPR+4+pad)return 0;if(hyp2(x,z)>292)return 0;
+  if(hyp2(x-track[TRN].x,z-track[TRN].z)<4+pad)return 0;
+  /* under the slide, and the hollow log on the floor */
+  if(hyp2(x-TT[4].x,z-TT[4].z)<tSlR+3+pad)return 0;if(fabs(x-56)<14+pad&&fabs(z-30)<4+pad)return 0;
+  return 1;
+}
+static void tGround(void){
+  const double CS=12;
+  for(int bz=0;bz<4;bz++)for(int bx=0;bx<4;bx++){MB mb;mbInit(&mb,16);
+    for(int jz=0;jz<13;jz++)for(int jx=0;jx<13;jx++){const double x0=-312+(bx*13+jx)*CS,z0=-312+(bz*13+jz)*CS;if(hyp2(x0+6,z0+6)>335)continue;
+      const int sub=hyp2(x0+6-TPX,(z0+6-TPZ)*1.3)<TPR+18?4:1;const double d=CS/sub;
+      for(int a=0;a<sub;a++)for(int b=0;b<sub;b++){const double ax=x0+b*d,az=z0+a*d,cx=ax+d,cz=az+d,mx=ax+d/2,mz=az+d/2;
+        const double h00=trTerr(ax,az),h10=trTerr(cx,az),h11=trTerr(cx,cz),h01=trTerr(ax,cz),hm=(h00+h10+h11+h01)/4;
+        double sh=0.8+0.3*vnoise(mx/20,mz/20,4451,0);int dark=0;for(int t=0;t<TRN;t++)if(hyp2(mx-TT[t].x,mz-TT[t].z)<70)dark=1;if(dark)sh*=0.85;
+        Col3 c;int tex,mat;if(hm<-0.75){c=kc(TX_DIRT,96,82,58);tex=TX_DIRT;mat=KM_GRAVEL;}else{c=kc(TX_GRASS,72*sh,128*sh,58*sh);tex=TX_GRASS;mat=KM_LAWN;}
+        mbMat=mat;mbTri(&mb,V(ax,h00,az),V(cx,h10,az),V(cx,h11,cz),tex,c,3,0,&(V3){{0,1,0}},NULL);mbTri(&mb,V(ax,h00,az),V(cx,h11,cz),V(ax,h01,cz),tex,c,6,0,&(V3){{0,1,0}},NULL);}}
+    mbMat=0;kAdd(&mb);}
+}
+static void tFloor(void){
+  uint32_t sd=4461;
+  #define FR() (sd=sd*1664525u+1013904223u,(double)(sd>>8)/16777216.0)
+  /* ordinary trees: tall for anywhere else, saplings here */
+  {MB mb;mbInit(&mb,32);int n=0;
+    for(int i=0;i<400&&n<110;i++){const double a=FR()*TAU,r=n<70?250+45*FR():60+190*FR(),x=sin(a)*r,z=cos(a)*r;if(!tFloorFree(x,z,4))continue;n++;
+      const double h=22+18*FR(),y=trTerr(x,z),tr=0.5+0.3*FR();kCyl(&mb,x,z,y-0.5,y+h*0.4,tr,tr*0.7,7,TX_BARK,kc(TX_BARK,96,70,52),KM_BARK,0);kCylCol(x,z,tr,y-0.5,y+h*0.4);
+      if(FR()<0.6){const double q1=FR(),q2=FR();const Col3 lc=kc(TX_LEAF,34+20*q1,86+30*q2,48);for(int c=0;c<3;c++)kCyl(&mb,x,z,y+h*(0.25+0.22*c),y+h*(0.55+0.2*c),h*(0.2-0.05*c),0.2,9,TX_LEAF,lc,KM_LAWN,1);}
+      else tBlob(&mb,x,y+h*0.62,z,h*0.25,h*0.22,h*0.25,9,5,0.35,i,TX_LEAF,kc(TX_LEAF,60+40*FR(),130,50),KM_LAWN,0);
+      if(n%12==0){kAdd(&mb);mbInit(&mb,32);}}
+    kAdd(&mb);}
+  /* giant mushrooms, some of them glowing underneath */
+  {MB mb;mbInit(&mb,32);int n=0;
+    for(int i=0;i<300&&n<34;i++){const double x=(FR()-0.5)*520,z=(FR()-0.5)*520;if(!tFloorFree(x,z,3))continue;n++;
+      const double h=2+6*FR(),y=trTerr(x,z),r=0.25+0.12*h;const int glow=FR()<0.5;
+      kCyl(&mb,x,z,y-0.3,y+h,r*1.2,r,9,TX_FLAT,kc(TX_FLAT,232,224,204),KM_CARVE,0);kCylCol(x,z,r,y-0.3,y+h);
+      const double q1=FR(),q2=FR();const Col3 cc=glow?kc(TX_FLAT,80,150+80*q1,220):kc(TX_FLAT,200+40*q1,90+60*q2,60);
+      tBlob(&mb,x,y+h-0.2,z,r*4.5,r*2.2,r*4.5,12,4,0.12,i,TX_FLAT,cc,KM_GILT,1);
+      if(glow)for(int k=0;k<3;k++){const double b=k*2.1;tLamp(x+sin(b)*r*2.5,y+h-0.5,z+cos(b)*r*2.5,0.4,0.9,1,0.18);}}
+    kAdd(&mb);}
+  /* ferns and boulders */
+  {MB mb;mbInit(&mb,32);int n=0;
+    for(int i=0;i<900&&n<220;i++){const double x=(FR()-0.5)*560,z=(FR()-0.5)*560;if(!tFloorFree(x,z,1))continue;n++;const double y=trTerr(x,z);
+      if(n%9==0){const double r=0.8+1.8*FR();tBlob(&mb,x,y-r*0.3,z,r*1.2,r,r,8,5,0.4,i,TX_CONC,kc(TX_CONC,120,124,110),KM_WSTONE,0);
+        tBlob(&mb,x,y+r*0.55,z,r*0.9,r*0.35,r*0.8,8,3,0.3,i+1,TX_LEAF,kc(TX_LEAF,70,140,60),KM_LAWN,1);kCylCol(x,z,r,y-1,y+r*0.6);continue;}
+      const double q1=FR(),q2=FR();const Col3 fc=kc(TX_LEAF,50+30*q1,120+40*q2,50);
+      for(int f=0;f<5;f++){const double a=f*TAU/5+FR(),L=0.8+0.9*FR(),dx=sin(a),dz=cos(a);
+        mbQuadN(&mb,V(x-dz*0.12,y,z+dx*0.12),V(x+dz*0.12,y,z-dx*0.12),V(x+dx*L+dz*0.3,y+0.7*L,z+dz*L-dx*0.3),V(x+dx*L-dz*0.3,y+0.7*L,z+dz*L+dx*0.3),TX_LEAF,fc,V(0,1,0),1);}
+      if(FR()<0.35){static const double FL[4][3]={{0.5,0.6,1},{1,0.5,0.9},{0.6,1,0.8},{1,0.9,0.4}};const double*q=FL[(int)(FR()*4)];tLamp(x,y+0.5,z,q[0],q[1],q[2],0.1);}
+      if(n%40==0){kAdd(&mb);mbInit(&mb,32);}}
+    kAdd(&mb);}
+  /* the hollow log lying on the floor: walk through it */
+  {MB mb;mbInit(&mb,32);const double x0=42,x1=70,zc=30,R=2.4,y=trTerr(56,30);const Col3 bk=kc(TX_BARK,104,80,60),in=kc(TX_PLANK,130,96,66);
+    for(int i=0;i<14;i++){const double u0=x0+(x1-x0)*i/14,u1=x0+(x1-x0)*(i+1)/14;
+      for(int g=0;g<14;g++){const double b0=g*TAU/14,b1=(g+1)*TAU/14,bm=(b0+b1)/2;if(sin(bm)<-0.8)continue;
+        mbMat=KM_BARK;mbQuadN(&mb,V(u0,y+1.2+sin(b0)*R,zc+cos(b0)*R),V(u1,y+1.2+sin(b0)*R,zc+cos(b0)*R),V(u1,y+1.2+sin(b1)*R,zc+cos(b1)*R),V(u0,y+1.2+sin(b1)*R,zc+cos(b1)*R),TX_BARK,bk,V(0,sin(bm),cos(bm)),0);
+        mbMat=0;mbQuadN(&mb,V(u0,y+1.2+sin(b0)*R*0.94,zc+cos(b0)*R*0.94),V(u1,y+1.2+sin(b0)*R*0.94,zc+cos(b0)*R*0.94),V(u1,y+1.2+sin(b1)*R*0.94,zc+cos(b1)*R*0.94),V(u0,y+1.2+sin(b1)*R*0.94,zc+cos(b1)*R*0.94),TX_PLANK,in,V(0,-sin(bm),-cos(bm)),0);}
+      if(i%3==1)tLamp((u0+u1)/2,y+0.3,zc+(i&2?1.5:-1.5),0.4,1,0.7,0.14);}
+    for(int sd=-1;sd<=1;sd+=2)tBoxC(56,zc+sd*2.3,14,0.2,0,y-1,y+3.5);
+    kAdd(&mb);}
+  /* lily pads */
+  {MB mb;mbInit(&mb,32);for(int i=0;i<26;i++){const double a=FR()*TAU,r=sqrt(FR())*(TPR-4),x=TPX+sin(a)*r,z=TPZ+cos(a)*r/1.3,s=0.5+0.6*FR();
+      tBlob(&mb,x,-0.88,z,s,0.04,s,8,2,0.1,i,TX_LEAF,kc(TX_LEAF,60,140,60),0,1);if(i%5==0)tLamp(x,-0.7,z,1,0.6,0.9,0.12);}
+    kAdd(&mb);}
+  #undef FR
+}
+/* ---- the network: rings and the floor are nodes; bridges, the log, vines, zips, stairs, lifts and the slide are edges ---- */
+#define TGN (TRN*TNL)
+#define TNN (TGN+1)
+typedef struct{int from,to,type,id,a,b;double cost;}TEdge;
+static TEdge tedge[192];static int nTE=0;
+static void tEdge(int f,int t,int ty,int id,int a,int b,double cost){if(nTE<192)tedge[nTE++]=(TEdge){f,t,ty,id,a,b,cost};}
+static void tGraph(void){
+  nTE=0;
+  for(int c=0;c<TNC;c++){const TConn*C=&TCON[c];const int na=C->a*TNL+C->ka,nb=C->b*TNL+C->kb;const double L=tspan[c].len;
+    if(C->type==TE_ZIP)tEdge(na,nb,TE_ZIP,c,0,1,L*0.3);
+    else{const double k=C->type==TE_VINE?0.6:1;tEdge(na,nb,C->type,c,0,1,L*k+(C->type==TE_VINE?12:0));tEdge(nb,na,C->type,c,1,0,L*k+(C->type==TE_VINE?12:0));}}
+  for(int t=0;t<TRN;t++){tEdge(TGN,t*TNL,TE_STAIR,t,0,0,45);tEdge(t*TNL,TGN,TE_STAIR,t,1,0,45);
+    const TLift*L=&tlift[t];for(int i=0;i+1<L->ns;i++){const int n0=i?t*TNL+L->stop[i]:TGN,n1=t*TNL+L->stop[i+1];const double c=25+fabs(L->sy[i+1]-L->sy[i])*0.6;
+      tEdge(n0,n1,TE_LIFT,t,i,i+1,c);tEdge(n1,n0,TE_LIFT,t,i+1,i,c);}}
+  tEdge(4*TNL+TSLK,TGN,TE_SLIDE,0,0,0,50);
+}
+/* where an edge starts (s=0) and ends (s=1) */
+static void tPort(const TEdge*e,int s,double*x,double*y,double*z){
+  switch(e->type){
+  case TE_BRIDGE:case TE_LOG:case TE_VINE:case TE_ZIP:{const int d=s?e->b:e->a;const TSpan*p=&tspan[e->id];*x=p->x[d];*y=p->y[d];*z=p->z[d];return;}
+  case TE_STAIR:{const int t=e->id,top=(e->a==0)==(s==1);const double rsm=trRsi(t)+1.6,da=0.75/rsm;trAt(t,rsm,top?tStairA[t]:tStairA[t]-TNS*da+da*0.5,x,z);*y=top?TLY[0]:0;return;}
+  case TE_LIFT:{const TLift*L=&tlift[e->id];const int st=s?e->b:e->a;trAt(e->id,trRc(e->id)-2.4,L->a,x,z);*y=st?L->sy[st]:0;return;}
+  default:if(!s){trAt(4,tSlR-1.4,tSlA,x,z);*y=TLY[TSLK];}else{double a;tSlidePt(1,x,y,z,&a);*x+=cos(a)*3;*z-=sin(a)*3;*y=trTerr(*x,*z);}return;
+  }
+}
+static double tPathCost=0;
+static int tPath(int from,int to,int*out,int max){
+  double dist[TNN];int prev[TNN],done[TNN];for(int i=0;i<TNN;i++){dist[i]=1e18;prev[i]=-1;done[i]=0;}dist[from]=0;
+  for(;;){int u=-1;for(int i=0;i<TNN;i++)if(!done[i]&&dist[i]<1e17&&(u<0||dist[i]<dist[u]))u=i;if(u<0||u==to)break;done[u]=1;
+    for(int e=0;e<nTE;e++)if(tedge[e].from==u){const double nd=dist[u]+tedge[e].cost;if(nd<dist[tedge[e].to]){dist[tedge[e].to]=nd;prev[tedge[e].to]=e;}}}
+  if(from!=to&&prev[to]<0)return -1;
+  tPathCost=dist[to];
+  int n=0,tmp[64];for(int v=to;v!=from&&n<64;v=tedge[prev[v]].from)tmp[n++]=prev[v];if(n>max)return -1;
+  for(int i=0;i<n;i++)out[i]=tmp[n-1-i];return n;
+}
+/* ---- the creatures ---- */
+enum{WK_WALK,WK_GWALK,WK_LIFT,WK_VINE,WK_ZIP,WK_SLIDE,WK_TRADE,WK_HOME};
+typedef struct{float x,y,z;uint8_t k;int8_t a,b;int16_t id;}TWp;
+#define TWPN 420
+enum{CK_BLOOMP,CK_SNOOT,CK_MOTH,CK_FROG,CK_TWIG,CK_SNAIL,CK_N};
+static const char*const CKN[CK_N]={"bloomp","snoot","mothkin","puddlefrog","twiglet","housesnail"};
+static const char*const CKHI[CK_N]={"Bloop bloop!","Hrrnk! Hello!","Oh! A visitor!","Ribbit and hello!","Creak creak, hello!","Slowly but surely, hello!"};
+typedef struct{
+  int kind,house,node,item,carry,partner,state,nwp,wi,sub,slot;
+  double x,y,z,sx,sy,sz,yaw,ph,spd,timer,sayT,giftCD,rideT,hop;
+  double c1[3],c2[3];char name[16],say[140];
+  TWp wp[TWPN];
+}TCrit;
+#define TNCR 48
+static TCrit tcr[TNCR];static int nTC=0,tTrades=0;
+static int tHouseNode(int h){return thouse[h].k<0?TGN:thouse[h].t*TNL+thouse[h].k;}
+static void tDoor(int h,double*x,double*y,double*z){const THouse*H=&thouse[h];const double dd=H->k<0?5.0:2.9;*x=H->x-sin(H->a)*dd;*z=H->z-cos(H->a)*dd;*y=H->k<0?trTerr(*x,*z):H->y;}
+static const char*tHouseWhere(int h){return thouse[h].k<0?"the Mirror Pond":TT[thouse[h].t].n;}
+static int tAdd(TCrit*c,double x,double y,double z,int k,int a,int b,int id){if(c->nwp>=TWPN-1)return 0;c->wp[c->nwp++]=(TWp){(float)x,(float)y,(float)z,(uint8_t)k,(int8_t)a,(int8_t)b,(int16_t)id};return 1;}
+static double tRw(int t,int k){const double rt=trR(t,TLY[k]);return k==0?mind(rt+2.6,trRsi(t)-0.9):rt+2.6;}
+static void tWalkRing(TCrit*c,int t,int k,double px,double pz,double qx,double qy,double qz){
+  const double rw=tRw(t,k),y=TLY[k],ap=trAng(t,px,pz),aq=trAng(t,qx,qz),rp=hyp2(px-TT[t].x,pz-TT[t].z),rq=hyp2(qx-TT[t].x,qz-TT[t].z);double x,z;
+  if(fabs(rp-rw)>0.4){trAt(t,rw,ap,&x,&z);tAdd(c,x,y,z,WK_WALK,0,0,0);}
+  const double d=wrapA(aq-ap);const int n=(int)ceil(fabs(d)*rw/3);for(int i=1;i<n;i++){trAt(t,rw,ap+d*i/n,&x,&z);tAdd(c,x,y,z,WK_WALK,0,0,0);}
+  if(fabs(rq-rw)>0.4){trAt(t,rw,aq,&x,&z);tAdd(c,x,y,z,WK_WALK,0,0,0);}
+  tAdd(c,qx,qy,qz,WK_WALK,0,0,0);
+}
+static int tNearTree(double x,double z){for(int t=0;t<TRN;t++)if(hyp2(x-TT[t].x,z-TT[t].z)<TT[t].r0*2+1.5)return t;return -1;}
+static void tWalkGround(TCrit*c,double px,double pz,double qx,double qz){
+  const int ta=tNearTree(px,pz),tb=tNearTree(qx,qz);double x,z;
+  if(ta>=0&&ta==tb){const double R=TT[ta].r0*2+2,ap=trAng(ta,px,pz),aq=trAng(ta,qx,qz),d=wrapA(aq-ap);const int n=(int)ceil(fabs(d)*R/4);
+    trAt(ta,R,ap,&x,&z);tAdd(c,x,0,z,WK_GWALK,0,0,0);for(int i=1;i<=n;i++){trAt(ta,R,ap+d*i/n,&x,&z);tAdd(c,x,0,z,WK_GWALK,0,0,0);}
+    tAdd(c,qx,0,qz,WK_GWALK,0,0,0);return;}
+  double cx=px,cz=pz,ex=qx,ez=qz;
+  if(ta>=0){trAt(ta,TT[ta].r0*2+2,trAng(ta,px,pz),&cx,&cz);tAdd(c,cx,0,cz,WK_GWALK,0,0,0);}
+  if(tb>=0)trAt(tb,TT[tb].r0*2+2,trAng(tb,qx,qz),&ex,&ez);
+  for(int it=0;it<6;it++){ /* step round trees and the pond */
+    const double dx=ex-cx,dz=ez-cz,L=hyp2(dx,dz);if(L<1)break;int hit=-1;double bt=1e9,hx=0,hz=0,hr=0;
+    for(int o=0;o<=TRN;o++){const double ox=o<TRN?TT[o].x:TPX,oz=o<TRN?TT[o].z:TPZ,R=o<TRN?TT[o].r0*2+2:TPR+4;
+      if(o==ta||o==tb)continue;const double u=clampd(((ox-cx)*dx+(oz-cz)*dz)/(L*L),0,1),qx2=cx+dx*u,qz2=cz+dz*u;
+      if(hyp2(qx2-ox,qz2-oz)<R&&u*L<bt&&u>0.01&&u<0.99){bt=u*L;hit=o;hx=ox;hz=oz;hr=R;}}
+    if(hit<0)break;
+    const double u=((hx-cx)*dx+(hz-cz)*dz)/(L*L),qx2=cx+dx*u,qz2=cz+dz*u;double nx=qx2-hx,nz=qz2-hz,nl=hyp2(nx,nz);if(nl<0.1){nx=-dz/L;nz=dx/L;nl=1;}
+    cx=hx+nx/nl*(hr+3);cz=hz+nz/nl*(hr+3);tAdd(c,cx,0,cz,WK_GWALK,0,0,0);}
+  if(tb>=0)tAdd(c,ex,0,ez,WK_GWALK,0,0,0);
+  tAdd(c,qx,0,qz,WK_GWALK,0,0,0);
+}
+static void tWalkOn(TCrit*c,int node,double px,double pz,double qx,double qy,double qz){
+  if(node==TGN)tWalkGround(c,px,pz,qx,qz);else tWalkRing(c,node/TNL,node%TNL,px,pz,qx,qy,qz);}
+static void tTraverse(TCrit*c,const TEdge*e){
+  double x,y,z;
+  switch(e->type){
+  case TE_BRIDGE:case TE_LOG:{const TSpan*s=&tspan[e->id];const int n=(int)ceil(s->len/2.5);for(int i=1;i<=n;i++){const double u=e->a?1-(double)i/n:(double)i/n;tSpanPt(s,u,&x,&y,&z);tAdd(c,x,y,z,WK_WALK,0,0,0);}break;}
+  case TE_STAIR:{const int t=e->id;const double rsm=trRsi(t)+1.6,da=0.75/rsm,a0=tStairA[t]-TNS*da+da*0.5;
+    for(int j=0;j<=TNS;j+=4){const int jj=e->a==0?j:TNS-j;trAt(t,rsm,a0+jj*da,&x,&z);tAdd(c,x,jj*0.25,z,WK_WALK,0,0,0);}break;}
+  case TE_LIFT:tPort(e,1,&x,&y,&z);tAdd(c,x,y,z,WK_LIFT,e->a,e->b,e->id);break;
+  case TE_VINE:tPort(e,1,&x,&y,&z);tAdd(c,x,y,z,WK_VINE,e->a,0,e->id);break;
+  case TE_ZIP:tPort(e,1,&x,&y,&z);tAdd(c,x,y,z,WK_ZIP,0,0,e->id);break;
+  default:tPort(e,1,&x,&y,&z);tAdd(c,x,y,z,WK_SLIDE,0,0,0);break;
+  }
+}
+static int tRoute(TCrit*c,int house,int kind){
+  int path[48];const int n=tPath(c->node,tHouseNode(house),path,48);if(n<0)return 0;
+  c->nwp=0;c->wi=0;c->sub=0;double px=c->x,pz=c->z;int node=c->node;
+  for(int i=0;i<n;i++){const TEdge*e=&tedge[path[i]];double sx,sy,sz;tPort(e,0,&sx,&sy,&sz);tWalkOn(c,node,px,pz,sx,sy,sz);tTraverse(c,e);
+    double ex,ey,ez;tPort(e,1,&ex,&ey,&ez);px=ex;pz=ez;node=e->to;}
+  double dx,dy,dz;tDoor(house,&dx,&dy,&dz);tWalkOn(c,node,px,pz,dx,dy,dz);
+  if(!tAdd(c,dx,dy,dz,kind,0,0,house))return 0;
+  c->sx=c->x;c->sy=c->y;c->sz=c->z;return 1;
+}
+/* rides, shared by the creatures and you: where you are at u in 0..1 */
+static double tVineDur(int c){return 2.2+tspan[c].len/45;}
+static void tVinePos(int c,int dir,double u,double*x,double*y,double*z){
+  const TSpan*s=&tspan[c];const double e=0.5-0.5*cos(M_PI*clampd(u,0,1)),w=dir?1-e:e;
+  *x=lerp(s->x[0],s->x[1],w);*z=lerp(s->z[0],s->z[1],w);*y=lerp(s->y[0],s->y[1],w)-s->sag*sin(M_PI*w)+0.05;}
+static void tVineAnchor(int c,double*x,double*y,double*z){const TSpan*s=&tspan[c];*x=(s->x[0]+s->x[1])/2;*z=(s->z[0]+s->z[1])/2;*y=maxd(s->y[0],s->y[1])+30+0.22*s->len;}
+static double tZipDur(int c){return 2.5+tspan[c].len/20;}
+static void tZipCable(int c,double u,double*x,double*y,double*z){const TSpan*s=&tspan[c];*x=lerp(s->x[0],s->x[1],u);*z=lerp(s->z[0],s->z[1],u);*y=lerp(s->y[0]+3.4,s->y[1]+2.6,u)-s->sag*4*u*(1-u);}
+static void tZipPos(int c,double t,double*x,double*y,double*z){const double u=pow(clampd(t/tZipDur(c),0,1),1.4);tZipCable(c,u,x,y,z);*y-=2.25;}
+#define TSLD 13.0
+static void tSlidePos(double t,double*x,double*y,double*z,double*a){const double u=clampd(t/TSLD,0,1);tSlidePt(u,x,y,z,a);*y+=0.2;}
+/* who lives where */
+static const char*const TNAMES[]={"Pim","Wobble","Tansy","Bramble","Fennick","Quill","Mopsy","Nib","Juniper","Bobbin","Clover","Pip","Hazel","Tumble","Fig","Moss",
+  "Wren","Button","Dandy","Sorrel","Pudding","Twill","Nettle","Marlo","Bimble","Acorn","Lark","Puddle","Thimble","Basil","Kip","Willow",
+  "Noodle","Fern","Biscuit","Rumble","Plum","Sprig","Loam","Toffee","Burdock","Minnow","Pebble","Dew","Hob","Saffy","Gumdrop","Ozzie"};
+static void tCritsInit(void){
+  nTC=0;uint32_t sd=4471;
+  #define CR() (sd=sd*1664525u+1013904223u,(double)(sd>>8)/16777216.0)
+  for(int h=0;h<nTH&&nTC<TNCR;h++)for(int r=0;r<(h%3==0?2:1)&&nTC<TNCR;r++){TCrit*c=&tcr[nTC];memset(c,0,sizeof*c);
+    c->kind=thouse[h].k<0?(r?CK_FROG:CK_SNAIL):(int)(CR()*CK_N);if(c->kind>=CK_N)c->kind=CK_N-1;
+    c->house=h;c->node=tHouseNode(h);c->item=c->carry=thouse[h].item;c->state=0;c->timer=1+CR()*14;c->slot=nTC%4;
+    tDoor(h,&c->x,&c->y,&c->z);c->yaw=thouse[h].a+M_PI;c->spd=c->kind==CK_SNAIL?0.9:1.6+0.8*CR();c->ph=CR()*TAU;
+    static const double PAL[12][3]={{1,0.55,0.6},{0.55,0.8,1},{1,0.85,0.4},{0.6,0.95,0.55},{0.85,0.6,1},{1,0.65,0.3},{0.4,0.85,0.8},{0.95,0.95,0.9},{0.7,0.5,0.35},{0.95,0.45,0.45},{0.5,0.6,0.95},{0.75,0.9,0.4}};
+    const int p=(int)(CR()*12)%12,q=(p+3+(int)(CR()*6))%12;for(int k=0;k<3;k++){c->c1[k]=PAL[p][k];c->c2[k]=PAL[q][k];}
+    if(c->kind==CK_TWIG){c->c1[0]=0.55;c->c1[1]=0.4;c->c1[2]=0.26;}if(c->kind==CK_FROG){c->c1[0]=0.35+0.2*CR();c->c1[1]=0.75;c->c1[2]=0.35;}
+    snprintf(c->name,sizeof c->name,"%s",TNAMES[nTC%(int)(sizeof TNAMES/sizeof TNAMES[0])]);nTC++;}
+  #undef CR
+}
+static void tChime(double x,double y,double z,int area,int deg){
+  const double d=hyp3(x-PL.x,y-PL.y,z-PL.z);if(d>40)return;const double g=0.05*(1-d/40),pan=clampd(sin(atan2(x-PL.x,z-PL.z)-PL.yaw),-1,1)*0.7;
+  const double f=440*pow(2,(msNote(&MS[area],deg)+12-69)/12.0);sndTone(0,0.6,OSC_SINE,f,f,g,pan,0);sndTone(0.12,0.7,OSC_SINE,f*1.5,f*1.5,g*0.7,pan,0);}
+static void tCritSay(TCrit*c,const char*s){snprintf(c->say,sizeof c->say,"%s",s);c->sayT=4;}
+static void tCritUpdate(TCrit*c,double dt){
+  c->sayT-=dt;c->giftCD-=dt;c->hop=maxd(0,c->hop-dt*2);
+  if(c->state==0){c->timer-=dt;if(c->timer>0)return;
+    /* most trips are to a neighbour not too far off; now and then a long journey */
+    int best=-1;double bc=1e18;const int far=frand()<0.25;int tmp[48];
+    for(int tries=0;tries<5;tries++){const int p=(int)(frand()*nTH)%nTH;if(p==c->house||thouse[p].item==c->item)continue;
+      if(tPath(c->node,tHouseNode(p),tmp,48)<0)continue;const double cost=far?-tPathCost:tPathCost;if(cost<bc){bc=cost;best=p;}}
+    if(best>=0&&tRoute(c,best,WK_TRADE)){c->partner=best;c->state=1;c->carry=c->item;return;}
+    c->timer=3;return;}
+  if(c->wi>=c->nwp){c->state=0;c->timer=5;return;}
+  TWp*w=&c->wp[c->wi];
+  #define NEXTWP() do{c->wi++;c->sub=0;c->sx=c->x;c->sy=c->y;c->sz=c->z;}while(0)
+  switch(w->k){
+  case WK_WALK:case WK_GWALK:{
+    const double dx=w->x-c->x,dz=w->z-c->z,d=hyp2(dx,dz),st=c->spd*dt;
+    if(d>1e-4)c->yaw=atan2(dx,dz);c->ph+=st*3.2;
+    if(d<=st){c->x=w->x;c->z=w->z;c->y=w->k==WK_GWALK?trTerr(c->x,c->z):w->y;NEXTWP();}
+    else{c->x+=dx/d*st;c->z+=dz/d*st;if(w->k==WK_GWALK)c->y=trTerr(c->x,c->z);else{const double tot=hyp2(w->x-c->sx,w->z-c->sz);c->y=tot>1e-3?lerp(c->sy,w->y,1-d/tot):w->y;}}
+    break;}
+  case WK_LIFT:{TLift*L=&tlift[w->id];const double ox=cos(L->a)*((c->slot&1)?0.7:-0.7),oz=-sin(L->a)*((c->slot&1)?0.7:-0.7),fx=sin(L->a)*((c->slot&2)?0.6:-0.6),fz=cos(L->a)*((c->slot&2)?0.6:-0.6);
+    if(c->sub==0){if(L->dock==w->a&&L->left>0.8)c->sub=1;else break;}
+    if(c->sub==1){const double tx=L->cx+ox+fx,tz=L->cz+oz+fz;const double dx=tx-c->x,dz=tz-c->z,d=hyp2(dx,dz);
+      if(d>0.05&&L->dock>=0){c->x+=dx/d*mind(d,c->spd*dt);c->z+=dz/d*mind(d,c->spd*dt);c->ph+=c->spd*dt*3.2;c->yaw=atan2(dx,dz);}else{c->x=tx;c->z=tz;}
+      c->y=L->y;if(L->dock==w->b){w->k=WK_WALK;c->sub=0;c->sx=c->x;c->sy=c->y;c->sz=c->z;}}
+    break;}
+  case WK_VINE:{TVineS*v=&tvine[w->id];
+    if(c->sub==0){if(v->busy||v->swT>0)break;if(v->side!=w->a){v->swT=tVineDur(w->id);break;}v->busy=1;c->sub=1;c->rideT=0;if(frand()<0.5)tCritSay(c,"Wheeeee!");}
+    c->rideT+=dt;const double u=c->rideT/tVineDur(w->id);tVinePos(w->id,w->a,u,&c->x,&c->y,&c->z);c->y-=0.0;c->yaw=atan2(tspan[w->id].x[1-w->a]-tspan[w->id].x[w->a],tspan[w->id].z[1-w->a]-tspan[w->id].z[w->a]);
+    if(u>=1){v->side=1-w->a;v->busy=0;NEXTWP();}break;}
+  case WK_ZIP:{if(c->sub==0){c->sub=1;c->rideT=0;}c->rideT+=dt;tZipPos(w->id,c->rideT,&c->x,&c->y,&c->z);c->yaw=atan2(tspan[w->id].x[1]-tspan[w->id].x[0],tspan[w->id].z[1]-tspan[w->id].z[0]);
+    if(c->rideT>=tZipDur(w->id)){c->x=w->x;c->y=w->y;c->z=w->z;NEXTWP();}break;}
+  case WK_SLIDE:{if(c->sub==0){c->sub=1;c->rideT=0;}c->rideT+=dt;double a;tSlidePos(c->rideT,&c->x,&c->y,&c->z,&a);c->yaw=a+M_PI/2;
+    if(c->rideT>=TSLD){c->x=w->x;c->z=w->z;c->y=trTerr(c->x,c->z);NEXTWP();}break;}
+  case WK_TRADE:{if(c->sub==0){c->sub=1;c->timer=4;c->hop=1;const int area=thouse[w->id].k<0?TRN:thouse[w->id].t;tChime(c->x,c->y,c->z,area,c->kind+2);tTrades++;
+      char b[140];snprintf(b,sizeof b,"%s for %s? A lovely swap!",TIN[c->item],TIN[thouse[w->id].item]);tCritSay(c,b);c->yaw=thouse[w->id].a;}
+    c->timer-=dt;if(c->timer<=2&&c->carry==c->item){c->carry=thouse[w->id].item;c->hop=1;}
+    if(c->timer<=0){c->node=tHouseNode(w->id);if(!tRoute(c,c->house,WK_HOME)){tDoor(c->house,&c->x,&c->y,&c->z);c->node=tHouseNode(c->house);c->state=0;c->timer=8;}}
+    break;}
+  default:c->state=0;c->timer=6+12*frand();c->node=tHouseNode(c->house);c->carry=c->item;break;
+  }
+  #undef NEXTWP
+}
+/* ---- each area's patch to start with ---- */
+static const float TPRE[TRN+1][MP_N]={ /* VOL TEMPO ROOT SCALE WAVE OCT DENS CUT RES DEC LRATE LDEPTH LDEST ECHO FB DRONE KNOCK */
+  {0.70f,0.45f,0.20f,0.05f,0.30f,0.60f,0.62f,0.50f,0.35f,0.30f,0.25f,0.35f,0.10f,0.35f,0.45f,0.25f,0.55f},  /* Grandmother: a busy market jingle */
+  {0.60f,0.28f,0.45f,0.50f,0.90f,0.60f,0.42f,0.62f,0.20f,0.65f,0.12f,0.25f,0.50f,0.55f,0.62f,0.20f,0.12f},  /* Lantern Oak: lydian bells */
+  {0.75f,0.22f,0.60f,0.35f,0.10f,0.35f,0.50f,0.40f,0.30f,0.55f,0.18f,0.70f,0.50f,0.45f,0.55f,0.55f,0.25f},  /* Mossbell: soft dorian, drifting left and right */
+  {0.55f,0.68f,0.30f,0.78f,0.70f,0.35f,0.70f,0.32f,0.55f,0.18f,0.55f,0.40f,0.10f,0.25f,0.35f,0.15f,0.75f},  /* Honeycomb: buzzy squares, busy knocks */
+  {0.55f,0.40f,0.10f,0.93f,0.50f,0.10f,0.55f,0.35f,0.75f,0.35f,0.20f,0.65f,0.10f,0.35f,0.50f,0.60f,0.45f},  /* Mushroom Tower: low resonant saw, hirajoshi */
+  {0.60f,0.35f,0.70f,0.65f,0.10f,0.85f,0.40f,0.70f,0.20f,0.50f,0.55f,0.12f,0.30f,0.50f,0.55f,0.25f,0.20f},  /* Whistling Pine: whistles in whole tones */
+  {0.60f,0.08f,0.35f,0.20f,0.90f,0.60f,0.35f,0.60f,0.25f,0.85f,0.08f,0.30f,0.90f,0.70f,0.75f,0.45f,0.05f},  /* Stargazer: slow bells, a long echo */
+  {0.65f,0.55f,0.55f,0.05f,0.30f,0.85f,0.55f,0.65f,0.30f,0.25f,0.35f,0.30f,0.70f,0.35f,0.40f,0.10f,0.45f},  /* Blossom Elm: bright and bouncy */
+  {0.70f,0.30f,0.15f,0.35f,0.10f,0.35f,0.30f,0.45f,0.40f,0.60f,0.10f,0.40f,0.10f,0.40f,0.50f,0.60f,0.35f}}; /* the floor: frogs and a drone */
+static const char*const TSN[TRN+1]={"GRANDMOTHER","LANTERN OAK","MOSSBELL","HONEYCOMB","MUSHROOM TOWER","WHISTLING PINE","STARGAZER","BLOSSOM ELM","MOSSY FLOOR"};
+static const char*trAreaName(int a){return a<TRN?TT[a].n:"THE MOSSY FLOOR";}
+/* ---- build everything ---- */
+static void trBuild(void){
+  if(trBuilt)return;trBuilt=1;kCols();
+  memset(ntres,0,sizeof ntres);nTH=0;nTL=0;
+  tSpans();
+  for(int c=0;c<TNC;c++){const TConn*C=&TCON[c];const double w=C->type==TE_BRIDGE||C->type==TE_LOG?1.7:1.3;
+    tReserve(C->a,C->ka,tspan[c].a[0],w/trRo(C->a,C->ka));tReserve(C->b,C->kb,tspan[c].a[1],w/trRo(C->b,C->kb));}
+  for(int t=0;t<TRN;t++){ /* the lift takes the angle clear on every ring */
+    double best=0,bc=-1e9;for(int i=0;i<180;i++){const double a=i*TAU/180;double c=tClear(t,TNL,a,0.25);
+      for(int k=0;k<TNL;k++)if(tHas(t,k))c=mind(c,tClear(t,k,a,2.4/trRo(t,k)));if(c>bc){bc=c;best=a;}}
+    tlift[t].a=best;for(int k=0;k<TNL;k++)tReserve(t,k,best,2.5/trRo(t,k));tReserve(t,TNL,best,0.3);
+    /* the root stair: its top needs a clear arc on the low ring, its whole sweep on the floor */
+    const double rsm=trRsi(t)+1.6,da=0.75/rsm;bc=-1e9;
+    for(int i=0;i<180;i++){const double a=i*TAU/180,c=mind(tClear(t,0,a-6*da,6*da+0.08),tClear(t,TNL,a-TNS*da/2,TNS*da/2+0.12));if(c>bc){bc=c;best=a;}}
+    tStairA[t]=best;tReserve(t,0,best-6*da,6*da+0.1);tReserve(t,TNL,best-TNS*da/2,TNS*da/2+0.15);}
+  { /* the slide leaves the branch ring of the Mushroom Tower where no bridge follows it round */
+    double best=0,bm=-1e9;for(int i=0;i<180;i++){const double a=i*TAU/180;double m=1e9;
+      for(int r=0;r<ntres[4][TSLK];r++){const double d=wrapA(tres[4][TSLK][r][0]-a),hw=tres[4][TSLK][r][1];m=mind(m,d<0?-0.3-hw-d:d>0.95+hw?d-0.95-hw:-1);}
+      if(m>bm){bm=m;best=a;}}
+    tSlA=best;tSlR=trRc(4)+4.6;tReserve(4,TSLK,best,1.6/trRo(4,TSLK));}
+  for(int t=0;t<TRN;t++){const double rt=trR(t,TLY[0]),a=tFree(t,0,1.9/(rt+1.2)+0.03,t*1.7);tReserve(t,0,a,1.9/(rt+1.2)+0.03);
+    trAt(t,rt+1.25,a,&track[t].x,&track[t].z);track[t].y=TLY[0];track[t].yaw=a;track[t].area=t;}
+  track[TRN]=(TRack){8,0,TGZ+7,-M_PI/2,TRN};
+  /* houses: up to five round each ring */
+  for(int t=0;t<TRN;t++)for(int k=0;k<TNL;k++)if(tHas(t,k)){const double rt=trR(t,TLY[k]),hw=2.9/(rt+6.4);const int n=t==0?5:k==0?3:2+(k&1);
+    for(int i=0;i<n&&nTH<TMH;i++){const double a=tFree(t,k,hw,i*2.4+k*0.9+t);if(tClear(t,k,a,hw)<0)break;tReserve(t,k,a,hw);
+      THouse*H=&thouse[nTH++];H->t=t;H->k=k;H->a=a;trAt(t,rt+6.4,a,&H->x,&H->z);H->y=TLY[k];H->yaw=a;H->item=t;H->style=(i%3==2)?(TT[t].style+1+k)%5:TT[t].style;}}
+  for(int i=0;i<4&&nTH<TMH;i++){THouse*H=&thouse[nTH++];const double a=0.5+i*TAU/4;H->t=-1;H->k=-1;H->a=a;H->x=TPX+sin(a)*(TPR+11);H->z=TPZ+cos(a)*(TPR+11)/1.3;
+    H->y=trTerr(H->x,H->z)-0.1;H->item=8+(i&1);H->style=4;}
+  /* the meshes */
+  for(int t=0;t<TRN;t++){tTrunk(t);for(int k=0;k<TNL;k++)if(tHas(t,k))tRing(t,k);tStair(t);tLiftSetup(t);tLiftBuild(t);}
+  for(int c=0;c<TNC;c++)tSpanBuild(c);
+  tSlideBuild();
+  {MB mb;mbInit(&mb,32);int last=-2;
+    for(int h=0;h<nTH;h++){const THouse*H=&thouse[h];const int key=H->t*16+H->k;if(key!=last&&mb.n>2000){kAdd(&mb);mbInit(&mb,32);}last=key;
+      tHouseBuild(&mb,H->t>=0?&TT[H->t]:&TFLOOR,H->x,H->y,H->z,H->a,H->style,H->item,(H->t+1)+97*(H->k+1));}
+    for(int a=0;a<=TRN;a++)tRackBuild(&mb,track[a].x,track[a].y,track[a].z,track[a].yaw,a<TRN?TT[a].wood:TFLOOR.wood);
+    kGateRing(&mb,0,0,TGZ,0,CL(0.5,0.68,0.5),KM_CARVE);
+    kAdd(&mb);}
+  tGround();tFloor();
+  tGraph();
+  nMS=TRN+1;for(int a=0;a<=TRN;a++)msInit(&MS[a],TPRE[a],4500+a*17);
+}
+/* ---- going in and out ---- */
+static int tgPlot=-1,tgBuilt=0;static double tgX,tgZ,tgY,tgYaw,trGateCD=0,trPrevD=0,trPrevDH=0,trFlash=0;
+static int trPanel=-1,trSel=0,trSeenN=0,trGifts=0;static uint32_t trSeen[64];
+static char trWhere[96],trPrompt[140],trSayS[200];static double trSayT=0;static int trSayI=-1;
+typedef struct{int on,type,id,dir;double t;}TRideS;static TRideS trRide;
+static void msGains(const double*w){
+  if(auLive())pthread_mutex_lock(&AU.mu);for(int a=0;a<nMS;a++)MS[a].gainT=w?w[a]:0;if(auLive())pthread_mutex_unlock(&AU.mu);}
+static void msSet(int a,int i,float v){if(auLive())pthread_mutex_lock(&AU.mu);MS[a].p[i]=v;if(auLive())pthread_mutex_unlock(&AU.mu);}
+static void tgSetup(void){
+  if(tgBuilt||!nPlots)return;tgBuilt=1;kCols();
+  for(int pi=nPlots-1;pi>=0&&tgPlot<0;pi--){if(pi==sgPlot)continue;const Plot*p=&plots[pi];plotFrame(pi);
+    const double cand[3][2]={{0,p->hz+3.6},{p->hx+3.6,0},{-p->hx-3.6,0}};
+    for(int c=0;c<3&&tgPlot<0;c++){double wx,wz;lw(cand[c][0],cand[c][1],&wx,&wz);int ok=hyp2(wx-sgX,wz-sgZ)>20;double lo=1e9,hi=-1e9;
+      for(double dz=-3;dz<=3&&ok;dz+=1)for(double dx=-3;dx<=3&&ok;dx+=1){const double px=wx+dx,pz=wz+dz;const int ce=cellAt(px,pz);
+        if(ce<0||ctype[ce]==T_TRENCH||ctype[ce]==T_ROAD||ctype[ce]==T_FOREST){ok=0;break;}
+        const IList*l=colsNear(px,pz);for(int i=0;i<l->n;i++)if(insideCol(&cols[l->v[i]],px,pz,0.6)){ok=0;break;}
+        if(waterLevelAt(px,pz)>terrainH(px,pz)-0.4)ok=0;const double h=terrainH(px,pz);lo=mind(lo,h);hi=maxd(hi,h);}
+      if(!ok||hi-lo>1.2)continue;
+      tgPlot=pi;tgX=wx;tgZ=wz;tgY=terrainH(wx,wz);tgYaw=atan2(wx-p->x,wz-p->z);}}
+  if(tgPlot<0){tgPlot=nPlots>1&&sgPlot==0?1:0;plotFrame(tgPlot);lw(-plots[tgPlot].hx-3.6,0,&tgX,&tgZ);tgY=terrainH(tgX,tgZ);tgYaw=plots[tgPlot].yaw-M_PI/2;}
+  MB mb;mbInit(&mb,32);kGateRing(&mb,tgX,tgY,tgZ,tgYaw,CL(0.5,0.68,0.5),KM_CARVE);addStaticTo(&mb,I3,&PSTv,&nPST,&capPST);rtStaticsBuilt=-1;
+}
+static void tgDraw(void){
+  if(tgPlot<0||hyp2(tgX-CX,tgZ-CZ)>FAR+5)return;
+  kGateSwirl(tgX,tgY,tgZ,tgYaw,peaceT*1.1+2);
+  for(int i=0;i<10;i++){const double a=peaceT*0.45+i*0.63,r=2.6+0.6*sin(peaceT+i),y=tgY+0.6+1.8*(0.5+0.5*sin(peaceT*1.3+i*1.7)),f=0.6+0.4*sin(peaceT*5+i);
+    cMat(TX_FLAT,120*f,255*f,140*f,1,2,1);kDot(tgX+sin(a)*r,y,tgZ+cos(a)*r,0.07);}
+}
+static void trEnter(void){
+  if(!chWorld){trSwap();chWorld=1;}
+  trBuild();if(!trMade){tCritsInit();trMade=1;}
+  for(int i=0;i<nDrones;i++)if(drones[i].voice>=0)stopVoice(drones[i].voice);
+  nDrones=0;nMunis=0;nParts=0;
+  if(pRide>=0)critDismount();pSit=0;PL.crouch=0;
+  inCh=1;rtHistOK=0;setFar(520,150);
+  PL.x=0;PL.z=TGZ+3.5;PL.y=trTerr(PL.x,PL.z);PL.ecam=PL.y+1.62;PL.yaw=0;PL.pitch=0.12;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.surface=0;PL.inTrench=PL.underRoof=PL.hidden=0;PL.mantleOn=0;
+  trPrevD=PL.z-TGZ;trGateCD=1.2;trFlash=1;trPanel=-1;trRide.on=0;flashT=0;
+  sndGate();toast("INTO THE TALLWOOD",0xffa8f0b0,2.6);
+}
+static void trLeave(void){
+  inCh=0;rtHistOK=0;setFar(82,26);if(chWorld){trSwap();chWorld=0;}msGains(NULL);trPanel=-1;trRide.on=0;
+  const double fx=sin(tgYaw),fz=cos(tgYaw);PL.x=tgX+fx*2.6;PL.z=tgZ+fz*2.6;PL.yaw=tgYaw;PL.pitch=0;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.mantleOn=0;
+  PL.y=groundAt(PL.x,PL.z,terrainH(PL.x,PL.z)+0.5);PL.ecam=PL.y+1.62;
+  trPrevDH=2.6;trGateCD=1.2;trFlash=1;
+  sndGate();{char b[96];snprintf(b,sizeof b,"BACK AT %s",plots[tgPlot].n);toast(b,0xffa8f0b0,2.6);}
+}
+static void trReset(void){if(chWorld){trSwap();chWorld=0;}msGains(NULL);trPanel=-1;trRide.on=0;trGateCD=0;}
+static void tgUpdate(double dt){
+  if(tgPlot<0)return;trGateCD-=dt;trFlash=maxd(0,trFlash-dt*1.5);
+  const double dx=PL.x-tgX,dz=PL.z-tgZ,d=dx*sin(tgYaw)+dz*cos(tgYaw),l=dx*cos(tgYaw)-dz*sin(tgYaw);
+  if(trGateCD<=0&&trPrevDH*d<=0&&fabs(l)<1.4&&PL.y<tgY+2.6&&!bRace&&PL.alive)trEnter();
+  else trPrevDH=d;
+}
+static int trHold(void){
+  if(!inCh||!chWorld||(!trRide.on&&trPanel<0))return 0;
+  PL.vx=PL.vz=0;if(trRide.on)PL.vy=0;PL.bobAmt=0;PL.jumpBuf=0;return 1;
+}
+/* ---- rides ---- */
+static void trRideStart(int type,int id,int dir){
+  trRide=(TRideS){1,type,id,dir,0};trPanel=-1;PL.mantleOn=0;
+  if(type==TE_SLIDE){PL.yaw=tSlA+M_PI/2;sndNoise(0,TSLD,FT_BP,900,0.6,0.05,0,500);toast("WHEEEE!",0xffffd27a,1.5);}
+  else{const TSpan*s=&tspan[id];PL.yaw=atan2(s->x[1-dir]-s->x[dir],s->z[1-dir]-s->z[dir]);
+    if(type==TE_VINE){tvine[id].busy=1;sndNoise(0,tVineDur(id),FT_BP,500,0.5,0.06,0,1400);toast("HOLD ON!",0xffa8f0b0,1.2);}
+    else{sndNoise(0,tZipDur(id),FT_BP,1800,2,0.05,0,3200);sndTone(0,tZipDur(id),OSC_SAW,180,420,0.015,0,1);}}
+}
+static void trRideUpdate(double dt){
+  if(!trRide.on)return;trRide.t+=dt;double x=PL.x,y=PL.y,z=PL.z,T=1,a;
+  switch(trRide.type){
+  case TE_VINE:T=tVineDur(trRide.id);tVinePos(trRide.id,trRide.dir,trRide.t/T,&x,&y,&z);break;
+  case TE_ZIP:T=tZipDur(trRide.id);tZipPos(trRide.id,trRide.t,&x,&y,&z);break;
+  default:T=TSLD;tSlidePos(trRide.t,&x,&y,&z,&a);PL.yaw+=wrapA(a+M_PI/2-PL.yaw)*mind(1,dt*3);break;
+  }
+  PL.x=x;PL.y=y;PL.z=z;PL.vx=PL.vz=PL.vy=0;PL.grounded=0;PL.ecam=y+1.62;
+  if(trRide.t<T)return;
+  trRide.on=0;
+  if(trRide.type==TE_SLIDE){double ex,ey,ez;const TEdge e={0,0,TE_SLIDE,0,0,0,0};tPort(&e,1,&ex,&ey,&ez);PL.x=ex;PL.z=ez;PL.vx=sin(PL.yaw)*4;PL.vz=cos(PL.yaw)*4;}
+  else{const int c=trRide.id,e=trRide.type==TE_ZIP?1:1-trRide.dir,t=e?TCON[c].b:TCON[c].a;const double r=trRo(t,e?TCON[c].kb:TCON[c].ka)-2.2;
+    trAt(t,r,tspan[c].a[e],&PL.x,&PL.z);if(trRide.type==TE_VINE){tvine[c].side=1-trRide.dir;tvine[c].busy=0;}}
+  PL.y=chGround(PL.x,PL.z,PL.y+1.5);PL.ecam=PL.y+1.62;PL.grounded=1;PL.landDip=0.2;sndNoise(0,0.16,FT_LP,500,0.7,0.12,0,0);
+}
+/* ---- the synth panel ---- */
+#define TPROWS (MP_N+2)
+static const char*const MPNAME[MP_N]={"VOLUME","TEMPO","ROOT","SCALE","WAVE","OCTAVE","DENSITY","CUTOFF","RESONANCE","DECAY","LFO RATE","LFO DEPTH","LFO PATCH","ECHO","FEEDBACK","DRONE","KNOCK"};
+static int msSteps(int i){return i==MP_ROOT?12:i==MP_SCALE?MS_NSC:i==MP_WAVE?MW_N:i==MP_OCT?4:i==MP_LDEST?ML_N:0;}
+static void msValStr(const MSyn*m,int i,char*o,size_t n){
+  static const char*NN[12]={"A","A#","B","C","C#","D","D#","E","F","F#","G","G#"};const float v=m->p[i];
+  switch(i){
+  case MP_TEMPO:snprintf(o,n,"%d BPM",(int)(50+130*v));break;
+  case MP_ROOT:snprintf(o,n,"%s",NN[clampi((int)(v*11.99),0,11)]);break;
+  case MP_SCALE:snprintf(o,n,"%s",MSCNAME[clampi((int)(v*MS_NSC),0,MS_NSC-1)]);break;
+  case MP_WAVE:snprintf(o,n,"%s",MWNAME[clampi((int)(v*MW_N),0,MW_N-1)]);break;
+  case MP_OCT:snprintf(o,n,"%+d",(int)(v*3.99)-1);break;
+  case MP_CUT:snprintf(o,n,"%d HZ",(int)(60*pow(120,v)));break;
+  case MP_DEC:snprintf(o,n,"%d MS",(int)(1000*(0.03+2.2*v*v)));break;
+  case MP_LRATE:snprintf(o,n,"%.2f HZ",0.04+8*v*v);break;
+  case MP_LDEST:snprintf(o,n,"\xe2\x96\xb6 %s",MLNAME[clampi((int)(v*ML_N),0,ML_N-1)]);break;
+  default:snprintf(o,n,"%d%%",(int)(v*100+0.5));
+  }
+}
+static void trAdj(int dir){
+  MSyn*m=&MS[trPanel];
+  if(trSel==MP_N){if(auLive())pthread_mutex_lock(&AU.mu);msMutate(m,(uint32_t)(frand()*1e9));if(auLive())pthread_mutex_unlock(&AU.mu);toast("NEW PATTERN",0xffa8f0b0,1);}
+  else if(trSel==MP_N+1){if(auLive())pthread_mutex_lock(&AU.mu);memcpy(m->p,TPRE[trPanel],sizeof m->p);msMutate(m,4500+trPanel*17);if(auLive())pthread_mutex_unlock(&AU.mu);toast("PATCH RESET",0xffa8f0b0,1);}
+  else{const int n=msSteps(trSel);float v=m->p[trSel];
+    if(n){int k=clampi((int)(v*n),0,n-1)+dir;k=(k%n+n)%n;v=(k+0.5f)/n;}else v=(float)clampd(v+dir/32.0,0,1);msSet(trPanel,trSel,v);}
+  sndTone(0,0.05,OSC_SINE,1200+trSel*40,1200+trSel*40,0.02,0,0);
+}
+static void trPanelInput(double dt){
+  static int pu=0,pd=0,pa=0;static double rep=0;
+  const int up=K[KC_W]||K[KC_UP],dn=K[KC_S]||K[KC_DOWN],dir=((K[KC_D]||K[KC_RIGHT])?1:0)-((K[KC_A]||K[KC_LEFT])?1:0);
+  if(up&&!pu)trSel=(trSel+TPROWS-1)%TPROWS;if(dn&&!pd)trSel=(trSel+1)%TPROWS;
+  if(dir){if(!pa){trAdj(dir);rep=0.35;}else if(trSel<MP_N){rep-=dt;if(rep<=0){trAdj(dir);rep=0.07;}}}
+  pu=up;pd=dn;pa=dir!=0;
+}
+/* ---- where you are ---- */
+static void trWhereAt(char*o,size_t n){
+  const double x=PL.x,y=PL.y,z=PL.z;
+  if(trRide.on){snprintf(o,n,"%s",trRide.type==TE_VINE?"SWINGING ON A VINE":trRide.type==TE_ZIP?"ON THE ZIP LINE":"DOWN THE SPIRAL SLIDE");return;}
+  for(int t=0;t<TRN;t++){const TLift*L=&tlift[t];const double dx=x-L->cx,dz=z-L->cz,lx=cos(L->a)*dx-sin(L->a)*dz,lz=sin(L->a)*dx+cos(L->a)*dz;
+    if(fabs(lx)<1.9&&fabs(lz)<1.9&&fabs(y-L->y)<1){snprintf(o,n,"%s \xc2\xb7 THE ELEVATOR",TT[t].n);return;}}
+  for(int c=0;c<TNC;c++){const int ty=TCON[c].type;if(ty!=TE_BRIDGE&&ty!=TE_LOG)continue;const TSpan*s=&tspan[c];
+    const double ux=(s->x[1]-s->x[0])/s->len,uz=(s->z[1]-s->z[0])/s->len,u=((x-s->x[0])*ux+(z-s->z[0])*uz)/s->len;
+    if(u<0.03||u>0.97)continue;if(fabs(-(x-s->x[0])*uz+(z-s->z[0])*ux)<1.8&&fabs(y-tSpanY(s,u))<2){
+      if(ty==TE_LOG)snprintf(o,n,"THE HOLLOW LOG \xc2\xb7 %s TO %s",TSN[TCON[c].a],TSN[TCON[c].b]);else snprintf(o,n,"ROPE BRIDGE \xc2\xb7 %s TO %s",TSN[TCON[c].a],TSN[TCON[c].b]);return;}}
+  for(int t=0;t<TRN;t++){const double r=hyp2(x-TT[t].x,z-TT[t].z);
+    for(int k=0;k<TNL;k++)if(tHas(t,k)&&fabs(y-TLY[k])<3&&r<trRo(t,k)+3){snprintf(o,n,"%s \xc2\xb7 %s",TT[t].n,TLN[k]);return;}
+    if(r<trRsi(t)+4&&y>0.6&&y<12.5){snprintf(o,n,"%s \xc2\xb7 THE ROOT STAIR",TT[t].n);return;}}
+  if(y>trTerr(x,z)+4){snprintf(o,n,"HIGH IN THE TALLWOOD");return;}
+  if(fabs(x-56)<14&&fabs(z-30)<2.5){snprintf(o,n,"THE HOLLOW LOG ON THE FLOOR");return;}
+  if(hyp2(x-TPX,(z-TPZ)*1.3)<TPR+14){snprintf(o,n,"THE MIRROR POND");return;}
+  if(hyp2(x,z-TGZ)<10){snprintf(o,n,"THE SLIPGATE");return;}
+  for(int t=0;t<TRN;t++)if(hyp2(x-TT[t].x,z-TT[t].z)<TT[t].r0*2.6){snprintf(o,n,"%s \xc2\xb7 THE ROOTS",TT[t].n);return;}
+  snprintf(o,n,"THE MOSSY FLOOR");
+}
+/* what F does here: 1 rack, 2 vine, 3 zip, 4 slide, 5 creature, 6 gate; *arg says which */
+static int trTarget(int*arg,int*arg2){
+  for(int a=0;a<=TRN;a++){const TRack*r=&track[a];const double fx=r->x+sin(r->yaw)*1.3,fz=r->z+cos(r->yaw)*1.3;if(hyp2(PL.x-fx,PL.z-fz)<2.0&&fabs(PL.y-r->y)<1.5){*arg=a;return 1;}}
+  for(int c=0;c<TNC;c++){const int ty=TCON[c].type;if(ty!=TE_VINE&&ty!=TE_ZIP)continue;const TSpan*s=&tspan[c];
+    for(int e=0;e<(ty==TE_ZIP?1:2);e++)if(hyp2(PL.x-s->x[e],PL.z-s->z[e])<2.4&&fabs(PL.y-s->y[e])<1.6){*arg=c;*arg2=e;return ty==TE_VINE?2:3;}}
+  {double x,y,z;const TEdge e={0,0,TE_SLIDE,0,0,0,0};tPort(&e,0,&x,&y,&z);if(hyp2(PL.x-x,PL.z-z)<2.2&&fabs(PL.y-y)<1.6)return 4;}
+  {int bi=-1;double bd=2.8;for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0||fabs(c->y-PL.y)>1.8)continue;const double d=hyp2(c->x-PL.x,c->z-PL.z);if(d<bd){bd=d;bi=i;}}if(bi>=0){*arg=bi;return 5;}}
+  if(hyp2(PL.x,PL.z-TGZ)<5)return 6;
+  return 0;
+}
+static void trUse(void){
+  if(trPanel>=0){trPanel=-1;sndTone(0,0.08,OSC_SINE,700,500,0.03,0,0);return;}
+  if(trRide.on)return;
+  int a=0,b=0;const int k=trTarget(&a,&b);
+  switch(k){
+  case 1:trPanel=a;trSel=0;nToasts=0;sndTone(0,0.12,OSC_SINE,500,900,0.03,0,0);break;
+  case 2:{TVineS*v=&tvine[a];if(v->busy||v->swT>0){snprintf(trSayS,sizeof trSayS,"Someone is on the vine. Wait for it to come back.");trSayT=2.5;trSayI=-1;}
+    else if(v->side!=b){v->swT=tVineDur(a);snprintf(trSayS,sizeof trSayS,"You tug the rope. The vine swings back to you.");trSayT=2.5;trSayI=-1;sndNoise(0,0.8,FT_BP,600,0.5,0.05,0,1200);}
+    else trRideStart(TE_VINE,a,b);break;}
+  case 3:trRideStart(TE_ZIP,a,0);break;
+  case 4:trRideStart(TE_SLIDE,0,0);break;
+  case 5:{TCrit*c=&tcr[a];char st[120];c->hop=1;c->sayT=0;
+    const TWp*w=c->wi<c->nwp?&c->wp[c->wi]:NULL;
+    if(w&&w->k==WK_TRADE)snprintf(st,sizeof st,"Swapping %s for %s here!",TIN[c->item],TIN[thouse[c->partner].item]);
+    else if(c->carry==c->item)snprintf(st,sizeof st,"Taking %s to %s.",TIN[c->item],tHouseWhere(c->partner));
+    else snprintf(st,sizeof st,"Got %s! Home to %s.",TIN[c->carry],tHouseWhere(c->house));
+    snprintf(trSayS,sizeof trSayS,"%s I'm %s the %s. %s",CKHI[c->kind],c->name,CKN[c->kind],st);
+    if(c->giftCD<=0&&frand()<0.45){c->giftCD=90;score+=10;trGifts++;const size_t l=strlen(trSayS);snprintf(trSayS+l,sizeof trSayS-l," Have some %s! +10",TIN[c->carry]);}
+    trSayT=5;trSayI=a;const double f=c->kind==CK_FROG?180:c->kind==CK_SNOOT?260:c->kind==CK_SNAIL?330:520;
+    for(int i=0;i<3;i++)sndTone(i*0.09,0.08,OSC_SINE,f*(1+0.25*i),f*(1.1+0.25*i),0.04,0,0);break;}
+  case 6:snprintf(trSayS,sizeof trSayS,"Walk through the green ring to go back to the dacha.");trSayT=3;trSayI=-1;break;
+  default:break;
+  }
+}
+static void trUpdate(double dt){
+  trT+=dt;trGateCD-=dt;trFlash=maxd(0,trFlash-dt*1.5);trSayT=maxd(0,trSayT-dt);
+  {const double d=PL.z-TGZ;if(trGateCD<=0&&trPrevD*d<=0&&fabs(PL.x)<1.4&&PL.y<2.6&&!trRide.on){trLeave();return;}trPrevD=d;}
+  /* lifts carry whoever stands in them */
+  for(int t=0;t<TRN;t++){TLift*L=&tlift[t];const double dx=PL.x-L->cx,dz=PL.z-L->cz,lx=cos(L->a)*dx-sin(L->a)*dz,lz=sin(L->a)*dx+cos(L->a)*dz;
+    const int on=!trRide.on&&fabs(lx)<1.85&&fabs(lz)<1.85&&fabs(PL.y-L->y)<0.35&&PL.vy<=0.01;const double y0=L->y;tLiftMove(L,trT);
+    if(on){PL.y+=L->y-y0;PL.ecam+=L->y-y0;if(L->dock<0&&(int)(trT*2)!=(int)((trT-dt)*2))sndNoise(0,0.2,FT_BP,300,2,0.02,0,0);}
+    if(L->dock>0&&L->left>TLDW-0.1&&hyp3(L->cx-PL.x,L->y-PL.y,L->cz-PL.z)<25)sndTone(0,0.3,OSC_SINE,880,880,0.03,0,0);}
+  for(int c=0;c<TNC;c++)if(tvine[c].swT>0){tvine[c].swT-=dt;if(tvine[c].swT<=0){tvine[c].swT=0;tvine[c].side=1-tvine[c].side;}}
+  for(int i=0;i<nTC;i++){TCrit*c=&tcr[i];tCritUpdate(c,dt);
+    if(c->state&&!trRide.on){const double dx=PL.x-c->x,dz=PL.z-c->z,d=hyp2(dx,dz);if(d<0.7&&fabs(PL.y-c->y)<1.2&&d>1e-3){PL.x=c->x+dx/d*0.7;PL.z=c->z+dz/d*0.7;}}
+    if(c->state&&c->sayT<=0&&frand()<dt*0.04&&hyp2(c->x-PL.x,c->z-PL.z)<14){static const char*CH[]={"Morning!","Lovely day up here.","Mind the gap!","The lift is my favourite bit.","Busy busy!","Have you tried the synth?","Swap you a smile!","Tra la la."};tCritSay(c,CH[(int)(frand()*8)%8]);}}
+  trRideUpdate(dt);
+  if(trPanel>=0)trPanelInput(dt);
+  /* what you hear: the areas round you, and the one you are playing */
+  {double w[TRN+1],sum=0;const int low=PL.y<10;
+    for(int t=0;t<TRN;t++){const double d=hyp2(PL.x-TT[t].x,PL.z-TT[t].z);w[t]=kss(TT[t].r0+105,TT[t].r0+30,d)*(low?0.6:1);}
+    w[TRN]=low?1:0.12;if(trPanel>=0)w[trPanel]=maxd(w[trPanel],1.5);
+    for(int a=0;a<=TRN;a++)sum+=w[a];if(sum>1)for(int a=0;a<=TRN;a++)w[a]/=sum;msGains(w);}
+  trWhereAt(trWhere,sizeof trWhere);
+  {uint32_t h=2166136261u;for(const char*p=trWhere;*p;p++)h=(h^(uint8_t)*p)*16777619u;int seen=0;for(int i=0;i<trSeenN;i++)if(trSeen[i]==h)seen=1;
+    if(!seen&&trSeenN<64&&strcmp(trWhere,"HIGH IN THE TALLWOOD")){trSeen[trSeenN++]=h;if(trSeenN>1){score+=25;char b[140];snprintf(b,sizeof b,"%s \xc2\xb7 +25",trWhere);toast(b,0xffa8f0b0,2.2);}}}
+  trPrompt[0]=0;
+  if(trPanel<0&&!trRide.on){int a=0,b=0;switch(trTarget(&a,&b)){
+    case 1:snprintf(trPrompt,sizeof trPrompt,"*F* play the %s synth",a<TRN?TSN[a]:"MOSSY FLOOR");break;
+    case 2:{const TSpan*s=&tspan[a];const int o=b?TCON[a].a:TCON[a].b;snprintf(trPrompt,sizeof trPrompt,tvine[a].side==b&&!tvine[a].busy&&tvine[a].swT<=0?"*F* swing to %s":"*F* call the vine back (it is over at %s)",TSN[o]);(void)s;break;}
+    case 3:snprintf(trPrompt,sizeof trPrompt,"*F* zip line down to %s",TSN[TCON[a].b]);break;
+    case 4:snprintf(trPrompt,sizeof trPrompt,"*F* the spiral slide");break;
+    case 5:snprintf(trPrompt,sizeof trPrompt,"*F* say hello to %s",tcr[a].name);break;
+    case 6:snprintf(trPrompt,sizeof trPrompt,"Walk through the ring to go home");break;}}
+  /* the air is thick with pollen: you fall like a seed */
+  if(PL.vy<-14)PL.vy=-14;
+  if(PL.y<trTerr(PL.x,PL.z)-3){PL.y=trTerr(PL.x,PL.z);PL.vy=0;PL.grounded=1;}
+  birdT-=dt;if(birdT<=0){birdT=rnd(1.5,4.5);sndChirp(rnd(-1,1));}
+  PL.hp=mind(100,PL.hp+dt*2);
+}
+/* ---- drawing ---- */
+static void trRope(double x0,double y0,double z0,double x1,double y1,double z1,double w){
+  const double dx=x1-x0,dy=y1-y0,dz=z1-z0,vx=(x0+x1)/2-CX,vy=(y0+y1)/2-CY,vz=(z0+z1)/2-CZ;
+  double sx=dy*vz-dz*vy,sy=dz*vx-dx*vz,sz=dx*vy-dy*vx;const double l=hyp3(sx,sy,sz);if(l<1e-6)return;sx*=w/2/l;sy*=w/2/l;sz*=w/2/l;
+  ctri(x0-sx,y0-sy,z0-sz,x0+sx,y0+sy,z0+sz,x1+sx,y1+sy,z1+sz,3);ctri(x0-sx,y0-sy,z0-sz,x1+sx,y1+sy,z1+sz,x1-sx,y1-sy,z1-sz,6);
+}
+static void tDrawCrit(const TCrit*c){
+  static const double WH[3]={0.98,0.98,0.95},BK[3]={0.08,0.07,0.1},GL[3]={1,0.9,0.4},LF[3]={0.3,0.7,0.3},WD[3]={0.6,0.45,0.3},RF[3]={0.75,0.3,0.25};
+  const int moving=c->state==1&&c->wi<c->nwp&&(c->wp[c->wi].k==WK_WALK||c->wp[c->wi].k==WK_GWALK||(c->wp[c->wi].k==WK_LIFT&&c->sub==1&&tlift[c->wp[c->wi].id].dock>=0));
+  const double sw=moving?sin(c->ph)*0.55:0,bob=moving?fabs(sin(c->ph))*0.06:0,hop=sin(c->hop*M_PI)*0.35,t=trT+c->slot*1.3;
+  const double*IC=TIC[c->carry];
+  const M34 M=mC(2,mT(c->x,c->y+bob+hop,c->z),mRY(c->yaw));
+  #define BALL(MM,x,y,z,sx,sy,sz,T) drawMeshO(&M_ICO,mMul(MM,mC(2,mT(x,y,z),mS(sx,sy,sz))),DO(.tint=T))
+  switch(c->kind){
+  case CK_BLOOMP:
+    for(int s=-1;s<=1;s+=2){const M34 L=mMul(M,mC(2,mT(s*0.18,1.08,0),mRX(s*sw)));part3(L,0,-0.53,0,0.07,1.06,0.07,TX_FLAT,c->c2);part3(L,0,-1.05,0.08,0.18,0.07,0.28,TX_FLAT,c->c2);}
+    BALL(M,0,1.5,0,0.55,0.5,0.55,c->c1);BALL(M,0,1.62,0.4,0.2,0.2,0.16,WH);BALL(M,0,1.63,0.53,0.09,0.09,0.06,BK);
+    part3(M,0,1.95,0,0.62,0.04,0.62,TX_FLAT,BK);part3(M,0,2.12,0,0.36,0.32,0.36,TX_FLAT,BK);part3(M,0,2.0,0,0.38,0.06,0.38,TX_FLAT,c->c2);
+    part3(M,0,1.0,0.22,0.34,0.24,0.3,TX_FLAT,IC);break;
+  case CK_SNOOT:
+    part3(M,0,0.85,0,0.66,0.56,1.1,TX_FLAT,c->c1);
+    for(int a=-1;a<=1;a+=2)for(int b=-1;b<=1;b+=2){const M34 L=mMul(M,mC(2,mT(a*0.22,0.6,b*0.38),mRX((a*b>0?1:-1)*sw)));part3(L,0,-0.3,0,0.14,0.6,0.14,TX_FLAT,c->c2);}
+    BALL(M,0,1.05,0.7,0.32,0.3,0.32,c->c1);for(int s=-1;s<=1;s+=2){BALL(M,s*0.15,1.15,0.95,0.07,0.07,0.05,BK);const M34 E=mMul(M,mC(2,mT(s*0.28,1.25,0.62),mRZ(s*(0.5+0.25*sin(t*3+s)))));part3(E,s*0.15,0,0,0.3,0.04,0.2,TX_FLAT,c->c2);}
+    {M34 T=mMul(M,mT(0,0.98,0.98));for(int i=0;i<4;i++){T=mMul(T,mRX(0.25+0.22*sin(t*2.2+i*0.8)));part3(T,0,0,0.14,0.12-i*0.015,0.12-i*0.015,0.3,TX_FLAT,c->c1);T=mMul(T,mT(0,0,0.28));}}
+    for(int s=-1;s<=1;s+=2)part3(M,s*0.42,0.95,-0.05,0.2,0.36,0.5,TX_FLAT,IC);break;
+  case CK_MOTH:{
+    for(int s=-1;s<=1;s+=2){const M34 L=mMul(M,mC(2,mT(s*0.12,0.55,0),mRX(s*sw)));part3(L,0,-0.28,0,0.07,0.56,0.07,TX_FLAT,BK);}
+    BALL(M,0,1.0,0,0.32,0.55,0.28,c->c1);BALL(M,0,1.68,0.05,0.25,0.24,0.24,c->c1);for(int s=-1;s<=1;s+=2)BALL(M,s*0.12,1.72,0.24,0.08,0.09,0.05,BK);
+    const double fl=0.35+0.35*sin(t*(moving?9:2.5));
+    for(int s=-1;s<=1;s+=2){const M34 W=mMul(M,mC(3,mT(s*0.1,1.25,-0.22),mRY(s*fl),mRZ(s*0.2)));part3(W,s*0.45,0,0,0.9,1.0,0.03,TX_FLAT,c->c2);
+      const M34 A=mMul(M,mC(2,mT(s*0.08,1.88,0.08),mRZ(-s*0.45)));part3(A,0,0.22,0,0.03,0.44,0.03,TX_FLAT,BK);
+      drawMeshO(&M_ICO,mMul(A,mC(2,mT(0,0.46,0),mS(0.07,0.07,0.07))),DO(.lit=1,.tint=GL));}
+    part3(M,0,0.95,0.3,0.3,0.24,0.14,TX_FLAT,IC);break;}
+  case CK_FROG:{
+    for(int s=-1;s<=1;s+=2){const M34 L=mMul(M,mC(2,mT(s*0.28,0.35,-0.05),mRX(s*sw)));part3(L,0,-0.15,0.1,0.18,0.36,0.42,TX_FLAT,c->c1);part3(L,0,-0.33,0.25,0.3,0.05,0.34,TX_FLAT,c->c1);}
+    BALL(M,0,0.8,0,0.55,0.5,0.5,c->c1);BALL(M,0,0.72,0.2,0.42,0.36,0.34,WH);
+    for(int s=-1;s<=1;s+=2){BALL(M,s*0.24,1.22,0.22,0.15,0.15,0.15,WH);BALL(M,s*0.25,1.24,0.34,0.07,0.08,0.05,BK);}
+    part3(M,0,1.05,0.47,0.36,0.04,0.04,TX_FLAT,BK);
+    const M34 U=mMul(M,mC(2,mT(0.32,0.9,0.1),mRY(t*0.6)));part3(U,0,0.75,0,0.05,1.6,0.05,TX_FLAT,WD);BALL(U,0,1.6,0,1.05,0.16,1.05,LF);
+    part3(M,-0.42,0.75,0.12,0.26,0.26,0.26,TX_FLAT,IC);break;}
+  case CK_TWIG:{
+    for(int s=-1;s<=1;s+=2){const M34 L=mMul(M,mC(2,mT(s*0.1,0.8,0),mRX(s*sw)));part3(L,0,-0.4,0,0.07,0.8,0.07,TX_FLAT,c->c1);
+      const M34 A=mMul(M,mC(3,mT(s*0.12,1.55,0),mRX(-s*sw*0.8),mRZ(s*0.35)));part3(A,0,-0.45,0,0.05,0.9,0.05,TX_FLAT,c->c1);}
+    part3(M,0,1.2,0,0.14,0.9,0.12,TX_FLAT,c->c1);BALL(M,0,1.8,0,0.21,0.22,0.2,c->c1);for(int s=-1;s<=1;s+=2)BALL(M,s*0.08,1.84,0.17,0.05,0.06,0.04,BK);
+    for(int i=0;i<6;i++){const M34 H=mMul(M,mC(3,mT(0,1.95,0),mRY(i*1.05+0.3*sin(t+i)),mRZ(0.5)));part3(H,0,0.18,0,0.16,0.36,0.04,TX_FLAT,LF);}
+    part3(M,0,2.3,0,0.32,0.22,0.32,TX_FLAT,IC);break;}
+  default:{ /* the housesnail: a little house on its shell, smoke from the chimney */
+    const double str=moving?0.06*sin(c->ph*0.5):0;
+    part3(M,0,0.18,0.1+str,0.5,0.34,1.5,TX_FLAT,c->c1);BALL(M,0,0.42,0.75,0.24,0.26,0.24,c->c1);
+    for(int s=-1;s<=1;s+=2){const M34 E=mMul(M,mC(2,mT(s*0.1,0.6,0.82),mRZ(-s*0.25+0.1*sin(t*2+s))));part3(E,0,0.2,0,0.04,0.4,0.04,TX_FLAT,c->c1);BALL(E,0,0.42,0,0.07,0.07,0.07,BK);}
+    BALL(M,0,0.82,-0.15,0.62,0.6,0.58,c->c2);
+    part3(M,0,1.62,-0.15,0.5,0.42,0.5,TX_FLAT,WD);const M34 R=mMul(M,mC(2,mT(0,1.9,-0.15),mRZ(M_PI/4)));part3(R,0,0,0,0.42,0.42,0.6,TX_FLAT,RF);
+    part3(M,0.14,2.05,-0.28,0.08,0.3,0.08,TX_FLAT,BK);part3(M,0,1.55,0.12,0.14,0.22,0.02,TX_FLAT,GL);
+    for(int i=0;i<3;i++){const double u=fmod(t*0.4+i/3.0,1);cMat(TX_FLAT,200,200,210,1,2,1);kDot(c->x+0.14,c->y+2.25+u*1.2,c->z,0.08+0.1*u);}
+    part3(M,-0.3,0.45,-0.55,0.24,0.24,0.24,TX_FLAT,IC);break;}
+  }
+  #undef BALL
+}
+static void tDrawLift(const TLift*L){
+  static const double WD[3]={0.68,0.5,0.32},IR[3]={0.3,0.3,0.32},RP[3]={0.55,0.45,0.3};
+  const double y=L->y,top=L->sy[L->ns-1];const M34 M=mC(2,mT(L->cx,y,L->cz),mRY(L->a));
+  part3(M,0,-0.15,0,3.6,0.3,3.6,TX_PLANK,WD);
+  for(int a=-1;a<=1;a+=2)for(int b=-1;b<=1;b+=2)part3(M,a*1.75,1.4,b*1.75,0.12,2.8,0.12,TX_FLAT,IR);
+  part3(M,0,1.05,1.75,3.6,0.1,0.08,TX_PLANK,WD);for(int s=-1;s<=1;s+=2)part3(M,s*1.75,1.05,0,0.08,0.1,3.6,TX_PLANK,WD);
+  if(L->dock<0)part3(M,0,1.05,-1.75,3.6,0.1,0.08,TX_PLANK,WD);
+  part3(M,0,2.82,0,3.7,0.12,3.7,TX_PLANK,WD);part3(M,0,2.82,0,0.2,0.2,3.6,TX_FLAT,IR);part3(M,0,2.82,0,3.6,0.2,0.2,TX_FLAT,IR);
+  cMat(TX_FLAT,150,120,80,1,0,1);trRope(L->cx,y+2.9,L->cz,L->cx,top+8.2,L->cz,0.08);
+  const double ox=sin(L->a)*1.2,oz=cos(L->a)*1.2,cy=top+6-(y-L->sy[0])*0.9;trRope(L->cx+ox,cy+1.2,L->cz+oz,L->cx+ox,top+8.2,L->cz+oz,0.08);
+  part3(mT(L->cx+ox,cy,L->cz+oz),0,0,0,0.9,1.6,0.9,TX_FLAT,RP);
+  static const double LT[3]={1,0.85,0.4};drawMeshO(&M_ICO,mMul(M,mC(2,mT(0,2.6,0),mS(0.12,0.12,0.12))),DO(.lit=1,.tint=LT));
+}
+static void tDrawVine(int c){
+  const TVineS*v=&tvine[c];double ax,ay,az,hx,hy,hz;tVineAnchor(c,&ax,&ay,&az);
+  int rider=0;if(trRide.on&&trRide.type==TE_VINE&&trRide.id==c){hx=PL.x;hy=PL.y;hz=PL.z;rider=1;}
+  for(int i=0;i<nTC&&!rider;i++){const TCrit*k=&tcr[i];if(k->state&&k->wi<k->nwp&&k->wp[k->wi].k==WK_VINE&&k->wp[k->wi].id==c&&k->sub==1){hx=k->x;hy=k->y;hz=k->z;rider=1;}}
+  if(!rider){if(v->swT>0)tVinePos(c,v->side,1-v->swT/tVineDur(c),&hx,&hy,&hz);else{const TSpan*s=&tspan[c];hx=s->x[v->side];hy=s->y[v->side];hz=s->z[v->side];
+      hx+=0.15*sin(trT*0.9+c);hz+=0.15*cos(trT*0.7+c);}}
+  hy+=2.1;if(hyp2(hx-CX,hz-CZ)>FAR&&hyp2(ax-CX,az-CZ)>FAR)return;
+  cMat(TX_LEAF,60,120,50,1,0,1);const int n=10;double px=ax,py=ay,pz=az;
+  for(int i=1;i<=n;i++){const double u=(double)i/n,x=lerp(ax,hx,u),z=lerp(az,hz,u),y=lerp(ay,hy,u)-1.5*sin(M_PI*u);trRope(px,py,pz,x,y,z,0.16);px=x;py=y;pz=z;}
+  static const double LF[3]={0.3,0.65,0.25},HD[3]={0.55,0.4,0.25};part3(mT(hx,hy,hz),0,0,0,0.12,0.5,0.12,TX_FLAT,HD);
+  for(int i=0;i<4;i++)drawMeshO(&M_ICO,mC(3,mT(hx,hy+0.3,hz),mRY(i*1.6+c),mC(2,mT(0.18,0,0),mS(0.2,0.06,0.12))),DO(.tint=LF));
+}
+static void tDrawRack(int a){
+  const TRack*r=&track[a];const MSyn*m=&MS[a];const double fx=sin(r->yaw),fz=cos(r->yaw),tx=cos(r->yaw),tz=-sin(r->yaw),y=r->y;
+  #define RP(lx,ly,d) (r->x+tx*(lx)+fx*(d)),(y+(ly)),(r->z+tz*(lx)+fz*(d))
+  static const int KMOD[MP_N]={3,0,0,0,1,1,0,2,2,3,4,4,4,5,5,6,7},KROW[MP_N]={2,0,2,3,0,1,1,0,1,0,0,1,2,0,1,0,0};
+  static const double KN[3]={0.12,0.11,0.11},PT[3]={1,0.95,0.8};
+  for(int i=0;i<MP_N;i++){const double lx=-1.4+0.175+KMOD[i]*0.35,ly=1.95-KROW[i]*0.34;const M34 K=mC(4,mT(RP(lx,ly,0.37)),mRY(r->yaw),mRX(M_PI/2),mRY(-(m->p[i]-0.5)*4.5));
+    part3(K,0,0,0,0.13,0.06,0.13,TX_FLAT,KN);part3(K,0,0.035,0.035,0.02,0.02,0.06,TX_FLAT,PT);}
+  for(int s=0;s<16;s++){const int on=s==m->shown,pl=m->prob[s]<m->p[MP_DENS];const double C[3]={on?1:pl?0.45:0.12,on?0.3:pl?0.08:0.05,on?0.2:0.04};
+    drawMeshO(&M_UNIT,mC(3,mT(RP(-1.3+s*0.173,2.32,0.37)),mRY(r->yaw),mS(0.07,0.07,0.03)),DO(.lit=on,.tint=C));}
+  for(int i=0;i<24;i++){const double v=clampd(m->scope[(m->sw+i*10)&255]*0.6,-0.5,0.5);static const double SC[3]={0.4,1,0.6};
+    drawMeshO(&M_UNIT,mC(3,mT(RP(-1.38+0.0+i*0.025,0.85+v*0.18,0.37)),mRY(r->yaw),mS(0.02,0.02,0.02)),DO(.lit=1,.tint=SC));}
+  /* the patch cables: audio path along the bottom, the LFO wherever it is patched */
+  static const int DST[ML_N]={2,1,5,3,5};const int d=DST[clampi((int)(m->p[MP_LDEST]*ML_N),0,ML_N-1)];
+  const int CA[6][2]={{0,1},{1,2},{2,3},{3,5},{6,5},{7,5}};static const double CC[7][3]={{230,70,60},{240,200,60},{70,160,240},{90,220,110},{240,130,40},{200,90,230},{255,255,255}};
+  for(int k=0;k<7;k++){const int m0=k<6?CA[k][0]:4,m1=k<6?CA[k][1]:d;const double x0=-1.4+0.175+m0*0.35,x1=-1.4+0.175+m1*0.35,y0=k<6?0.78:0.95,y1=k<6?0.78:1.2;
+    cMat(TX_FLAT,CC[k][0],CC[k][1],CC[k][2],1,0,1);double px=0,py=0,pz=0;
+    for(int i=0;i<=8;i++){const double u=i/8.0,lx=lerp(x0,x1,u),ly=lerp(y0,y1,u)-(0.18+0.05*fabs(x1-x0))*sin(M_PI*u);double X,Y,Z;X=r->x+tx*lx+fx*0.42;Y=y+ly;Z=r->z+tz*lx+fz*0.42;
+      if(i)trRope(px,py,pz,X,Y,Z,0.035);px=X;py=Y;pz=Z;}}
+  #undef RP
+}
+static void trRender(void){
+  if(MODE==3){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
+  triCount=0;
+  if(LUSHY)lushInit();
+  drawSky();memset(zb,0,sizeof(float)*W*H);
+  setWire(120,220,130);drawStatics(KSTv,nKST);
+  setWire(255,220,140);
+  for(int i=0;i<nTL;i++){const TLamp*l=&tlamp[i];const double d=hyp3(l->x-CX,l->y-CY,l->z-CZ);if(d>110)continue;const double fk=1+0.08*sin(trT*7+i),C[3]={l->r,l->g,l->b};
+    drawMeshO(&M_ICO,mC(2,mT(l->x,l->y,l->z),mS(l->s*fk,l->s*fk,l->s*fk)),DO(.lit=1,.tint=C));
+    if(d<45){const double G[3]={l->r*0.22,l->g*0.22,l->b*0.22};drawMeshO(&M_ICO,mC(2,mT(l->x,l->y,l->z),mS(l->s*3,l->s*3,l->s*3)),DO(.lit=1,.blend=2,.tint=G));}}
+  setWire(230,200,150);for(int t=0;t<TRN;t++)if(hyp2(tlift[t].cx-CX,tlift[t].cz-CZ)<FAR)tDrawLift(&tlift[t]);
+  setWire(120,240,120);for(int c=0;c<TNC;c++)if(TCON[c].type==TE_VINE)tDrawVine(c);
+  setWire(255,230,160);for(int a=0;a<=TRN;a++)if(hyp3(track[a].x-CX,track[a].y-CY,track[a].z-CZ)<30)tDrawRack(a);
+  setWire(255,170,220);for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0)continue;if(hyp3(c->x-CX,c->y-CY,c->z-CZ)<90)tDrawCrit(c);}
+  if(trRide.on&&trRide.type==TE_ZIP){static const double TR[3]={0.4,0.4,0.42};double x,y,z;tZipCable(trRide.id,pow(clampd(trRide.t/tZipDur(trRide.id),0,1),1.4),&x,&y,&z);part3(mT(x,y-0.15,z),0,0,0,0.3,0.3,0.5,TX_FLAT,TR);}
+  if(thirdPerson){setWire(255,120,60);drawSoldier();}
+  kWaterRect(TPX-TPR-8,TPZ-(TPR+8)/1.3,TPX+TPR+8,TPZ+(TPR+8)/1.3,3.6,0.9);
+  if(hyp2(-CX,TGZ-CZ)<90){kGateSwirl(0,0,TGZ,0,trT);
+    for(int i=0;i<14;i++){const double a=trT*0.3+i*0.45,x=sin(a+i)*(3+i*0.4),z=TGZ+cos(a*1.3)*(2.5+i*0.3)+(i&1?3:-3),y=0.8+1.4*(0.5+0.5*sin(trT*1.1+i*2.3)),f=0.6+0.4*sin(trT*5+i);
+      cMat(TX_FLAT,120*f,255*f,150*f,1,2,1);kDot(x,y,z,0.07);}}
+  if(MODE==RTM)rtResolve();
+  if(LUSHY)drawFlare();
+}
+
 /* ---- switching ---- */
 static void togglePeace(void){
   if(gstate!=GS_PLAY||!PL.alive)return;
   if(inCh){toast("THE SLIPGATE IS THE WAY HOME",0xffc8a0ff,2);return;}
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();pMeadows();}beachBuild();sgSetup();
+    if(!peaceBuilt){peaceBuild();peaceSettle();pMeadows();}beachBuild();sgSetup();tgSetup();
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=0.5;pSit=0;
     toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,3);toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,4);toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,4);
     if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,4);}
+    if(tgPlot>=0){char b[96];snprintf(b,sizeof b,"A GREEN SLIPGATE BEHIND %s: THE TALLWOOD",plots[tgPlot].n);toast(b,0xffa8f0b0,4);}
     sndTone(0,0.5,OSC_SINE,523,523,0.06,0,1);sndTone(0.25,0.5,OSC_SINE,659,659,0.06,0,1);sndTone(0.5,0.9,OSC_SINE,784,784,0.06,0,1);
   }else{
     if(pRide>=0){critDismount();}beachOff();pSit=0;PL.crouch=0;spawnT=6;fpvT=18;nextObjective();
@@ -5321,7 +6446,7 @@ static void togglePeace(void){
   }
 }
 
-static void peaceReset(void){if(inCh){inCh=0;setFar(82,26);}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){trReset();if(inCh){inCh=0;setFar(82,26);}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   double cx,cy,cz,yaw,pit;
@@ -5815,6 +6940,7 @@ static int projectPt(double x,double y,double z,double*o){const double dx=x-CX,d
   o[0]=HW+px*FOC/pz;o[1]=HH-py*FOC/pz;o[2]=pz;return 1;}
 /* HUD */
 static void chHUD(double c0,double y0,double cw,double span){
+  if(chWorld){trHUD(c0,y0,cw,span);return;}
   const double s=UI,w=CW,h=CH;char b[200];
   {const double an=wrapA(atan2(0-PL.x,KGZ-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0xc8a0ff));
     snprintf(b,sizeof b,"\xe2\x96\xb6 SLIPGATE HOME  %dm",(int)jsround(hyp2(PL.x,PL.z-KGZ)));txt(b,c0,y0+44*s,HEX(0xc8a0ff),14*s,AL_CENTER);}
@@ -5835,6 +6961,68 @@ static void chHUD(double c0,double y0,double cw,double span){
     fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,.45));
     if(key){fillRect(x0,y-fs-1*s,fs*1.4,fs+6*s,HEX(0xffd400));txt("F",x0+fs*0.7,y,HEX(0x1a1a12),fs,AL_CENTER);}
     txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
+}
+
+/* the Tallwood HUD and its synth panel */
+static void trPanelDraw(void){
+  const double s=UI,w=CW,h=CH;const MSyn*m=&MS[trPanel];char b[120];
+  const double PW=mind(w-20*s,720*s),PH=mind(h-20*s,470*s),X=w/2-PW/2,Y=h/2-PH/2;
+  fillRect(X,Y,PW,PH,RGBA(14,20,16,.9));strokeRect(X,Y,PW,PH,2*s,RGBA(150,240,160,.7));
+  snprintf(b,sizeof b,"%s \xc2\xb7 MODULAR SYNTH",trAreaName(trPanel));txt(b,X+16*s,Y+28*s,HEX(0xa8f0b0),18*s,AL_LEFT);
+  /* the modules and their cables */
+  static const char*MN[8]={"SEQ","OSC","VCF","VCA","LFO","ECHO","DRONE","KNOCK"};
+  const double mx[8]={0,1,2,3,1.55,4,2.75,3.6},my[8]={0,0,0,0,1,0,1,1};double bx[8],by[8];const double mw=70*s,mh=26*s,gx=(PW-32*s-mw)/4.5,gy=34*s;
+  for(int i=0;i<8;i++){bx[i]=X+16*s+mx[i]*gx;by[i]=Y+44*s+my[i]*gy;}
+  const int dst=(int[]){2,1,5,3,5}[clampi((int)(m->p[MP_LDEST]*ML_N),0,ML_N-1)];
+  static const int AP[6][2]={{0,1},{1,2},{2,3},{3,5},{6,5},{7,5}};
+  for(int k=0;k<6;k++){const int a=AP[k][0],c=AP[k][1];thickLine(bx[a]+mw,by[a]+mh/2,bx[c],by[c]+mh/2,2*s,RGBA(240,200,80,.8));}
+  {const double x0=bx[4]+mw/2,y0=by[4],x1=bx[dst]+mw/2,y1=by[dst]+mh;double px=x0,py=y0;
+    for(int i=1;i<=12;i++){const double u=i/12.0,x=lerp(x0,x1,u),y=lerp(y0,y1,u)+14*s*sin(M_PI*u);thickLine(px,py,x,y,3*s,RGBA(200,90,230,.95));px=x;py=y;}}
+  for(int i=0;i<8;i++){fillRect(bx[i],by[i],mw,mh,RGBA(40,52,44,1));strokeRect(bx[i],by[i],mw,mh,1*s,RGBA(170,230,180,.6));txt(MN[i],bx[i]+mw/2,by[i]+18*s,HEX(0xe8f4e0),12*s,AL_CENTER);}
+  txt("OUT",bx[5]+mw+18*s,by[5]+18*s,HEX(0xffd27a),12*s,AL_LEFT);thickLine(bx[5]+mw,by[5]+mh/2,bx[5]+mw+14*s,by[5]+mh/2,2*s,RGBA(240,200,80,.8));
+  /* the knobs */
+  const double ly=Y+44*s+2.6*gy,rh=mind(17*s,(Y+PH-34*s-ly)/TPROWS),cw=PW*0.5;
+  for(int i=0;i<TPROWS;i++){const double yy=ly+i*rh;const int sel=i==trSel;if(sel)fillRect(X+10*s,yy-rh+3*s,cw,rh,RGBA(80,140,90,.55));
+    const char*nm=i<MP_N?MPNAME[i]:i==MP_N?"NEW PATTERN":"RESET PATCH";txt(nm,X+18*s,yy,sel?HEX(0xffffff):HEX(0xc8d8c4),12*s,AL_LEFT);
+    if(i<MP_N){msValStr(m,i,b,sizeof b);txt(b,X+18*s+cw*0.42,yy,sel?HEX(0xffd27a):HEX(0xa8c0a4),12*s,AL_LEFT);
+      if(!msSteps(i)){fillRect(X+cw*0.78,yy-8*s,cw*0.2,6*s,RGBA(0,0,0,.5));fillRect(X+cw*0.78,yy-8*s,cw*0.2*m->p[i],6*s,RGBA(150,240,160,.9));}}
+    else txt(sel?"A / D \xe2\x96\xb6":"",X+18*s+cw*0.42,yy,HEX(0xffd27a),12*s,AL_LEFT);}
+  /* the sequencer: notes that play are lit, the step now is bright; knocks underneath */
+  {const double sx=X+cw+30*s,sw=PW-cw-46*s,cwid=sw/16,top=ly-8*s,hh=110*s;txt("SEQUENCE",sx,top-6*s,HEX(0xa8f0b0),12*s,AL_LEFT);
+    for(int st=0;st<16;st++){const int pl=m->prob[st]<m->p[MP_DENS],on=st==m->shown;const double bh=hh*(0.15+0.85*m->deg[st]/13.0);
+      fillRect(sx+st*cwid+1,top+hh-bh,cwid-2,bh,on?RGBA(255,120,90,1):pl?RGBA(150,240,160,.85):RGBA(80,90,84,.5));
+      if(m->kprob[st]<m->p[MP_KNOCK]*0.9)fillRect(sx+st*cwid+cwid*0.3,top+hh+6*s,cwid*0.4,6*s,on?RGBA(255,210,120,1):RGBA(220,170,90,.8));}
+    const double sy=top+hh+40*s,sh=mind(110*s,Y+PH-40*s-sy);txt("SCOPE",sx,sy-6*s,HEX(0xa8f0b0),12*s,AL_LEFT);fillRect(sx,sy,sw,sh,RGBA(0,0,0,.6));
+    double px=sx,py=sy+sh/2;for(int i=0;i<128;i++){const double v=clampd(m->scope[(m->sw+128+i)&255],-1,1),x=sx+sw*i/127.0,y=sy+sh/2-v*sh*0.45;if(i)thickLine(px,py,x,y,1.5*s,RGBA(120,255,150,.95));px=x;py=y;}}
+  txt("W / S choose \xc2\xb7 A / D turn \xc2\xb7 F close",X+PW/2,Y+PH-12*s,HEX(0xc8d8c4),12*s,AL_CENTER);
+}
+static void trHUD(double c0,double y0,double cw,double span){
+  const double s=UI,w=CW,h=CH;char b[200];
+  {const double an=wrapA(atan2(0-PL.x,TGZ-PL.z)-PL.yaw),x=c0+clampd(an/(span/2),-1,1)*cw/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0xa8f0b0));
+    snprintf(b,sizeof b,"\xe2\x96\xb6 SLIPGATE HOME  %dm",(int)jsround(hyp2(PL.x,PL.z-TGZ)));txt(b,c0,y0+44*s,HEX(0xa8f0b0),14*s,AL_CENTER);}
+  txt("THE TALLWOOD",16*s,30*s,HEX(0xa8f0b0),20*s,AL_LEFT);
+  txt(trWhere,16*s,52*s,HEX(0xf2efe4),14*s,AL_LEFT);
+  snprintf(b,sizeof b,"SCORE %d \xc2\xb7 PLACES %d \xc2\xb7 TRADES SEEN %d \xc2\xb7 GIFTS %d \xc2\xb7 HEIGHT %dm",(int)floor(score),trSeenN,tTrades,trGifts,(int)jsround(maxd(0,PL.y)));txt(b,16*s,72*s,HEX(0xb9b39a),12*s,AL_LEFT);
+  {int a=TRN;double bw=-1;for(int i=0;i<nMS;i++)if(MS[i].gainT>bw){bw=MS[i].gainT;a=i;}const MSyn*m=&MS[a];
+    snprintf(b,sizeof b,"PLAYING: %s SYNTH",a<TRN?TSN[a]:"MOSSY FLOOR");txt(b,16*s,94*s,HEX(0xffd27a),12*s,AL_LEFT);
+    const double x0=16*s+textW(b,12*s,0)+10*s;for(int st=0;st<16;st++){const int on=st==m->shown,pl=m->prob[st]<m->p[MP_DENS];fillRect(x0+st*9*s,86*s,7*s,8*s,on?HEX(0xff7a5a):pl?RGBA(150,240,160,.8):RGBA(255,255,255,.18));}}
+  bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
+  if(trT<6){const double a=clampd(mind(trT/0.8,(6-trT)/1.2),0,1);gAlpha=a;
+    txt("THE TALLWOOD",w/2,h*0.3,HEX(0xa8f0b0),44*s,AL_CENTER);txt("trees 300 m tall \xc2\xb7 treehouse folk trading all day \xc2\xb7 every tree has a synth you can play",w/2,h*0.3+30*s,HEX(0xe8e4d2),15*s,AL_CENTER);gAlpha=1;}
+  if(trFlash>0.01)fillRect(0,0,w,h,RGBA(170,255,190,mind(0.85,trFlash)));
+  /* the folk chatting near you */
+  for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0||c->sayT<=0||i==trSayI)continue;double pp[3];if(!projectPt(c->x,c->y+2.6,c->z,pp)||pp[2]>22)continue;
+    gAlpha=mind(1,c->sayT/0.5);const double X=pp[0]/W*w,Y=pp[1]/H*h,fs=12*s,tw=textW(c->say,fs,0)+14*s;fillRect(X-tw/2,Y-22*s,tw,20*s,RGBA(20,30,22,.7));txt(c->say,X,Y-7*s,HEX(0xe8f4e0),fs,AL_CENTER);gAlpha=1;}
+  if(trSayT>0){gAlpha=mind(1,trSayT/0.5);double X=w/2,Y=h*0.78;
+    if(trSayI>=0){double pp[3];const TCrit*c=&tcr[trSayI];if(projectPt(c->x,c->y+2.7,c->z,pp)&&pp[2]<20){X=pp[0]/W*w;Y=pp[1]/H*h;}}
+    const double fs=14*s,tw=textW(trSayS,fs,0)+20*s;X=clampd(X,tw/2+4,w-tw/2-4);fillRect(X-tw/2,Y-34*s,tw,30*s,RGBA(16,28,20,.85));strokeRect(X-tw/2,Y-34*s,tw,30*s,1,RGBA(150,240,160,.6));
+    txt(trSayS,X,Y-13*s,HEX(0xf2efe4),fs,AL_CENTER);gAlpha=1;}
+  if(trPrompt[0]){const double fs=17*s,y=h*0.58;const char*p=trPrompt;int key=0;if(!strncmp(p,"*F* ",4)){p+=4;key=1;}
+    const double tw=textW(p,fs,0),kw=key?fs*1.4+8*s:0,x0=w/2-(tw+kw)/2;
+    fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,.45));
+    if(key){fillRect(x0,y-fs-1*s,fs*1.4,fs+6*s,HEX(0xffd400));txt("F",x0+fs*0.7,y,HEX(0x1a1a12),fs,AL_CENTER);}
+    txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
+  if(trPanel>=0)trPanelDraw();
 }
 
 /* PEACE HUD: harvest stats, basket, prompt, speech bubbles, the nearest dacha on the compass */
@@ -6293,7 +7481,7 @@ static void saveBest(void){for(int alt=0;alt<2;alt++){char p[512];bestPath(p,siz
 static void update(double dt){
   if(gstate==GS_PAUSE)return;
   if(gstate==GS_PLAY){
-    gameT+=dt;if(!inCh)updateConceal();updatePlayer(dt);weapon(dt);if(inCh)chUpdate(dt);else if(peace){updatePeace(dt);sgUpdate(dt);}else director(dt);
+    gameT+=dt;if(!inCh)updateConceal();updatePlayer(dt);weapon(dt);if(inCh)chUpdate(dt);else if(peace){updatePeace(dt);sgUpdate(dt);tgUpdate(dt);}else director(dt);
     if(PL.alive&&!peace)score+=dt*wave;
     if(PL.alive&&PL.hp<30){hbT-=dt;if(hbT<=0){hbT=0.85;sndTone(0,0.12,OSC_SINE,60,45,0.2,0,0);sndTone(0.18,0.12,OSC_SINE,55,40,0.14,0,0);}}
     ambT-=dt;if(ambT<=0&&!peace){ambT=rnd(5,13);sndExplosion(rnd(300,900),rnd(-1,1),rnd(0.8,1.6));}
