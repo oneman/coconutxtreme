@@ -79,8 +79,17 @@ typedef int64_t q32;
 #define M_PI QL(314159265358979,100000000000000)
 static inline q32 QD(q32 a,q32 b){
   if(b==0)return a>0?QSAT:a<0?-QSAT:0;
-  if(a>=-((q32)1<<31)&&a<((q32)1<<31))return (q32)((int64_t)((uint64_t)a<<32)/b);
-  const __int128 q=((__int128)a*QONE)/b;return q>QSAT?QSAT:q<-QSAT?-QSAT:(q32)q;}
+  if(a>-((q32)1<<31)&&a<((q32)1<<31))return (q32)((int64_t)((uint64_t)a<<32)/b);
+  const int neg=(a<0)!=(b<0);const uint64_t ua=a<0?-(uint64_t)a:(uint64_t)a,ub=b<0?-(uint64_t)b:(uint64_t)b;
+  if((ua>>32)>=ub)return neg?-QSAT:QSAT;   /* the quotient would not fit */
+  uint64_t q;
+#if defined(__x86_64__)
+  {uint64_t r;__asm__ volatile("divq %4":"=a"(q),"=d"(r):"a"(ua<<32),"d"(ua>>32),"rm"(ub));(void)r;}   /* one 128/64 divide */
+#else
+  q=(uint64_t)((((unsigned __int128)ua)<<32)/ub);
+#endif
+  if(q>(uint64_t)QSAT)q=(uint64_t)QSAT;
+  return neg?-(q32)q:(q32)q;}
 static inline q32 qabs(q32 a){return a<0?-a:a;}
 static inline q32 qmin(q32 a,q32 b){return a<b?a:b;}
 static inline q32 qmax(q32 a,q32 b){return a>b?a:b;}
@@ -103,7 +112,8 @@ static inline q32 qcos(q32 a){const uint32_t ph=(uint32_t)QM(a,qInv2Pi)+0x400000
   return qSinT[i]+(((qSinT[i+1]-qSinT[i])*f)>>(32-QSINB));}
 static inline q32 qtan(q32 a){return QD(qsin(a),qcos(a));}
 static inline q32 qatan01(q32 t){ /* t in [0,1] */
-  if(t>=QONE)return qAtT[1<<QATB];const int i=(int)(t>>(32-QATB));const int64_t f=t&((1<<(32-QATB))-1);
+  if(t>=QONE)return qAtT[1<<QATB];
+  const int i=(int)(t>>(32-QATB));const int64_t f=t&((1<<(32-QATB))-1);
   return qAtT[i]+(((qAtT[i+1]-qAtT[i])*f)>>(32-QATB));}
 static inline q32 qatan2(q32 y,q32 x){
   if(x==0&&y==0)return 0;
