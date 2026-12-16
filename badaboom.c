@@ -1032,7 +1032,8 @@ enum{FT_LP,FT_BP,FT_HP};
 enum{OSC_SINE,OSC_SQUARE,OSC_SAW};
 static void sndNoise(double delay,double dur,int type,double freq,double q,double gain,double pan,double f2);
 static void sndTone(double delay,double dur,int wave,double f0,double f1,double gain,double pan,int slowAttack);
-static int64_t sndAt=-1;   /* when set, delays count from this sample instead of now (the beach sequencer) */
+static int64_t sndAt=-1;
+static int ruleWeapon(void);   /* the steel rule in hand takes the trigger and F */   /* when set, delays count from this sample instead of now (the beach sequencer) */
 static void sndExplosion(double dist,double pan,double s);
 static void sndShot(void);
 static void sndStep(void);
@@ -1211,6 +1212,7 @@ static void tryFire(void){
 static void weapon(double dt){
   PL.fireCD=maxd(0,PL.fireCD-dt);PL.kick=maxd(0,PL.kick-dt*5);PL.flash=maxd(0,PL.flash-dt);PL.shotT+=dt;
   if(PL.reload>0){PL.reload-=dt;if(PL.reload<=0){if(PL.reserve>0&&PL.ammo<6){PL.ammo++;PL.reserve--;sndNoise(0,0.05,FT_BP,2300,4,0.12,0.2,0);}PL.reload=(PL.ammo<6&&PL.reserve>0)?0.5:0;}}
+  if(ruleWeapon())return;
   const int want=fireReq||mouseHeld||K[KC_F];fireReq=0;
   if(peace){static int held=0;static double again=0;again-=dt;  /* holding F keeps picking */
     if(want&&PL.alive&&(!held||(again<=0&&!inCh&&peaceCanRepeat()))){if(inCh)chUse();else peaceUse();again=0.28;}held=want;return;}
@@ -1431,6 +1433,7 @@ typedef struct{
   int64_t start,attEnd,decEnd,stop;  /* sample clock */
   double peak,g,gmul,f,fmul;int64_t fEnd;
   double q,pl,pr,ph;Biquad bq;NRng rng;
+  int filt;double fc,fcmul,fq;int64_t fcEnd;   /* filt: oscillator through a resonant lowpass whose cutoff falls (sndAcid) */
 }OneShot;
 #define MAXV 96
 typedef struct{int on,stopping;uint32_t gen;int64_t stopAt;double base,ph1,ph2,g,gt,f,ft,lf,lft,pan,pant,pl,pr;Biquad bq;}DVoice;
@@ -1546,15 +1549,16 @@ static void synthRender(float*out,int n){
     const int ctrl=(t%CTRL)==0;
     for(int k=0;k<MAXV;k++){OneShot*v=&AU.v[k];if(!v->on||t<v->start)continue;
       if(t>=v->stop){v->on=0;continue;}
-      if(t==v->start||ctrl){bqSet(&v->bq,v->ftype,v->f,v->q);}
+      if(t==v->start||ctrl){bqSet(&v->bq,v->ftype,v->filt?v->fc:v->f,v->filt?v->fq:v->q);}
       double s;
       if(v->noise){s=bqRun(&v->bq,nrand(&v->rng));}
-      else{const double dt=v->f/SR;s=oscRun(v->wave,v->ph,dt);v->ph+=dt;if(v->ph>=1)v->ph-=floor(v->ph);}
+      else{const double dt=v->f/SR;s=oscRun(v->wave,v->ph,dt);v->ph+=dt;if(v->ph>=1)v->ph-=floor(v->ph);if(v->filt)s=tanh(bqRun(&v->bq,s)*1.8)*0.6;}
       s*=v->g;L+=s*v->pl;R+=s*v->pr;
       /* envelopes: exponential ramps, like AudioParam.exponentialRampToValueAtTime */
       if(t<v->attEnd){v->g*=v->gmul;if(t+1==v->attEnd){v->g=v->peak;const double len=(double)(v->decEnd-v->attEnd);v->gmul=len>0?pow(0.0001/v->peak,1.0/len):1;}}
       else if(t<v->decEnd){v->g*=v->gmul;if(t+1==v->decEnd)v->g=0.0001;}
       if(t<v->fEnd)v->f*=v->fmul;
+      if(v->filt&&t<v->fcEnd)v->fc*=v->fcmul;
     }
     for(int k=0;k<MAXDV;k++){DVoice*v=&AU.dv[k];if(!v->on)continue;
       if(v->stopping&&t>=v->stopAt){v->on=0;continue;}
@@ -1649,6 +1653,19 @@ static void sndTone(double delay,double dur,int wave,double f0,double f1,double 
     v->attEnd=v->start+att;v->decEnd=v->start+(len>att?len:att+1);v->stop=v->start+len+(int64_t)(0.05*SR);
     v->peak=maxd(0.0002,gain);v->g=0.0001;v->gmul=pow(v->peak/0.0001,1.0/(double)att);
     v->f=f0;v->fmul=1;v->fEnd=0;if(f1!=f0){v->fmul=pow(f1/f0,1.0/(double)len);v->fEnd=v->start+len;}
+    v->q=1;panGains(pan,&v->pl,&v->pr);}
+  pthread_mutex_unlock(&AU.mu);
+}
+/* a resonant, overdriven lowpass voice: the acid line. f0 glides to f1 (a slide), the cutoff falls from fc0 to fc1 */
+static void sndAcid(double delay,double dur,int wave,double f0,double f1,double fc0,double fc1,double q,double gain,double pan){
+  if(!auLive()||muted)return;
+  pthread_mutex_lock(&AU.mu);OneShot*v=voiceSlot();
+  if(v){memset(v,0,sizeof*v);v->on=1;v->noise=0;v->wave=wave;v->ftype=FT_LP;v->filt=1;v->start=(sndAt>=0?sndAt:AU.t)+(int64_t)(delay*SR);
+    const int64_t att=(int64_t)(0.003*SR),len=(int64_t)(dur*SR);
+    v->attEnd=v->start+att;v->decEnd=v->start+(len>att?len:att+1);v->stop=v->start+len+(int64_t)(0.03*SR);
+    v->peak=maxd(0.0002,gain);v->g=0.0001;v->gmul=pow(v->peak/0.0001,1.0/(double)att);
+    v->f=f0;v->fmul=1;v->fEnd=0;if(f1!=f0){const int64_t gl=(int64_t)(mind(dur,0.06)*SR)+1;v->fmul=pow(f1/f0,1.0/(double)gl);v->fEnd=v->start+gl;}
+    v->fc=fc0;v->fq=q;v->fcmul=pow(fc1/fc0,1.0/(double)(len>0?len:1));v->fcEnd=v->start+len;
     v->q=1;panGains(pan,&v->pl,&v->pr);}
   pthread_mutex_unlock(&AU.mu);
 }
@@ -2128,13 +2145,13 @@ static int rtStaticsBuilt=-1;
  *  hollows get an occlusion term, and the polished ones (parquet, marble, gilt, wet stone) get a mirror ray traced
  *  through the scene off the bumped normal. Sun visibility is traced and accumulated per pixel on its own, so the
  *  denoiser never smears the relief. */
-enum{KM_NONE,KM_TUF,KM_SLATE,KM_INLAY,KM_PARQ,KM_TILE,KM_COFFER,KM_CARVE,KM_GILT,KM_COBBLE,KM_MARBLE,KM_GRAVEL,KM_LAWN,KM_WSTONE,KM_WEAVE,KM_BARK,KM_COUNT};
+enum{KM_NONE,KM_TUF,KM_SLATE,KM_INLAY,KM_PARQ,KM_TILE,KM_COFFER,KM_CARVE,KM_GILT,KM_COBBLE,KM_MARBLE,KM_GRAVEL,KM_LAWN,KM_WSTONE,KM_WEAVE,KM_BARK,KM_STEEL,KM_IRON,KM_GRANITE,KM_PAINT,KM_PANEL,KM_COUNT};
 /* per material: gloss, metal, relief march step (m), occlusion per metre of hollow */
-static const float KMG[KM_COUNT]={0,0,0.10f,0.03f,0.30f,0.12f,0,0,0.9f,0,0.55f,0,0,0.16f,0,0};
-static const float KMM[KM_COUNT]={0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0};
-static const float KMS[KM_COUNT]={0,0.012f,0.008f,0.008f,0.003f,0.005f,0.06f,0.014f,0.002f,0.014f,0.002f,0.004f,0.012f,0.012f,0.002f,0.02f};
-static const float KMF[KM_COUNT]={0,0.08f,0.05f,0.12f,0.03f,0.04f,0.15f,0.06f,0.03f,0.1f,0.04f,0.03f,0.05f,0.08f,0.02f,0.16f};
-static const float KMA[KM_COUNT]={0,11,26,16,40,30,2.4f,8,0,8,30,40,9,11,60,5};
+static const float KMG[KM_COUNT]={0,0,0.10f,0.03f,0.30f,0.12f,0,0,0.9f,0,0.55f,0,0,0.16f,0,0,0.55f,0.3f,0.5f,0.2f,0.22f};
+static const float KMM[KM_COUNT]={0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,0,0,0};
+static const float KMS[KM_COUNT]={0,0.012f,0.008f,0.008f,0.003f,0.005f,0.06f,0.014f,0.002f,0.014f,0.002f,0.004f,0.012f,0.012f,0.002f,0.02f,0.001f,0.002f,0.001f,0.003f,0.001f};
+static const float KMF[KM_COUNT]={0,0.08f,0.05f,0.12f,0.03f,0.04f,0.15f,0.06f,0.03f,0.1f,0.04f,0.03f,0.05f,0.08f,0.02f,0.16f,0.004f,0.014f,0.004f,0.03f,0.005f};
+static const float KMA[KM_COUNT]={0,11,26,16,40,30,2.4f,8,0,8,30,40,9,11,60,5,5,200,0,40,10};
 static float*rtDn=NULL,*rtDa=NULL,*rtDc=NULL,*rtDm=NULL,*rtSv=NULL,*rtSvp=NULL,*rtSpec=NULL,*rtRf=NULL;  /* rtSpec: sun glint, rtRf: traced mirror (-1: take the neighbours') */
 static inline double kss(double a,double b,double x){double t=(x-a)/(b-a);t=t<0?0:t>1?1:t;return t*t*(3-2*t);}
 /* features smaller than about two pixels fade out instead of shimmering */
@@ -2222,6 +2239,22 @@ static KS kSample(int m,double u,double v,double fp,int ho){ /* ho: height only,
     const double du=(fu-cu-0.5-0.3*(hash2(cu,cv,1011)-0.5))*cs,dv=(fv-cv-0.5-0.3*(hash2(cu,cv,1012)-0.5))*cs,fl=kss(0.045,0.03,hyp2(du,dv))*kfade(0.08,fp);
     s.h=0.0015*(sin(u*180)*sin(v*180)-1)*f-0.003;if(!ho)kTint(&s,1+0.18*(vnoise(u*4,v*4,1013,0)-0.5),0.05);
     const int c=(int)(hash2(cu,cv,1014)*4);static const double FC[4][3]={{1.9,1.5,0.7},{1.8,0.8,0.7},{1.6,1.6,1.7},{0.9,1.2,1.9}};if(!ho)kMix(&s,FC[c][0],FC[c][1],FC[c][2],fl);}break;
+  case KM_STEEL:{const double f=kfade(0.003,fp);s.h=0.00003*(vnoise(u*600,v*40,1021,0)-0.5)*f;if(!ho)kTint(&s,1+0.06*(vnoise(u*400,v*30,1022,0)-0.5)*f,0);}break;
+  case KM_IRON:{ /* hand-scraped cast iron: flakes in a basket weave, the bearing spots between them stand proud */
+    const double cs=0.014,fu=u/cs,fv=v/cs;const int cu=(int)floor(fu),cv=(int)floor(fv);const double du=fu-cu-0.5,dv=fv-cv-0.5,f=kfade(0.012,fp);
+    const double a=((cu+cv)&1)?du:dv,b2=((cu+cv)&1)?dv:du,fl=kss(0.45,0.25,fabs(a))*kss(0.5,0.1,fabs(b2)+0.15*sin(a*9));
+    s.h=-0.00004*fl*f+0.00002*(vnoise(u*90,v*90,1031,0)-0.5)*kfade(0.02,fp);
+    if(!ho)kTint(&s,1+(0.2*fl-0.06)*f+0.06*(vnoise(u*6,v*6,1032,0)-0.5),-0.03);}break;
+  case KM_GRANITE:{ /* black granite, lapped flat: grains of feldspar and mica in a dark ground */
+    const double f=kfade(0.004,fp),g=vnoise(u*260,v*260,1041,0),g2=vnoise(u*70,v*70,1042,0);
+    if(!ho)kTint(&s,1+(kss(0.62,0.75,g)*1.6-kss(0.4,0.2,g2)*0.3)*f+0.08*(vnoise(u*3,v*3,1043,0)-0.5),0.02);}break;
+  case KM_PAINT:{ /* hammertone machine paint */
+    const double cs=0.03;const int ix=(int)floor(u/cs),iy=(int)floor(v/cs);double f1=9;
+    for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){const int gx=ix+dx,gy=iy+dy;const double cx=(gx+hash2(gx,gy,1051))*cs,cy=(gy+hash2(gx,gy,1052))*cs,d=hyp2(u-cx,v-cy);if(d<f1)f1=d;}
+    const double f=kfade(0.02,fp);s.h=-0.0006*kss(cs*0.75,0,f1)*f;if(!ho)kTint(&s,1+0.12*(kss(0,cs*0.6,f1)-0.5)*f,0);}break;
+  case KM_PANEL:{ /* brushed aluminium front panels, a joint every 8 HP */
+    const double f=kfade(0.003,fp),e=fabs(u/0.04064-floor(u/0.04064+0.5))*0.04064;
+    s.h=0.00002*(vnoise(u*30,v*900,1061,0)-0.5)*f-0.0004*kss(0.0006,0,e)*kfade(0.004,fp);if(!ho)kTint(&s,1+0.07*(vnoise(u*20,v*700,1062,0)-0.5)*f,0);}break;
   }
   return s;
 }
@@ -2442,7 +2475,7 @@ static void rtTracePixel(int x,int y){
   const double px=M00*xc+M10*yc+M20*z+CX,py=M11*yc+M21*z+CY,pz=M02*xc+M12*yc+M22*z+CZ;
   const float*nr=gNrm+i*3;
   /* reproject into last frame first: a pixel with good history is only re-traced every 4th frame (2x2 rotating pattern) */
-  int cnt=0,hj=-1;const float*hist=NULL;const int det=inCh&&gMat[i];
+  int cnt=0,hj=-1;const float*hist=NULL;const int det=gMat[i]!=0;
   if(rtHistOK){int j=-1;double pzc=z;
     if(fl&4)j=i; /* the viewmodel rides with the camera */
     else{const double dx=px-PCX,dy=py-PCY,dz=pz-PCZ,qx=PM[0]*dx+PM[2]*dz,qy=PM[3]*dx+PM[4]*dy+PM[5]*dz,qz=PM[6]*dx+PM[7]*dy+PM[8]*dz;
@@ -2462,7 +2495,7 @@ static void rtTracePixel(int x,int y){
     const float r=RT_SUNR*sqrtf(rtF(&rs)),a=(float)TAU*rtF(&rs),cu=r*cosf(a),cv=r*sinf(a);
     float d[3]={ld[0]+st[0]*cu+sb[0]*cv,ld[1]+st[1]*cu+sb[1]*cv,ld[2]+st[2]*cu+sb[2]*cv};const float dl=1/sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);d[0]*=dl;d[1]*=dl;d[2]*=dl;
     const float ndl=nr[0]*d[0]+nr[1]*d[1]+nr[2]*d[2];
-    if(det){if(nr[0]*ld[0]+nr[1]*ld[1]+nr[2]*ld[2]>0&&!shadowed(o,d,90,1))sv=1;}  /* detail pixels: the sun is applied per pixel with the bumped normal */
+    if(det){if(nr[0]*ld[0]+nr[1]*ld[1]+nr[2]*ld[2]>0&&!shadowed(o,d,90,!(fl&4)))sv=1;}  /* detail pixels: the sun is applied per pixel with the bumped normal */
     else if(ndl>0&&!shadowed(o,d,90,!(fl&4)))for(int k=0;k<3;k++)L[k]+=SUNC[k]*ndl;}
   /* one diffuse bounce: cosine-weighted, so the estimator is just the incoming radiance */
   {onb(nr,t1,b1);const float r1=rtF(&rs),r2=rtF(&rs),rr_=sqrtf(r1),a=(float)TAU*r2,u=rr_*cosf(a),v=rr_*sinf(a),w=sqrtf(fmaxf(0,1-r1));
@@ -2546,10 +2579,10 @@ static void rtShadePixel(int x,int y){
   if(!fl)c=pix[i];
   else{const uint32_t a=gAlb[i];double r=(a>>16)&255,g=(a>>8)&255,b=a&255;
     if(fl&1){ /* edge-aware 5x5 over the accumulated light (3x3 once the history is long) */
-      const float*n0=gNrm+i*3;const float z0=rtZ[i];const int cn=rtCnt[i],R=cn>=8?1:2,det=inCh&&gMat[i];float sw=1+cn*0.4f,s[3],svf=det?rtSv[i]*sw:0;for(int k=0;k<3;k++)s[k]=rtL[i*3+k]*sw;
+      const float*n0=gNrm+i*3;const float z0=rtZ[i];const int cn=rtCnt[i],R=cn>=8?1:2,det=gMat[i]!=0;float sw=1+cn*0.4f,s[3],svf=det?rtSv[i]*sw:0;for(int k=0;k<3;k++)s[k]=rtL[i*3+k]*sw;
       for(int oy=-R;oy<=R;oy++)for(int ox=-R;ox<=R;ox++){if(!ox&&!oy)continue;const int X=x+ox,Y=y+oy;if(X<0||Y<0||X>=W||Y>=H)continue;const int j=Y*W+X;
         if((gFlg[j]&5)!=(fl&5)||fabsf(rtZ[j]-z0)>0.025f*z0*(abs(ox)+abs(oy))+0.03f)continue;
-        if(inCh&&(gMat[j]!=0)!=det)continue;
+        if((gMat[j]!=0)!=det)continue;
         const float*nj=gNrm+j*3;const float nd=n0[0]*nj[0]+n0[1]*nj[1]+n0[2]*nj[2];if(nd<0.8f)continue;
         const float w=(nd-0.8f)*5/(float)(abs(ox)+abs(oy));for(int k=0;k<3;k++)s[k]+=rtL[j*3+k]*w;if(det)svf+=rtSv[j]*w;sw+=w;}
       if(det){ /* the filtered bounce light, darkened in the hollows, plus the sun on the bumped normal, plus the mirror */
@@ -2580,7 +2613,7 @@ static void rtShadePixel(int x,int y){
 /* ---- threads: rows interleaved across workers ---- */
 static int rtNT=1;
 typedef struct{int k,pass;}RtJob;
-static void*rtWorker(void*p){const RtJob*j=p;for(int y=j->k;y<H;y+=rtNT)for(int x=0;x<W;x++){if(j->pass==0){rtTracePixel(x,y);rtWaterPixel(x,y);if(inCh)rtDetailPixel(x,y);}else rtShadePixel(x,y);}return NULL;}
+static void*rtWorker(void*p){const RtJob*j=p;for(int y=j->k;y<H;y+=rtNT)for(int x=0;x<W;x++){if(j->pass==0){rtTracePixel(x,y);rtWaterPixel(x,y);rtDetailPixel(x,y);}else rtShadePixel(x,y);}return NULL;}
 static void rtRun(int pass){
   pthread_t th[32];RtJob jb[32];
   for(int k=1;k<rtNT;k++){jb[k]=(RtJob){k,pass};if(pthread_create(&th[k],NULL,rtWorker,&jb[k])){jb[k].k=-1;}}
@@ -2631,6 +2664,157 @@ static void cMat(int tex,double r,double g,double b,double L,int blend,int two){
 /* world triangle with wire edges (mask bits ab, bc, ca) */
 static void ctri(double ax,double ay,double az,double bx,double by,double bz,double cx,double cy,double cz,int mask){
   camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(mask);
+}
+/* ---- the Starrett C604R-6 steel rule with No. 4 (4R) graduations: a measuring tool you can take out anywhere (G) ----
+   6 in x 3/4 in x 3/64 in, spring-tempered steel, satin chrome, end graduated. Front: quick-reading 32nds along the
+   top edge (figured 8 16 24), 64ths along the bottom edge (figured 16 32 48), one row of inch figures. Back: 8ths and
+   16ths. Take it out, F or click sets the zero end on the surface under the crosshair, the rule lies along the line to
+   where you aim and reads to the nearest 1/64 in; F again leaves it lying there, once more starts a new measurement. */
+#define RULE_L 0.1524
+#define RULE_W 0.01905
+#define RULE_T 0.0011906
+#define RULE_IN 0.0254
+static Mesh M_RULE,M_RULEMID,M_RULELO;static int ruleBuilt=0,ruleOut=0,msState=0,aimOK=0;
+static double msA[3],msB[3],msN[3],aimP[3],aimN[3];
+/* 3x5 glyphs, rows top to bottom, 3 bits each (MSB left) */
+static int rGlyph(char c){
+  switch(c){
+  case '0':case 'O':return 0x7B6F;case '1':return 0x2C97;case '2':return 0x73E7;case '3':return 0x73CF;case '4':return 0x5BC9;
+  case '5':case 'S':return 0x79CF;case '6':return 0x79EF;case '7':return 0x72A4;case '8':return 0x7BEF;case '9':return 0x7BCF;
+  case 'T':return 0x7492;case 'A':return 0x2BED;case 'R':return 0x6BAD;case 'E':return 0x79A7;case 'U':return 0x5B6F;case 'N':case 'M':return 0x5FED;
+  case 'C':return 0x7927;case 'L':return 0x4927;case 'H':return 0x5BED;case 'o':return 0x01EF;case '.':return 0x0002;
+  case 'P':return 0x6BA4;case 'D':return 0x6B6E;case 'I':return 0x7497;case 'G':return 0x796F;
+  default:return 0;}
+}
+/* a string of glyphs on the front (y=T) or the back (y=0), centred on (x,z), h tall */
+static void rText(MB*mb,const char*s,double x,double z,double h,int back,Col3 ink){
+  const double p=h/5,adv=p*4;const int n=(int)strlen(s);const double x0=x-(n*adv-p)/2;
+  const double y=back?-0.00004:RULE_T+0.00004;const V3 nr=back?V(0,-1,0):V(0,1,0);
+  for(int i=0;i<n;i++){const int g=rGlyph(s[i]);
+    for(int r=0;r<5;r++)for(int c=0;c<3;c++){if(!(g>>(14-r*3-c)&1))continue;
+      const double gx=back?x0+(n-1-i)*adv+(2-c)*p:x0+i*adv+c*p,gz=z+h/2-(r+1)*p;
+      mbQuadN(mb,V(gx,y,gz),V(gx+p,y,gz),V(gx+p,y,gz+p),V(gx,y,gz+p),TX_FLAT,ink,nr,0);}}
+}
+static void rLine(MB*mb,double x,double z0,double z1,int back,Col3 ink){
+  const double w=0.00006,y=back?-0.00004:RULE_T+0.00004;const V3 nr=back?V(0,-1,0):V(0,1,0);
+  mbQuadN(mb,V(x-w,y,z0),V(x+w,y,z0),V(x+w,y,z1),V(x-w,y,z1),TX_FLAT,ink,nr,0);}
+/* line lengths in mm, from the edge */
+static double rLen32(int i){return i%32==0?5.5:i%16==0?4.4:i%8==0?3.6:i%4==0?3.0:i%2==0?2.4:1.7;}
+static double rLen64(int j){return j%64==0?5.5:j%32==0?4.6:j%16==0?3.9:j%8==0?3.3:j%4==0?2.7:j%2==0?2.1:1.5;}
+static void ruleFront(MB*mb,int full,Col3 ink){
+  const double mm=0.001;
+  for(int i=1;i<192;i++){if(!full&&i%4)continue;const double x=i*RULE_IN/32,l=rLen32(i)*mm;rLine(mb,x,RULE_W-l,RULE_W,0,ink);
+    if(full&&i%8==0&&i%32){char b[4];snprintf(b,sizeof b,"%d",i%32);rText(mb,b,x,RULE_W-l-0.95*mm,1.3*mm,0,ink);}}
+  for(int j=1;j<384;j++){if(!full&&j%8)continue;const double x=j*RULE_IN/64,l=rLen64(j)*mm;rLine(mb,x,0,l,0,ink);
+    if(full&&j%16==0&&j%64){char b[4];snprintf(b,sizeof b,"%d",j%64);rText(mb,b,x,l+0.95*mm,1.3*mm,0,ink);}}
+  for(int k=1;k<6;k++){char b[2]={(char)('0'+k),0};rText(mb,b,k*RULE_IN+1.8*mm,RULE_W*0.5,3.2*mm,0,ink);}
+  if(!full)return;
+  rText(mb,"STARRETT",0.5*RULE_IN,RULE_W*0.5+1.0*mm,1.2*mm,0,ink);rText(mb,"USA",0.5*RULE_IN,RULE_W*0.5-1.0*mm,1.0*mm,0,ink);
+  rText(mb,"No.4R",5.5*RULE_IN,RULE_W*0.5,1.3*mm,0,ink);
+}
+static void ruleBuild(void){
+  if(ruleBuilt)return;
+  ruleBuilt=1;
+  const Col3 CH=CL(200/255.0,203/255.0,207/255.0),INK=CL(20/255.0,20/255.0,22/255.0);MB mb;const double mm=0.001;
+  mbInit(&mb,32);mbBox(&mb,0,0,0,RULE_L,RULE_T,RULE_W,TX_FLAT,CH,NULL);M_RULELO=mbMesh(&mb);
+  mbInit(&mb,32);mbBox(&mb,0,0,0,RULE_L,RULE_T,RULE_W,TX_FLAT,CH,NULL);ruleFront(&mb,0,INK);M_RULEMID=mbMesh(&mb);
+  mbInit(&mb,32);mbBox(&mb,0,0,0,RULE_L,RULE_T,RULE_W,TX_FLAT,CH,NULL);ruleFront(&mb,1,INK);
+  /* back: 8ths along one edge, 16ths along the other, inch figures, the catalogue number */
+  for(int i=1;i<48;i++){const double x=i*RULE_IN/8,l=(i%8==0?5.5:i%4==0?4.0:i%2==0?3.2:2.5)*mm;rLine(&mb,x,0,l,1,INK);}
+  for(int i=1;i<96;i++){const double x=i*RULE_IN/16,l=(i%16==0?5.5:i%8==0?4.2:i%4==0?3.4:i%2==0?2.8:2.1)*mm;rLine(&mb,x,RULE_W-l,RULE_W,1,INK);}
+  for(int k=1;k<6;k++){char b[2]={(char)('0'+k),0};rText(&mb,b,k*RULE_IN-1.8*mm,RULE_W*0.5,3.2*mm,1,INK);}
+  rText(&mb,"C604R",RULE_L-0.55*RULE_IN,RULE_W*0.5,1.3*mm,1,INK);
+  M_RULE=mbMesh(&mb);
+}
+/* a rule frame: zero end at o, length along u, face normal n, width toward w = u x n */
+static M34 ruleFrame(const double*o,const double*u,const double*n){
+  const double w[3]={u[1]*n[2]-u[2]*n[1],u[2]*n[0]-u[0]*n[2],u[0]*n[1]-u[1]*n[0]};
+  return mRaw(u[0],n[0],w[0],o[0],u[1],n[1],w[1],o[1],u[2],n[2],w[2],o[2]);}
+static void ruleDraw(M34 M,double dist,int cam){
+  const Mesh*m=dist<0.9?&M_RULE:dist<5?&M_RULEMID:&M_RULELO;
+  RT_MID=KM_STEEL;drawMeshO(m,M,DO(.cam=cam));RT_MID=0;}
+/* the surface under the crosshair, read back from the depth buffer before anything else goes on top */
+static int rulePoint(int x,int y,double*P){const float zv=zb[y*W+x];if(zv<=1.0f/90)return 0;const double z=1.0/zv,xc=(x+0.5-HW)*z/FOC,yc=(HH-(y+0.5))*z/FOC;
+  P[0]=M00*xc+M10*yc+M20*z+CX;P[1]=M11*yc+M21*z+CY;P[2]=M02*xc+M12*yc+M22*z+CZ;return 1;}
+/* plane through P, A, B; true when A2 and B2 (two pixels out) lie on it as well */
+static int rulePlane(const double*P,const double*A,const double*B,const double*A2,const double*B2,double tol,double*n){
+  const double a[3]={A[0]-P[0],A[1]-P[1],A[2]-P[2]},b[3]={B[0]-P[0],B[1]-P[1],B[2]-P[2]};
+  n[0]=a[1]*b[2]-a[2]*b[1];n[1]=a[2]*b[0]-a[0]*b[2];n[2]=a[0]*b[1]-a[1]*b[0];const double l=hyp3(n[0],n[1],n[2]);if(l<1e-14)return 0;
+  for(int i=0;i<3;i++)n[i]/=l;
+  return fabs((A2[0]-P[0])*n[0]+(A2[1]-P[1])*n[1]+(A2[2]-P[2])*n[2])<tol&&fabs((B2[0]-P[0])*n[0]+(B2[1]-P[1])*n[1]+(B2[2]-P[2])*n[2])<tol;}
+static void ruleAim(void){
+  aimOK=0;if(!ruleOut||gstate!=GS_PLAY)return;
+  const int cx=W/2,cy=H/2;if(cx<3||cy<3)return;
+  double P[3],S[8][3];  /* L R U D, then L2 R2 U2 D2 */
+  if(!rulePoint(cx,cy,P))return;
+  int ok[8];for(int q=0;q<8;q++){const int k=q<4?1:2,dx=(q&3)==0?-k:(q&3)==1?k:0,dy=(q&3)==2?-k:(q&3)==3?k:0;ok[q]=rulePoint(cx+dx,cy+dy,S[q]);}
+  const double f[3]={M20,M21,M22};  /* the exact view ray through the crosshair */
+  const double v[3]={P[0]-CX,P[1]-CY,P[2]-CZ},dist=hyp3(v[0],v[1],v[2]),tol=1e-4+dist*3e-4;
+  /* find the face under the crosshair: the four quadrants round the centre sample, each checked two pixels out,
+     so an edge right next to the crosshair still gives the face it belongs to */
+  double n[3];int flat=0;
+  for(int qd=0;qd<4&&!flat;qd++){const int h=qd&1,vv=2+(qd>>1);if(!ok[h]||!ok[vv]||!ok[h+4]||!ok[vv+4])continue;
+    flat=rulePlane(P,S[h],S[vv],S[h+4],S[vv+4],tol,n);}
+  if(!flat){n[0]=-f[0];n[1]=-f[1];n[2]=-f[2];}
+  if(n[0]*f[0]+n[1]*f[1]+n[2]*f[2]>0)for(int i=0;i<3;i++)n[i]=-n[i];
+  /* on a face, slide the point onto the true centre ray (the sample sits half a pixel off it) */
+  const double fn=f[0]*n[0]+f[1]*n[1]+f[2]*n[2];
+  if(flat&&fn<-0.05){const double t=(v[0]*n[0]+v[1]*n[1]+v[2]*n[2])/fn;P[0]=CX+f[0]*t;P[1]=CY+f[1]*t;P[2]=CZ+f[2]*t;}
+  for(int i=0;i<3;i++){aimP[i]=P[i];aimN[i]=n[i];}aimOK=1;
+  if(msState==1)for(int i=0;i<3;i++)msB[i]=aimP[i];
+}
+static void rDot(double x,double y,double z,double s){camXf(x,y,z,0);const double a=CV[0],b=CV[1],c=CV[2];cvSet(0,a-s,b-s*0.6,c,0,0);cvSet(5,a+s,b-s*0.6,c,0,0);cvSet(10,a,b+s,c,0,0);tri3(0);}
+static double ruleDist(void){return hyp3(msB[0]-msA[0],msB[1]-msA[1],msB[2]-msA[2]);}
+/* the measurement: the rule laid from A toward B, flat on the face at A when it can be, walked end to end past 6 in */
+static void ruleDrawWorld(void){
+  if(!ruleOut||!msState||gstate==GS_MENU)return;
+  ruleBuild();
+  double u[3]={msB[0]-msA[0],msB[1]-msA[1],msB[2]-msA[2]};double l=hyp3(u[0],u[1],u[2]);
+  if(l<1e-5){u[0]=M00;u[1]=0;u[2]=M02;const double d=u[0]*msN[0]+u[2]*msN[2];for(int i=0;i<3;i++)u[i]-=msN[i]*d;l=hyp3(u[0],u[1],u[2]);if(l<1e-6)return;}
+  for(int i=0;i<3;i++)u[i]/=l;
+  double n[3];{const double d=msN[0]*u[0]+msN[1]*u[1]+msN[2]*u[2];for(int i=0;i<3;i++)n[i]=msN[i]-u[i]*d;}
+  double nl=hyp3(n[0],n[1],n[2]);
+  if(nl<0.2){const double c[3]={CX-msA[0],CY-msA[1],CZ-msA[2]},d=c[0]*u[0]+c[1]*u[1]+c[2]*u[2];for(int i=0;i<3;i++)n[i]=c[i]-u[i]*d;nl=hyp3(n[0],n[1],n[2]);if(nl<1e-6)return;}
+  for(int i=0;i<3;i++)n[i]/=nl;
+  const double w[3]={u[1]*n[2]-u[2]*n[1],u[2]*n[0]-u[0]*n[2],u[0]*n[1]-u[1]*n[0]};
+  const double sh=-RULE_W*0.5;  /* the line A-B runs down the middle of the blade */
+  const double d=ruleDist();const int walks=(int)floor(d/RULE_L-1e-9);
+  for(int k=0;k<=walks&&k<40;k++){const double o[3]={msA[0]+u[0]*RULE_L*k+n[0]*0.0002+w[0]*sh,msA[1]+u[1]*RULE_L*k+n[1]*0.0002+w[1]*sh,msA[2]+u[2]*RULE_L*k+n[2]*0.0002+w[2]*sh};
+    const double cd=hyp3(o[0]+u[0]*RULE_L*0.5-CX,o[1]+u[1]*RULE_L*0.5-CY,o[2]+u[2]*RULE_L*0.5-CZ);
+    ruleDraw(ruleFrame(o,u,n),cd,0);}
+  /* the reading: a red hairline across the rule at B */
+  const double h=0.00025,lift=RULE_T+0.0004,e0=sh-0.004,e1=sh+RULE_W+0.004;
+  double q[4][3];for(int c=0;c<4;c++){const double a=(c==1||c==2)?h:-h,e=c>=2?e1:e0;for(int i=0;i<3;i++)q[c][i]=msA[i]+u[i]*(d+a)+n[i]*lift+w[i]*e;}
+  RT_SELF=1;cMat(TX_FLAT,235,40,30,1,0,1);
+  ctri(q[0][0],q[0][1],q[0][2],q[1][0],q[1][1],q[1][2],q[2][0],q[2][1],q[2][2],0);ctri(q[0][0],q[0][1],q[0][2],q[2][0],q[2][1],q[2][2],q[3][0],q[3][1],q[3][2],0);
+  /* and a small bead at A, so you can find the zero end again */
+  cMat(TX_FLAT,255,210,80,1,0,1);rDot(msA[0]+n[0]*0.003,msA[1]+n[1]*0.003,msA[2]+n[2]*0.003,0.004);
+  RT_SELF=0;
+}
+/* in hand: face tilted up toward you, zero end on the left */
+static void drawRuleVM(void){
+  if(msState)return;
+  ruleBuild();
+  const double bx=sin(PL.bob)*0.006*PL.bobAmt,by=-fabs(cos(PL.bob))*0.006*PL.bobAmt,t=0.95;
+  const double o[3]={-0.076+bx,-0.092+by-PL.landDip*0.2,0.2},u[3]={1,0,0},n[3]={0,cos(t),-sin(t)};
+  ZS=60;NOFOG=1;setWire(230,230,240);ruleDraw(ruleFrame(o,u,n),0,1);ZS=1;NOFOG=0;
+}
+static void ruleToggle(void){
+  ruleOut=!ruleOut;msState=0;
+  if(ruleOut){ruleBuild();toast("STARRETT No. 4 STEEL RULE \xc2\xb7 F or click: zero end here \xc2\xb7 again: read it \xc2\xb7 G: put it away",0xffe8eef4,3.6);}
+  sndNoise(0,0.05,FT_BP,5200,3,0.05,0.2,0);sndTone(0,0.08,OSC_SINE,2600,2500,0.015,0.2,0);
+}
+static void ruleClick(void){
+  if(msState==1){if(!aimOK)return;for(int i=0;i<3;i++)msB[i]=aimP[i];msState=2;sndNoise(0,0.04,FT_BP,3800,4,0.06,0,0);sndTone(0,0.06,OSC_SINE,2200,2200,0.012,0,0);return;}
+  if(!aimOK){toast("Aim the crosshair at something to measure",0xffe8eef4,1.6);return;}
+  for(int i=0;i<3;i++){msA[i]=aimP[i];msB[i]=aimP[i];msN[i]=aimN[i];}msState=1;
+  sndNoise(0,0.03,FT_BP,4600,4,0.06,0,0);sndTone(0,0.05,OSC_SINE,3000,3000,0.01,0,0);
+}
+/* inches to the nearest 64th, the way a machinist says it */
+static void ruleFmt(double m,char*o,size_t n){
+  long q=lround(m/RULE_IN*64);const long ft=q/(64*12);q-=ft*64*12;const long in=q/64;long num=q%64,den=64;while(num&&!(num&1)){num>>=1;den>>=1;}
+  char fr[48]="";if(num)snprintf(fr,sizeof fr,"%s%ld/%ld",in?" ":"",num,den);
+  if(ft)snprintf(o,n,"%ld ft %ld%s in",ft,in,fr);else if(in||!num)snprintf(o,n,"%ld%s in",in,fr);else snprintf(o,n,"%s in",fr);
 }
 /* droned: the signal comes back in PEACE. Same spot, full health, the drones fly home */
 static void droneToPeace(void){
@@ -5002,9 +5186,10 @@ static void kGrounds(void){
     kCyl(&mb,0,KGZ,-0.1,0.12,4.2,4.4,20,TX_ROAD,K_COB,KM_COBBLE,0);kAdd(&mb);}
 }
 /* the outer buildings: wings, galleries, corner towers, chapel, gatehouse, chess board */
+static void kGalleryWing(int sd);static void kMarvels(void);static void kSynthRooms(void);
 static void kOuter(void){
   kWing(-53.6,6,-19,15,14,1,1,-36.5,NAN,0,2);kWing(19,6,53.6,15,14,1,1,36.5,NAN,0,3);
-  kWing(53,-62,62,6,7,0,3,NAN,-30,1,-1);kWing(-62,-62,-53,6,7,0,2,NAN,NAN,1,-1);
+  kGalleryWing(1);kGalleryWing(-1);kMarvels();kSynthRooms();   /* the side galleries, with their new upper floors */
   kWing(-53,-70,-6,-62,7,1,0,NAN,NAN,1,-1);kWing(6,-70,53,-62,7,1,0,NAN,NAN,1,-1);
   /* the east side door to its bridge */
   /* Porte Royale: gatehouse with a passage and a lantern */
@@ -5033,8 +5218,8 @@ static void kOuter(void){
     kAdd(&mb);}
   /* rear corner towers: low, unfinished, with a flat top */
   for(int sd=-1;sd<=1;sd+=2){MB mb;mbInit(&mb,32);const double cx=sd*62,cz=-70;int kind[16]={0};for(int i=1;i<16;i+=3)kind[i]=1;
-    kRing(&mb,cx,cz,6.8,8,-1.7,10,0,TAU,16,kind,4,7,KM_TUF);kCyl(&mb,cx,cz,9.5,10.2,8.25,8.25,24,TX_CONC,K_TUF,KM_CARVE,0);
-    kCyl(&mb,cx,cz,9.4,9.6,6.9,6.9,20,TX_CONC,K_TUFD,KM_TUF,0);kAdd(&mb);}
+    kRing(&mb,cx,cz,6.8,8,-1.7,12.6,0,TAU,16,kind,4,7,KM_TUF);kCyl(&mb,cx,cz,12.1,12.8,8.25,8.25,24,TX_CONC,K_TUF,KM_CARVE,0);
+    kCyl(&mb,cx,cz,12.0,12.2,6.9,6.9,20,TX_CONC,K_TUFD,KM_TUF,0);kAdd(&mb);}
   /* the giant chess board in the courtyard */
   {MB mb;mbInit(&mb,32);mbMat=KM_MARBLE;
     for(int i=0;i<8;i++)for(int j=0;j<8;j++){const double x=24+i*1.5,z=-52+j*1.5;const Col3 c=((i+j)&1)?kc(TX_FLAT,232,226,214):kc(TX_FLAT,52,50,56);
@@ -5211,6 +5396,522 @@ static void kDrawWisps(double t){
     const double f=0.6+0.4*sin(t*5+i);cMat(TX_FLAT,170*f,255*f,140*f,1,2,1);kDot(x,y,z,0.07);}
 }
 /* ---- where you are ---- */
+/* ---- the side galleries' upper floors ------------------------------------------------------------------------
+ *  Both arcaded side wings get a real first floor, reached by a stair along their south end wall.
+ *  East: a museum and workshop of technical marvels (Maudslay's bench micrometer, gauge blocks, a difference engine
+ *  fragment, an Antikythera reconstruction in progress, a flyball governor, a granite surface plate with three cast
+ *  iron plates being scraped flat, an engine lathe, bench vises, a Bridgeport knee mill, a Stirling engine).
+ *  West: rooms of records, a wall of modular synthesizer that Richard D James plays (melodic microtuned acid, in
+ *  17 notes to the octave, made up as it goes), and a tape room. */
+#define GUF 5.6    /* upper floor level */
+#define GWH 10.5   /* eaves */
+static Col3 K_IRON,K_GRAN,K_STEEL,K_PAINT,K_PAINT2,K_PANEL,K_BRASS,K_BLK,K_OAK,K_CREAM;
+static Mesh M_KCYL,M_KGEAR;static int kGalMeshes=0;
+static void kWorkCols(void){
+  K_IRON=kc(TX_FLAT,74,76,80);K_GRAN=kc(TX_FLAT,36,36,40);K_STEEL=kc(TX_FLAT,178,182,188);K_PAINT=kc(TX_FLAT,112,124,118);K_PAINT2=kc(TX_FLAT,58,82,124);
+  K_PANEL=kc(TX_FLAT,196,198,202);K_BRASS=kc(TX_FLAT,198,156,74);K_BLK=kc(TX_FLAT,26,26,28);K_OAK=kc(TX_FLAT,150,104,62);K_CREAM=kc(TX_FLAT,226,218,196);
+}
+/* horizontal cylinder along x (axis 0) or z (axis 2) from a0 to a1, centred on (b,y): b is z for axis x, x for axis z */
+static void kHCyl(MB*mb,int axis,double a0,double a1,double b,double y,double r,int seg,Col3 col,int mat){
+  const int st=mb->n;mbMat=mat;mbCyl(mb,0,0,0,a1-a0,r,r,seg,TX_FLAT,col,1);mbMat=0;
+  mbXf(mb,st,axis==0?mC(2,mT(a0,y,b),mRZ(-M_PI/2)):mC(2,mT(b,y,a0),mRX(M_PI/2)));}
+static void kWorkMeshes(void){
+  if(kGalMeshes)return;
+  kGalMeshes=1;MB mb;const Col3 W1=CL(1,1,1);
+  mbInit(&mb,32);mbCyl(&mb,0,0,0,1,1,1,12,TX_FLAT,W1,1);M_KCYL=mbMesh(&mb);
+  /* a gear, radius 1 at the tips, 0..1 thick along y, 24 teeth */
+  mbInit(&mb,32);{const int T=24,NP=T*4;V3 P[96];for(int i=0;i<NP;i++){const double a=i*TAU/NP,r=(i%4==1||i%4==2)?1.0:0.86;P[i]=V(sin(a)*r,0,cos(a)*r);}
+    const V3 up=V(0,1,0),dn=V(0,-1,0);
+    for(int i=0;i<NP;i++){const V3 a=P[i],b=P[(i+1)%NP];const V3 a1=V(a.v[0],1,a.v[2]),b1=V(b.v[0],1,b.v[2]);
+      mbTri(&mb,V(0,1,0),a1,b1,TX_FLAT,W1,0,0,&up,NULL);mbTri(&mb,V(0,0,0),a,b,TX_FLAT,W1,0,0,&dn,NULL);
+      const double mx=(a.v[0]+b.v[0])/2,mz=(a.v[2]+b.v[2])/2;mbQuadN(&mb,a,b,b1,a1,TX_FLAT,W1,V(mx,0,mz),0);}}
+  M_KGEAR=mbMesh(&mb);
+}
+static const M34 KI={{1,0,0,0,0,1,0,0,0,0,1,0}};
+static void kBoxD(double x0,double y0,double z0,double x1,double y1,double z1,const double*c){part3(KI,(x0+x1)/2,(y0+y1)/2,(z0+z1)/2,fabs(x1-x0),fabs(y1-y0),fabs(z1-z0),TX_FLAT,c);}
+/* a cylinder from a to b of radius r, turned by ang about its axis */
+static void kCylP(double ax,double ay,double az,double bx,double by,double bz,double r,double ang,const double*c,int lit){
+  double u[3]={bx-ax,by-ay,bz-az};const double l=hyp3(u[0],u[1],u[2]);if(l<1e-9)return;for(int i=0;i<3;i++)u[i]/=l;
+  double t[3]={0,0,0};if(fabs(u[1])<0.9)t[1]=1;else t[0]=1;
+  double a[3]={t[1]*u[2]-t[2]*u[1],t[2]*u[0]-t[0]*u[2],t[0]*u[1]-t[1]*u[0]};const double al=hyp3(a[0],a[1],a[2]);for(int i=0;i<3;i++)a[i]/=al;
+  double b[3]={a[1]*u[2]-a[2]*u[1],a[2]*u[0]-a[0]*u[2],a[0]*u[1]-a[1]*u[0]};
+  const double cs=cos(ang),sn=sin(ang);double A[3],B[3];for(int i=0;i<3;i++){A[i]=a[i]*cs+b[i]*sn;B[i]=-a[i]*sn+b[i]*cs;}
+  drawMeshO(&M_KCYL,mRaw(A[0]*r,u[0]*l,B[0]*r,ax,A[1]*r,u[1]*l,B[1]*r,ay,A[2]*r,u[2]*l,B[2]*r,az),DO(.texp1=TX_FLAT+1,.lit=lit,.tint=c));}
+/* a gear centred at p, axis along unit (ax,ay,az) through its centre, radius r, thickness th, turned by ang */
+static void kGearD(double px,double py,double pz,int axis,double r,double th,double ang,const double*c){
+  M34 R=axis==0?mRZ(-M_PI/2):axis==2?mRX(M_PI/2):mT(0,0,0);
+  drawMeshO(&M_KGEAR,mC(4,mT(px,py,pz),R,mRY(ang),mC(2,mT(0,-th/2,0),mS(r,th,r))),DO(.texp1=TX_FLAT+1,.tint=c));}
+
+/* the wing itself */
+static void kGalleryWing(int sd){
+  MB mb;mbInit(&mb,32);
+  const double xc=sd*53.0,xm=sd*62.0,x0=fmin(xc,xm),x1=fmax(xc,xm),z0=-62,z1=6,th=1.0,L=z1-z0;
+  for(double s=0;s<=L+0.01;s+=4.5){const double pz=z0+s;kBox(&mb,xc-0.45,0,pz-0.45,xc+0.45,4.6,pz+0.45,TX_CONC,K_TUF,KM_CARVE,1);}
+  KOp up[16],lo[16];int nu=0,nl=0;const double door=sd>0?-30:NAN;
+  for(double s=3;s<L-2.5&&nl<14;s+=5.5){
+    const int dr=!isnan(door)&&fabs(door-z0-s)<2.8;lo[nl++]=dr?(KOp){s-1.2,s+1.2,0,3.6,0}:(KOp){s-0.75,s+0.75,1.0,4.4,1};
+    if(z0+s<0.5)up[nu++]=(KOp){s-0.75,s+0.75,GUF+1.0,GUF+3.8,1};}
+  kWall(&mb,xc,z0,xc,z1,th,4.6,GWH,up,nu,KM_TUF);
+  kWall(&mb,xm,z0,xm,z1,th,-1.7,GUF,lo,nl,KM_TUF);kWall(&mb,xm,z0,xm,z1,th,GUF,GWH,up,nu,KM_TUF);
+  kWall(&mb,x0,z0,x1,z0,th,0,GWH,NULL,0,KM_TUF);kWall(&mb,x0,z1,x1,z1,th,0,GWH,NULL,0,KM_TUF);
+  kAdd(&mb);mbInit(&mb,32);
+  #define SX(a) (sd*(a))
+  #define KBX(xa,y0,za,xb,y1,zb,...) kBox(&mb,fmin(SX(xa),SX(xb)),y0,za,fmax(SX(xa),SX(xb)),y1,zb,__VA_ARGS__)
+  /* the stair: 22 steps along the south end wall, climbing toward the courtyard */
+  const double sx0=60.2,run=0.28,sz0=-61.5,sz1=-59.8;const int NS=22;const double hx0=sx0-NS*run,hx1=sx0;
+  for(int i=0;i<NS;i++)KBX(sx0-i*run,0,sz0,sx0-(i+1)*run,(i+1)*GUF/NS,sz1,TX_CONC,K_TUFD,KM_TUF,1);
+  /* the floor, with the stairwell left open */
+  KBX(53.5,5.2,sz0,hx0,GUF,sz1,TX_PLANK,K_WOOD,KM_PARQ,1);KBX(hx1,5.2,sz0,61.5,GUF,sz1,TX_PLANK,K_WOOD,KM_PARQ,1);
+  KBX(53.5,5.2,sz1,61.5,GUF,5.5,TX_PLANK,K_WOOD,KM_PARQ,1);
+  /* balustrade round the stairwell, open where the stair arrives */
+  KBX(hx0+1.4,GUF,sz1,hx1+0.14,GUF+1.0,sz1+0.14,TX_CONC,K_TUF,KM_CARVE,1);KBX(hx1,GUF,sz0,hx1+0.14,GUF+1.0,sz1,TX_CONC,K_TUF,KM_CARVE,1);
+  /* beams under the floor and over the rooms, the ceiling */
+  for(double z=-58.4;z<5;z+=1.6){KBX(53.5,4.9,z-0.12,61.5,5.2,z+0.12,TX_PLANK,K_DARKW,KM_PARQ,0);KBX(53.5,GWH-0.8,z-0.12,61.5,GWH-0.5,z+0.12,TX_PLANK,K_DARKW,KM_PARQ,0);}
+  KBX(53.5,GWH-0.5,-61.5,61.5,GWH,5.5,TX_PLANK,K_WOOD,KM_PARQ,0);
+  /* the rooms: cross walls with doors down the middle */
+  const double cw[4]={sd>0?-46:-44,sd>0?-28:-16,sd>0?-12:NAN,2};
+  for(int k=0;k<4;k++){const double z=cw[k];if(isnan(z))continue;const KOp d={3.1,4.9,GUF,GUF+2.6,0};kWall(&mb,SX(53.5),z,SX(61.5),z,0.3,GUF,GWH-0.5,&d,k<3,KM_TUF);}
+  kBox(&mb,x0-0.3,GWH-0.1,z0-0.3,x1+0.3,GWH+0.35,z1+0.3,TX_CONC,K_TUF,KM_CARVE,0);
+  kRoof(&mb,x0-0.2,z0-0.2,x1+0.2,z1+0.2,GWH+0.35,(x1-x0)*0.42,0);
+  for(double s=4;s<L-3;s+=7)for(int e=-1;e<=1;e+=2)kDormer(&mb,e<0?x0:x1,z0+s,GWH+0.35,e,0);
+  for(double s=9;s<L-5;s+=13)kChimney(&mb,(x0+x1)/2,z0+s,GWH+1,4.5,1.0,1.4);
+  kAdd(&mb);
+  #undef KBX
+  #undef SX
+}
+
+/* ---- east: the museum and the workshop ---- */
+#define KF GUF
+static const double KLX=60.0,KLY=GUF+1.2;          /* lathe spindle axis (along z), headstock at +z */
+static const double KMX=58.865,KMZ=-5.0;           /* Bridgeport spindle */
+static void kPlinth(MB*mb,double x,double z,double hx,double hz,double h){kBox(mb,x-hx,KF,z-hz,x+hx,KF+h,z+hz,TX_FLAT,K_OAK,KM_PARQ,1);kBox(mb,x-hx-0.03,KF+h-0.03,z-hz-0.03,x+hx+0.03,KF+h,z+hz+0.03,TX_FLAT,K_OAK,KM_PARQ,0);}
+static void kPlaque(MB*mb,double x,double z,int alongZ,double h){kOBox(mb,x,z,0.16,0.012,alongZ?M_PI/2:0,KF+h-0.3,KF+h-0.12,TX_FLAT,K_BRASS,KM_GILT,0);}  /* on the front of a plinth h tall */
+static void kBench(MB*mb,double x0,double z0,double x1,double z1,double h){
+  kBox(mb,x0,KF+h-0.06,z0,x1,KF+h,z1,TX_FLAT,K_OAK,KM_PARQ,1);
+  for(int i=0;i<4;i++){const double x=(i&1)?x1-0.08:x0+0.08,z=(i&2)?z1-0.08:z0+0.08;kBox(mb,x-0.04,KF,z-0.04,x+0.04,KF+h-0.06,z+0.04,TX_FLAT,K_OAK,KM_PARQ,0);}
+  kBox(mb,x0+0.05,KF+0.18,z0+0.05,x1-0.05,KF+0.21,z1-0.05,TX_FLAT,K_OAK,KM_PARQ,0);}
+static void kMarvels(void){
+  kWorkCols();kWorkMeshes();
+  MB mb;mbInit(&mb,32);
+  /* MUSEUM: Maudslay's bench micrometer */
+  kPlinth(&mb,60.3,-56,0.45,1.0,0.9);kPlaque(&mb,59.84,-56,1,0.9);
+  kBox(&mb,60.15,KF+0.9,-56.6,60.45,KF+0.97,-55.4,TX_FLAT,K_IRON,KM_IRON,0);
+  kBox(&mb,60.2,KF+0.97,-56.55,60.4,KF+1.12,-56.45,TX_FLAT,K_IRON,KM_IRON,0);kBox(&mb,60.2,KF+0.97,-55.75,60.4,KF+1.12,-55.65,TX_FLAT,K_IRON,KM_IRON,0);
+  kHCyl(&mb,2,-56.5,-55.3,60.3,KF+1.06,0.012,8,K_STEEL,KM_STEEL);kHCyl(&mb,2,-56.6,-56.45,60.3,KF+1.06,0.02,8,K_STEEL,KM_STEEL);
+  /* gauge blocks in their case, and a wrung stack */
+  kPlinth(&mb,60.3,-51,0.45,0.9,0.9);kPlaque(&mb,59.84,-51,1,0.9);
+  kBox(&mb,60.0,KF+0.9,-51.6,60.6,KF+0.95,-50.4,TX_FLAT,K_OAK,KM_PARQ,0);kBox(&mb,60.58,KF+0.95,-51.6,60.62,KF+1.25,-50.4,TX_FLAT,K_OAK,KM_PARQ,0);
+  kBox(&mb,60.02,KF+0.95,-51.58,60.56,KF+0.96,-50.42,TX_FLAT,kc(TX_FLAT,110,30,40),0,0);
+  for(int r=0;r<5;r++)for(int i=0;i<16;i++){const double z=-51.5+i*0.066,x=60.07+r*0.1,h=0.004+0.003*(i%5)+0.012*(r==4?i/16.0:0);
+    kBox(&mb,x,KF+0.96,z,x+0.035,KF+0.96+0.009+h,z+0.009+0.025*(r>=3?i/16.0:0.2),TX_FLAT,K_STEEL,KM_STEEL,0);}
+  for(int k=0;k<6;k++)kBox(&mb,60.08,KF+0.9+k*0.02,-50.25-0.005*k,60.115,KF+0.92+k*0.02,-50.24-0.005*k+0.009,TX_FLAT,K_STEEL,KM_STEEL,0);
+  /* a fragment of the Difference Engine: brass plates, three columns of figure wheels */
+  kPlinth(&mb,54.5,-50.5,0.5,0.9,0.75);kPlaque(&mb,55.01,-50.5,1,0.75);
+  kBox(&mb,54.1,KF+0.75,-51.2,54.9,KF+0.79,-49.8,TX_FLAT,K_BRASS,KM_GILT,0);kBox(&mb,54.1,KF+1.55,-51.2,54.9,KF+1.59,-49.8,TX_FLAT,K_BRASS,KM_GILT,0);
+  for(int c=0;c<3;c++){const double z=-50.95+c*0.45;kCyl(&mb,54.5,z,KF+0.79,KF+1.55,0.012,0.012,8,TX_FLAT,K_STEEL,KM_STEEL,0);
+    for(int k=0;k<6;k++)kCyl(&mb,54.5,z,KF+0.86+k*0.11,KF+0.9+k*0.11,0.11,0.11,16,TX_FLAT,K_BRASS,KM_GILT,1);}
+  for(int k=0;k<4;k++){const double x=k&1?54.85:54.15,z=k&2?-49.85:-51.15;kCyl(&mb,x,z,KF+0.79,KF+1.55,0.02,0.02,8,TX_FLAT,K_BRASS,KM_GILT,0);}
+  /* the Antikythera bench: the case taking shape, parts laid out, a lamp */
+  kBench(&mb,53.75,-48.7,55.55,-47.4,0.85);kPlaque(&mb,54.65,-48.71,0,0.85);
+  kBox(&mb,54.48,KF+0.85,-48.05,54.82,KF+0.86,-47.85,TX_FLAT,K_OAK,KM_PARQ,0);
+  kBox(&mb,54.48,KF+0.86,-47.87,54.82,KF+1.04,-47.85,TX_FLAT,K_OAK,KM_PARQ,0);
+  for(int i=0;i<7;i++){const double x=53.95+i*0.08,z=-48.45+0.05*(i&1);kCyl(&mb,x,z,KF+0.85,KF+0.856,0.015+0.008*(i%3),0.015+0.008*(i%3),12,TX_FLAT,K_BRASS,KM_GILT,1);}
+  kCyl(&mb,55.35,-47.6,KF+0.85,KF+1.3,0.012,0.012,6,TX_FLAT,K_BLK,0,0);kCyl(&mb,55.25,-47.75,KF+1.26,KF+1.32,0.08,0.05,10,TX_FLAT,K_BLK,0,0);
+  /* the model engine with its flyball governor */
+  kPlinth(&mb,57.5,-56,0.5,0.5,0.6);kPlaque(&mb,57.5,-56.51,0,0.6);
+  kBox(&mb,57.15,KF+0.6,-56.25,57.85,KF+0.64,-55.75,TX_FLAT,K_IRON,KM_IRON,0);kHCyl(&mb,0,57.2,57.48,-56.1,KF+0.72,0.06,12,K_PAINT2,0);
+  kCyl(&mb,57.7,-55.9,KF+0.64,KF+0.95,0.01,0.01,6,TX_FLAT,K_BRASS,KM_GILT,0);
+  kAdd(&mb);mbInit(&mb,32);
+  /* METROLOGY: the granite surface plate on its stand */
+  kBox(&mb,56.9,KF+0.65,-37.9,58.1,KF+0.9,-36.1,TX_FLAT,K_GRAN,KM_GRANITE,1);
+  kBox(&mb,57.0,KF+0.55,-37.8,58.0,KF+0.65,-36.2,TX_FLAT,K_PAINT2,KM_PAINT,0);
+  for(int k=0;k<4;k++){const double x=k&1?57.9:57.1,z=k&2?-36.3:-37.7;kBox(&mb,x-0.04,KF,z-0.04,x+0.04,KF+0.55,z+0.04,TX_FLAT,K_PAINT2,KM_PAINT,0);}
+  kBox(&mb,57.05,KF+0.15,-37.75,57.95,KF+0.19,-36.25,TX_FLAT,K_PAINT2,KM_PAINT,0);
+  /* the scraping bench: blue, scrapers, a surface gauge */
+  kBench(&mb,60.5,-44,61.4,-38.5,0.88);
+  kCyl(&mb,60.9,-43.3,KF+0.88,KF+0.94,0.04,0.04,12,TX_FLAT,kc(TX_FLAT,30,50,150),0,1);
+  for(int i=0;i<3;i++)kBox(&mb,60.7+i*0.15,KF+0.88,-42.6,60.72+i*0.15,KF+0.9,-42.2+0.05*i,TX_FLAT,K_STEEL,KM_STEEL,0);
+  kBox(&mb,60.8,KF+0.88,-40.3,61.0,KF+0.9,-40.1,TX_FLAT,K_IRON,KM_IRON,0);kCyl(&mb,60.9,-40.2,KF+0.9,KF+1.2,0.008,0.008,6,TX_FLAT,K_STEEL,KM_STEEL,0);
+  kBox(&mb,60.6,KF+0.88,-39.4,61.3,KF+0.93,-38.8,TX_FLAT,K_IRON,KM_IRON,0);
+  kAdd(&mb);mbInit(&mb,32);
+  /* LATHE ROOM: an engine lathe, headstock to your left as you face it */
+  kBox(&mb,59.6,KF,-19.3,60.5,KF+0.85,-18.2,TX_FLAT,K_PAINT,KM_PAINT,1);kBox(&mb,59.6,KF,-21.5,60.5,KF+0.85,-20.5,TX_FLAT,K_PAINT,KM_PAINT,1);
+  kBox(&mb,59.45,KF+0.85,-21.6,60.65,KF+0.9,-18.1,TX_FLAT,K_IRON,KM_IRON,1);
+  kBox(&mb,59.75,KF+0.9,-21.5,60.25,KF+1.0,-18.3,TX_FLAT,K_PAINT,KM_PAINT,0);
+  kBox(&mb,59.77,KF+1.0,-21.5,59.82,KF+1.015,-19.4,TX_FLAT,K_STEEL,KM_STEEL,0);kBox(&mb,60.18,KF+1.0,-21.5,60.23,KF+1.015,-19.4,TX_FLAT,K_STEEL,KM_STEEL,0);
+  kBox(&mb,59.6,KF+1.0,-19.4,60.4,KF+1.45,-18.3,TX_FLAT,K_PAINT,KM_PAINT,1);kBox(&mb,59.6,KF+0.9,-18.3,60.45,KF+1.5,-18.1,TX_FLAT,K_PAINT,KM_PAINT,0);
+  kHCyl(&mb,2,-19.48,-19.4,KLX,KLY,0.05,12,K_PAINT,0);
+  for(int i=0;i<3;i++)kHCyl(&mb,0,59.55,59.6,-18.9+i*0.18,KF+1.3-i*0.07,0.03,8,K_BLK,0);
+  kHCyl(&mb,2,-21.4,-19.4,59.62,KF+0.93,0.009,8,K_STEEL,KM_STEEL);kHCyl(&mb,2,-21.4,-19.4,59.62,KF+0.88,0.007,8,K_STEEL,KM_STEEL);
+  kBox(&mb,59.8,KF+1.0,-20.95,60.2,KF+1.27,-20.45,TX_FLAT,K_PAINT,KM_PAINT,0);kHCyl(&mb,2,-20.45,-20.2,KLX,KLY,0.03,10,K_PAINT,0);
+  kHCyl(&mb,2,-20.2,-20.08,KLX,KLY,0.012,8,K_STEEL,KM_STEEL);kHCyl(&mb,2,-21.1,-20.95,KLX,KLY,0.05,10,K_STEEL,KM_STEEL);
+  kPlaque(&mb,59.59,-20.0,1,0.85);
+  /* the vise bench */
+  kBench(&mb,53.6,-26,54.5,-19.5,0.86);
+  for(int k=0;k<2;k++){const double z=k?-21.0:-24.5;kBox(&mb,54.0,KF+0.86,z-0.09,54.42,KF+0.92,z+0.09,TX_FLAT,K_PAINT2,KM_PAINT,0);
+    kBox(&mb,54.0,KF+0.92,z-0.1,54.1,KF+1.06,z+0.1,TX_FLAT,K_PAINT2,KM_PAINT,0);kBox(&mb,54.1,KF+0.98,z-0.1,54.11,KF+1.06,z+0.1,TX_FLAT,K_STEEL,KM_STEEL,0);}
+  kAdd(&mb);mbInit(&mb,32);
+  /* MILL ROOM: a Bridgeport knee mill, the operator facing east */
+  kBox(&mb,58.9,KF,KMZ-0.5,60.2,KF+0.12,KMZ+0.5,TX_FLAT,K_PAINT,KM_PAINT,1);
+  kBox(&mb,59.35,KF+0.12,KMZ-0.3,60.0,KF+1.55,KMZ+0.3,TX_FLAT,K_PAINT,KM_PAINT,1);
+  kBox(&mb,58.6,KF+0.5,KMZ-0.3,59.35,KF+0.95,KMZ+0.3,TX_FLAT,K_PAINT,KM_PAINT,1);
+  kCyl(&mb,58.95,KMZ,KF+0.12,KF+0.5,0.04,0.04,8,TX_FLAT,K_STEEL,KM_STEEL,0);
+  kBox(&mb,58.62,KF+0.95,KMZ-0.2,59.32,KF+1.04,KMZ+0.2,TX_FLAT,K_PAINT,KM_PAINT,0);
+  kCyl(&mb,59.67,KMZ,KF+1.55,KF+1.65,0.3,0.3,16,TX_FLAT,K_PAINT,KM_PAINT,1);
+  kBox(&mb,58.72,KF+1.65,KMZ-0.17,59.95,KF+1.86,KMZ+0.17,TX_FLAT,K_PAINT,KM_PAINT,0);
+  kBox(&mb,58.7,KF+1.42,KMZ-0.15,59.05,KF+1.7,KMZ+0.15,TX_FLAT,K_PAINT,KM_PAINT,0);
+  kCyl(&mb,58.92,KMZ,KF+1.86,KF+2.16,0.12,0.12,14,TX_FLAT,K_PAINT,KM_PAINT,1);kCyl(&mb,58.92,KMZ,KF+2.16,KF+2.22,0.07,0.04,10,TX_FLAT,K_PAINT,KM_PAINT,1);
+  kCyl(&mb,KMX,KMZ,KF+1.33,KF+1.42,0.04,0.04,12,TX_FLAT,K_STEEL,KM_STEEL,1);
+  kBox(&mb,58.55,KF+0.68,KMZ-0.06,58.6,KF+0.78,KMZ+0.06,TX_FLAT,K_STEEL,KM_STEEL,0);
+  for(int i=0;i<3;i++){const double a=i*TAU/3;kBox(&mb,58.68,KF+1.5+sin(a)*0.09-0.008,KMZ+0.16+cos(a)*0.09-0.008,58.7,KF+1.5+sin(a)*0.09+0.008,KMZ+0.16+cos(a)*0.09+0.008,TX_FLAT,K_BLK,0,0);}
+  kPlaque(&mb,58.59,-5.0,1,0.92);
+  /* a cabinet of tooling, and the Stirling engine bench */
+  kBox(&mb,60.7,KF,-9.5,61.4,KF+1.1,-8.2,TX_FLAT,K_PAINT2,KM_PAINT,1);
+  for(int i=0;i<4;i++)kBox(&mb,60.69,KF+0.12+i*0.25,-9.45,60.7,KF+0.3+i*0.25,-8.25,TX_FLAT,K_STEEL,KM_STEEL,0);
+  kBench(&mb,53.6,-8.5,54.5,-4.5,0.86);
+  kBox(&mb,53.85,KF+0.86,-6.85,54.2,KF+0.88,-6.25,TX_FLAT,K_BRASS,KM_GILT,0);kCyl(&mb,54.02,-6.7,KF+0.88,KF+1.0,0.035,0.035,12,TX_FLAT,K_STEEL,KM_STEEL,1);
+  kCyl(&mb,54.02,-6.4,KF+0.88,KF+0.98,0.02,0.02,10,TX_FLAT,K_BRASS,KM_GILT,1);kBox(&mb,53.94,KF+0.88,-6.25,53.98,KF+1.12,-6.21,TX_FLAT,K_BRASS,KM_GILT,0);
+  for(int i=0;i<5;i++)kCyl(&mb,54.25,-5.2+i*0.1,KF+0.86,KF+0.87,0.01+0.004*i,0.01+0.004*i,8,TX_FLAT,K_BRASS,KM_GILT,1);
+  kAdd(&mb);
+}
+/* ---- west: records, the modular studio, the tape room ---- */
+#define KNLED 90
+static double kLed[KNLED][4];static int nKLed=0;      /* x y z colour */
+static const double KRX=-60.55,KRZ=-34.25;           /* where Richard stands, facing the modular */
+static void kSynthRooms(void){
+  kWorkCols();kWorkMeshes();
+  MB mb;mbInit(&mb,32);
+  /* RECORD ROOM: low cabinets of records under the windows, tall shelves on the north wall */
+  kBox(&mb,-61.5,KF,-58.0,-61.0,KF+0.9,-45.0,TX_FLAT,K_OAK,KM_PARQ,1);
+  for(int sh=0;sh<2;sh++){const double x=-61.5,y0=KF+0.06+sh*0.43;double z=-57.9;int i=0;
+    while(z<-45.1){const double w=0.03+0.12*hash2(i,sh,2101),e=fmin(z+w,-45.1);const double h=0.31+0.02*hash2(i,sh,2102),t=hash2(i,sh,2103);
+      const Col3 c=kc(TX_FLAT,60+180*hash2(i,sh,2104),50+170*hash2(i,sh,2105)*t,50+190*hash2(i,sh,2106)*(1-t));
+      kBox(&mb,x+0.05,y0,z,-60.98,y0+h,e,TX_FLAT,c,0,0);z=e+0.002;i++;}
+    kBox(&mb,-61.5,KF+0.42+sh*0.43,-58.0,-60.97,KF+0.45+sh*0.43,-45.0,TX_FLAT,K_OAK,KM_PARQ,0);}
+  for(int side=0;side<2;side++){const double xa=side?-56.4:-61.4,xb=side?-53.6:-58.6;
+    kBox(&mb,xa,KF,-44.6,xb,KF+2.3,-44.15,TX_FLAT,K_OAK,KM_PARQ,1);
+    for(int sh=0;sh<5;sh++){const double y0=KF+0.08+sh*0.44;double x=xa+0.04;int i=side*1000+sh*100;
+      while(x<xb-0.06){const double w=0.03+0.1*hash2(i,7,2111),e=fmin(x+w,xb-0.04),h=0.31+0.03*hash2(i,7,2112);
+        const Col3 c=kc(TX_FLAT,40+200*hash2(i,7,2113),40+200*hash2(i,7,2114),40+200*hash2(i,7,2115));
+        kBox(&mb,x,y0,-44.62,e,y0+h,-44.6+0.32,TX_FLAT,c,0,0);x=e+0.002;i++;}}}
+  /* the turntable console, a rug, two armchairs */
+  kBox(&mb,-58.1,KF,-52.4,-56.9,KF+0.72,-51.6,TX_FLAT,K_OAK,KM_PARQ,1);
+  kBox(&mb,-57.75,KF+0.72,-52.25,-57.25,KF+0.8,-51.85,TX_FLAT,K_BLK,0,0);
+  kBox(&mb,-59.5,KF,-56.0,-55.5,KF+0.012,-48.0,TX_FLAT,kc(TX_FLAT,120,40,36),KM_WEAVE,0);
+  for(int k=0;k<2;k++){const double x=k?-56.2:-58.8,z=-55.0;kBox(&mb,x-0.45,KF,z-0.45,x+0.45,KF+0.42,z+0.45,TX_FLAT,kc(TX_FLAT,70,90,60),KM_WEAVE,1);
+    kBox(&mb,x-0.45,KF+0.42,z-0.45,x+0.45,KF+1.0,z-0.3,TX_FLAT,kc(TX_FLAT,70,90,60),KM_WEAVE,0);
+    for(int s=-1;s<=1;s+=2)kBox(&mb,x+s*0.45-0.08,KF+0.42,z-0.45,x+s*0.45+0.08,KF+0.62,z+0.45,TX_FLAT,kc(TX_FLAT,70,90,60),KM_WEAVE,0);}
+  for(int k=0;k<2;k++){const double z=k?-51.0:-53.0;kBox(&mb,-59.6,KF,z-0.15,-59.3,KF+0.85,z+0.15,TX_FLAT,K_BLK,0,1);kCyl(&mb,-59.29,z,KF+0.55,KF+0.56,0.09,0.09,12,TX_FLAT,kc(TX_FLAT,60,60,64),0,0);}
+  /* crates of records on the floor */
+  for(int k=0;k<3;k++){const double x=-54.0,z=-50.0+k*0.45;kBox(&mb,x-0.2,KF,z-0.18,x+0.2,KF+0.3,z+0.18,TX_FLAT,kc(TX_FLAT,40+k*70,120,160-k*40),0,1);}
+  kAdd(&mb);mbInit(&mb,32);
+  kCylCol(KRX,KRZ,0.32,KF,KF+1.8);
+  /* STUDIO: the modular wall, between two windows, its rows of modules facing the room */
+  const double mz0=-36.2,mz1=-32.3,fx=-61.08;
+  kBox(&mb,-61.5,KF,mz0-0.05,-61.1,KF+2.85,mz1+0.05,TX_FLAT,K_OAK,KM_PARQ,1);
+  nKLed=0;
+  for(int row=0;row<4;row++){const double y0=KF+0.8+row*0.5,y1=y0+0.44;double z=mz0;int i=row*100;
+    kBox(&mb,fx-0.02,y0-0.03,mz0,fx+0.005,y0,mz1,TX_FLAT,K_BLK,0,0);
+    while(z<mz1-0.05){static const double WS[5]={0.08,0.12,0.16,0.2,0.32};const double w=WS[(int)(hash2(i,1,2201)*5)];const double e=fmin(z+w,mz1);
+      const int dark=hash2(i,2,2202)<0.3;mbMat=KM_PANEL;
+      mbQuadN(&mb,V(fx,y0,z),V(fx,y0,e),V(fx,y1,e),V(fx,y1,z),TX_FLAT,dark?K_BLK:K_PANEL,V(1,0,0),0);mbMat=0;
+      const int nk=(int)((e-z)/0.06);
+      for(int k=0;k<nk;k++){const double kz=z+(k+0.5)*(e-z)/nk;
+        for(int r=0;r<3;r++){const double ky=y1-0.08-r*0.12;const double sz=r==0?0.022:0.015;
+          if(hash2(i*7+k,r,2203)<0.75){const int st=mb.n;mbCyl(&mb,0,0,0,0.025,sz,sz*0.85,8,TX_FLAT,hash2(i,k,2204)<0.5?K_BLK:K_CREAM,1);mbXf(&mb,st,mC(2,mT(fx,ky,kz),mRZ(-M_PI/2)));}
+          else kBox(&mb,fx,ky-0.008,kz-0.008,fx+0.012,ky+0.008,kz+0.008,TX_FLAT,K_STEEL,KM_STEEL,0);}
+        const double jy=y0+0.06;kBox(&mb,fx,jy-0.007,kz-0.007,fx+0.01,jy+0.007,kz+0.007,TX_FLAT,K_BLK,0,0);
+        if(nKLed<KNLED&&hash2(i,k,2205)<0.55){double*l=kLed[nKLed++];l[0]=fx+0.008;l[1]=y1-0.035;l[2]=kz;l[3]=floor(hash2(i,k,2206)*4);}}
+      z=e+0.002;i++;}}
+  /* patch cables hanging between the rows */
+  for(int c=0;c<26;c++){const double za=mz0+0.1+3.7*hash2(c,1,2211),zb=fmin(mz1-0.05,fmax(mz0+0.05,za+(hash2(c,2,2212)-0.5)*1.2));
+    const int ra=(int)(hash2(c,3,2213)*4),rb=(int)(hash2(c,4,2214)*4);const double ya=KF+0.86+ra*0.5,yb=KF+0.86+rb*0.5,sag=0.12+0.25*hash2(c,5,2215);
+    static const double CC[6][3]={{230,60,50},{250,200,40},{60,170,240},{240,240,240},{40,40,40},{240,110,200}};const double*cc=CC[c%6];const Col3 col=kc(TX_FLAT,cc[0],cc[1],cc[2]);
+    for(int s=0;s<10;s++){const double t0=s/10.0,t1=(s+1)/10.0;
+      const double y0=ya+(yb-ya)*t0-sag*4*t0*(1-t0),y1=ya+(yb-ya)*t1-sag*4*t1*(1-t1),z0=za+(zb-za)*t0,z1=za+(zb-za)*t1,x0=fx+0.03+0.05*sin(t0*M_PI),x1=fx+0.03+0.05*sin(t1*M_PI),w=0.004;
+      mbQuadN(&mb,V(x0,y0-w,z0),V(x1,y1-w,z1),V(x1,y1+w,z1),V(x0,y0+w,z0),TX_FLAT,col,V(1,0,0),1);}}
+  /* the desk with the microtonal keyboard and a mixer, the monitors, a sofa, a rug */
+  kBox(&mb,-59.6,KF,-36.4,-56.6,KF+0.01,-31.9,TX_FLAT,kc(TX_FLAT,40,56,96),KM_WEAVE,0);
+  kBench(&mb,-59.4,-37.8,-58.5,-36.5,0.78);
+  kBox(&mb,-59.3,KF+0.78,-37.65,-58.6,KF+0.83,-36.65,TX_FLAT,K_BLK,0,0);
+  for(int r=0;r<5;r++)for(int k=0;k<12;k++){const double x=-59.25+r*0.13,z=-37.6+k*0.08+(r&1)*0.04;kCyl(&mb,x,z,KF+0.83,KF+0.845,0.03,0.03,6,TX_FLAT,(k*3+r*2)%17<5?K_BLK:K_CREAM,0,1);}
+  kBench(&mb,-59.4,-32.0,-58.5,-30.9,0.78);kBox(&mb,-59.3,KF+0.78,-31.9,-58.6,KF+0.84,-31.0,TX_FLAT,kc(TX_FLAT,70,70,74),0,0);
+  for(int k=0;k<2;k++){const double z=k?-30.6:-38.2;kCyl(&mb,-58.4,z,KF,KF+1.0,0.03,0.03,6,TX_FLAT,K_BLK,0,0);kBox(&mb,-58.55,KF+1.0,z-0.13,-58.25,KF+1.42,z+0.13,TX_FLAT,K_BLK,0,1);
+    kHCyl(&mb,0,-58.25,-58.24,z,KF+1.12,0.07,12,kc(TX_FLAT,90,90,96),0);kHCyl(&mb,0,-58.25,-58.24,z,KF+1.33,0.03,10,kc(TX_FLAT,120,120,126),0);}
+  kBox(&mb,-54.5,KF,-37.0,-53.6,KF+0.45,-33.0,TX_FLAT,kc(TX_FLAT,150,60,40),KM_WEAVE,1);kBox(&mb,-53.85,KF+0.45,-37.0,-53.6,KF+0.95,-33.0,TX_FLAT,kc(TX_FLAT,150,60,40),KM_WEAVE,0);
+  kAdd(&mb);mbInit(&mb,32);
+  /* TAPE ROOM: a reel-to-reel against the wall, a table with the drum machine, the little silver box and a scope */
+  kBox(&mb,-61.4,KF,-12.95,-60.4,KF+0.9,-11.85,TX_FLAT,kc(TX_FLAT,88,70,52),KM_PARQ,1);
+  kBox(&mb,-61.4,KF+0.9,-12.95,-61.1,KF+1.65,-11.85,TX_FLAT,kc(TX_FLAT,150,150,154),KM_PANEL,1);
+  kBox(&mb,-61.1,KF+0.98,-12.5,-61.06,KF+1.06,-12.3,TX_FLAT,K_STEEL,KM_STEEL,0);
+  kBench(&mb,-59.6,-3.7,-55.4,-2.8,0.8);
+  kBox(&mb,-59.4,KF+0.8,-3.6,-58.6,KF+0.86,-3.0,TX_FLAT,kc(TX_FLAT,210,206,198),0,0);
+  kBox(&mb,-58.3,KF+0.8,-3.5,-57.7,KF+0.84,-3.05,TX_FLAT,K_PANEL,KM_PANEL,0);
+  for(int k=0;k<13;k++)kBox(&mb,-58.27+k*0.042,KF+0.84,-3.42,-58.24+k*0.042,KF+0.846,-3.37,TX_FLAT,k%2?K_BLK:K_CREAM,0,0);
+  for(int k=0;k<6;k++)mbCyl(&mb,-58.2+k*0.09,-3.18,KF+0.84,KF+0.86,0.012,0.01,8,TX_FLAT,K_BLK,1);
+  kBox(&mb,-57.1,KF+0.8,-3.5,-56.5,KF+1.1,-3.0,TX_FLAT,kc(TX_FLAT,150,152,156),KM_PANEL,0);
+  kBox(&mb,-57.0,KF+0.88,-3.51,-56.75,KF+1.05,-3.5,TX_FLAT,kc(TX_FLAT,10,30,16),0,0);
+  kBox(&mb,-56.2,KF+0.8,-3.45,-55.6,KF+1.0,-3.05,TX_FLAT,K_BLK,0,0);
+  kAdd(&mb);
+}
+
+/* ---- the moving parts ---- */
+static struct{
+  double lathe,lr,lr0,lz,lph,millT,mill,mz,mdep,vise[2],viseW[2],gov,govW,diff,diffW,stir,warp;
+  int lrun,mrun,mpass,plStep,plPhase,plPair;double plT,plErr[3],antik;
+}KW={0};
+#define KPL_N 3
+static const double KPLZ[3]={-37.55,-37.0,-36.45},KPLX=57.25;
+static void kGalInit(void){
+  memset(&KW,0,sizeof KW);KW.lr=KW.lr0=0.0254;KW.lz=-20.07;KW.vise[0]=0.02;KW.vise[1]=0.08;KW.viseW[0]=0.02;KW.viseW[1]=0.08;KW.govW=0.6;KW.gov=0.6;
+  KW.plErr[0]=38;KW.plErr[1]=44;KW.plErr[2]=51;KW.plPhase=-1;KW.mdep=0;KW.mz=0;
+}
+static double kPlateSpots(int p){return clampd(1.5+(60-KW.plErr[p])*0.42,1.5,24);}
+static const char*kPlName="ABC";
+/* the generative acid in the studio (and on the turntable in the record room) */
+#define AC_BPM 132.0
+static struct{uint32_t seed;int deg[16],oct[16],gate[16],acc[16],sld[16];int side,rec;double vis,lastF;long bars;}KA={0};
+static int64_t acT0=-1;static long acStep=0;
+static const double KA17[7]={0,3,5,7,10,12,14};   /* degrees of 17 equal steps to the octave: neutral thirds and sixths */
+static void acidGen(uint32_t seed){
+  KA.seed=seed;uint32_t s=seed*2654435761u+12345u;
+  #define AR() ((s=s*1664525u+1013904223u),(s>>8)/16777216.0)
+  for(int i=0;i<16;i++){KA.gate[i]=AR()<0.72||i==0;KA.deg[i]=(int)(AR()*7);if(i%4==0&&AR()<0.6)KA.deg[i]=0;KA.oct[i]=AR()<0.25?1:AR()<0.12?-1:0;KA.acc[i]=AR()<0.3;KA.sld[i]=AR()<0.22;}
+  #undef AR
+}
+static double acidHz(int deg,int oct,double base){return base*pow(2.0,oct+KA17[deg%7]/17.0);}
+static void acidStep(long k,double g,double pan){
+  const int st=(int)(k%16);const long bar=k/16;const double sd=60.0/AC_BPM/4;
+  const double wow=1+0.012*KW.warp*sin(k*0.9)+0.003*sin(k*0.13);
+  /* drums: four on the floor, claps, ticking hats, drill rolls at the end of each eight bars */
+  if(st%4==0)sndTone(0,0.24,OSC_SINE,140,42,0.5*g,pan*0.3,0);
+  if(st==4||st==12)sndNoise(0,0.16,FT_BP,1500,0.9,0.22*g,pan,900);
+  if(st%2==0)sndNoise(0,0.025,FT_HP,8500,0.7,0.05*g,clampd(pan+0.25,-1,1),0);else if(st%4==3)sndNoise(0,0.1,FT_HP,7000,0.7,0.035*g,clampd(pan+0.3,-1,1),0);
+  if(bar%8==7&&st>=8){const int n=st>=12?4:2;for(int q=0;q<n;q++)sndNoise(q*sd/n,0.035,FT_BP,1600+st*140+q*220,1.4,0.13*g,clampd(pan-0.2+0.1*q,-1,1),0);}
+  /* the acid line */
+  const int i=st;if(KA.gate[i]){const double f=acidHz(KA.deg[i],KA.oct[i],55)*wow,f0=KA.sld[i]&&KA.lastF>0?KA.lastF:f;
+    const double sweep=0.5+0.5*sin(k*0.021+KA.seed*0.37),fc=(KA.acc[i]?2600:1300)*(0.35+sweep);
+    sndAcid(0,KA.sld[(i+1)%16]?sd*1.05:sd*0.62,(bar/4)%2?OSC_SQUARE:OSC_SAW,f0,f,fc,140,KA.acc[i]?17:12,(KA.acc[i]?0.12:0.085)*g,pan);KA.lastF=f;}
+  /* a melodic line above it, every other bar */
+  if(bar%2==1&&(st==0||st==3||st==6||st==10||st==13)){const int d=(KA.deg[(st*5)%16]+st/3)%7;const double f=acidHz(d,3,55)*wow;
+    sndTone(0,sd*2.6,OSC_SINE,f,f,0.035*g,clampd(pan+0.35,-1,1),0);sndTone(0,sd*2.6,OSC_SINE,f*1.003,f*1.003,0.02*g,clampd(pan-0.35,-1,1),0);}
+  /* slow chords every two bars */
+  if(st==0&&bar%2==0){const int r=KA.deg[(bar/2)%16]%7;for(int q=0;q<3;q++){const double f=acidHz((r+q*2)%7,2+((r+q*2)>=7),55)*wow;sndTone(0,sd*30,OSC_SINE,f,f,0.022*g,(q-1)*0.5,1);}}
+  if(st==15&&bar%4==3){acidGen(KA.seed+(uint32_t)(KA.side*7919+1));}  /* every four bars it mutates a little */
+}
+static void acidUpdate(double dt){
+  const double sd=60.0/AC_BPM/4;
+  /* the studio is the source; the record room has its own when a record is on */
+  const double ds=hyp2(PL.x-KRX,PL.z-KRZ),dr=hyp2(PL.x+57.5,PL.z+52);const int up=PL.y>GUF-0.8&&PL.x<-53.3&&PL.z<2.2;
+  double gs=clampd(1-(ds-5)/34,0,1),gr=KA.rec?clampd(1-(dr-5)/26,0,1):0;gs*=gs;gr*=gr;if(!up){gs*=0.22;gr*=0.22;}
+  const double g=fmax(gs,gr),pan=gs>=gr?panOf(KRX,KRZ):panOf(-57.5,-52);
+  if(!auLive()||muted||g<0.004){acT0=-1;KA.vis+=dt/sd;return;}
+  pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);
+  if(acT0<0){acT0=now+(int64_t)(0.12*SR);acStep=(long)KA.vis+1;acT0-=(int64_t)floor(acStep*sd*SR+0.5);}
+  #define ACAT(k) (acT0+(int64_t)floor((k)*sd*SR+0.5))
+  while(ACAT(acStep)<now)acStep++;
+  while(ACAT(acStep)<now+(int64_t)(0.2*SR)){sndAt=ACAT(acStep);acidStep(acStep,g*0.9,pan);sndAt=-1;acStep++;}
+  KA.vis=(double)(now-acT0)/SR/sd;
+  #undef ACAT
+}
+/* things you can work with F */
+typedef struct{double x,y,z,r;const char*prompt;}KItem;
+enum{KI_MAUD,KI_GAUGE,KI_DIFF,KI_ANTIK,KI_GOV,KI_PLATES,KI_LATHE,KI_VISE1,KI_VISE2,KI_MILL,KI_STIR,KI_TT,KI_RDJ,KI_TAPE,KI_BOX,KI_N};
+static const KItem KITEMS[KI_N]={
+  {60.3,GUF,-56,1.5,"*F* read about Maudslay's bench micrometer"},{60.3,GUF,-51,1.5,"*F* read about the gauge blocks"},
+  {54.5,GUF,-50.5,1.5,"*F* turn the Difference Engine's crank"},{54.65,GUF,-48,1.3,"*F* look at the Antikythera reconstruction"},
+  {57.5,GUF,-56,1.4,"*F* open the steam valve"},{57.5,GUF,-37,2.0,"*F* scrape and test the plates (three-plate method)"},
+  {59.0,GUF,-19.9,1.9,"*F* start the lathe"},{54.9,GUF,-24.5,0.9,"*F* work the vise"},{54.9,GUF,-21.0,0.9,"*F* work the vise"},
+  {58.0,GUF,-5.0,1.7,"*F* start the Bridgeport"},{54.9,GUF,-6.5,1.1,"*F* nudge the Stirling engine"},
+  {-57.5,GUF,-52,1.5,"*F* put a record on"},{-59.8,GUF,-34.25,1.9,"*F* watch Richard D James play"},
+  {-60.0,GUF,-12.4,1.5,"*F* warp the tape"},{-58.0,GUF,-4.0,1.6,"*F* new pattern on the little silver box"}};
+static int kItNear(void){
+  int bi=-1;double bd=1e9;
+  for(int i=0;i<KI_N;i++){const KItem*k=&KITEMS[i];if(fabs(PL.y-k->y)>1.4)continue;const double d=hyp2(PL.x-k->x,PL.z-k->z);if(d<k->r&&d<bd){bd=d;bi=i;}}
+  return bi;
+}
+static void kItPrompt(void){
+  const int i=kItNear();if(i<0)return;
+  const char*p=KITEMS[i].prompt;
+  if(i==KI_LATHE&&KW.lrun)p="*F* stop the lathe";else if(i==KI_MILL&&KW.mrun)p="*F* stop the Bridgeport";
+  else if(i==KI_PLATES&&KW.plPhase>=0)p="Rubbing, scraping, testing...";else if(i==KI_TT&&KA.rec)p="*F* turn the record over";
+  snprintf(chPrompt,sizeof chPrompt,"%s",p);
+}
+static void kSay(const char*s,double t){snprintf(chSay,sizeof chSay,"%s",s);chSayT=t;chSayI=-2;}
+static int kItUse(void){
+  const int i=kItNear();if(i<0)return 0;
+  static int rdjLine=0;char b[160];
+  switch(i){
+  case KI_MAUD:kSay("Henry Maudslay's bench micrometer, about 1805. His shop called it the Lord Chancellor: its screw settled every argument about size.",7);break;
+  case KI_GAUGE:kSay("Johansson gauge blocks. Wring two together and they cling: a set of 81 stacks into thousands of lengths, each true to a few millionths of an inch.",7);break;
+  case KI_DIFF:{KW.diffW+=1;static int n=0;n++;snprintf(b,sizeof b,"Clunk. The columns add their differences: n\xc2\xb2 + n + 41 = %d. Charles Babbage's fragment, 1832.",n*n+n+41);kSay(b,5);
+    sndNoise(0,0.08,FT_BP,900,3,0.12,0,0);sndNoise(0.25,0.06,FT_BP,1300,3,0.1,0,0);}break;
+  case KI_ANTIK:KW.antik=6;kSay("An Antikythera mechanism, being rebuilt from the surviving fragments: a hand crank, bronze gears, the Sun and Moon on the front dial. Watch it turn.",7);break;
+  case KI_GOV:KW.govW=KW.govW>1.5?0.6:2.4;kSay(KW.govW>1.5?"Full steam: the balls fly out and the governor closes the throttle. James Watt fitted these to his engines from 1788.":"The valve eases and the balls drop back in.",5);
+    sndNoise(0,0.6,FT_HP,3000,0.7,0.06,0,0);break;
+  case KI_PLATES:if(KW.plPhase<0){KW.plPhase=0;KW.plT=0;KW.plPair=KW.plStep%3;
+      snprintf(b,sizeof b,"Blue on plate %c, then rub %c face down on it...",kPlName[KW.plPair],kPlName[(KW.plPair+1)%3]);kSay(b,3);}break;
+  case KI_LATHE:KW.lrun=!KW.lrun;if(KW.lrun&&KW.lr<=0.0127+1e-6){KW.lr=KW.lr0=0.0254;KW.lz=-20.07;}
+    kSay(KW.lrun?"The lathe spins up: a 2 in steel bar, turned down 0.100 in a pass to 1.000 in.":"The lathe runs down.",4);sndTone(0,0.6,OSC_SAW,60,140,0.04,0.3,1);break;
+  case KI_VISE1:case KI_VISE2:{const int v=i==KI_VISE2;KW.viseW[v]=KW.viseW[v]>0.05?0.0:0.12;kSay(KW.viseW[v]>0.05?"You spin the handle. The jaw opens.":"You spin the handle. The jaw closes and bites.",2.5);
+    sndNoise(0,0.3,FT_BP,2400,2,0.05,0,0);}break;
+  case KI_MILL:KW.mrun=!KW.mrun;kSay(KW.mrun?"The Bridgeport hums: a 1/2 in end mill cuts a slot in an aluminium block, 2 mm deeper each pass.":"The spindle winds down.",4);sndTone(0,0.6,OSC_SAW,80,180,0.04,0.3,1);break;
+  case KI_STIR:KW.stir=fmin(3,KW.stir+1.2);kSay("A Stirling engine, half built: no exhaust and no valves, only a candle's warmth on the hot end, and it turns.",5);break;
+  case KI_TT:KA.rec=1;KA.side^=1;acidGen(KA.seed*31+7+KA.side);kSay(KA.side?"Side B. Melodic microtuned acid, pressed in Cornwall.":"Side A. Melodic microtuned acid, pressed in Cornwall.",4);
+    sndNoise(0,0.4,FT_LP,900,0.7,0.06,0,0);break;
+  case KI_RDJ:{static const char*L[6]={
+      "Richard D James is tuning an oscillator to seventeen notes per octave. He doesn't look up.",
+      "He pulls a patch cable and the acid line folds back on itself.",
+      "He nudges a clock divider and the hi-hats tumble into a drill roll.",
+      "He sends the bassline a few cents flat on purpose, and nods.",
+      "He hands you a cable. You plug it in somewhere. It sounds better.",
+      "He turns the filter up until the room squelches, then lets it settle."};
+    kSay(L[rdjLine++%6],5);acidGen(KA.seed*1103515245u+(uint32_t)rdjLine);}break;
+  case KI_TAPE:KW.warp=1;kSay("The tape warps: wow and flutter bend every note on the way past the heads.",4);break;
+  case KI_BOX:acidGen(KA.seed+0x9e3779b9u);kSay("A new 16-step pattern on the little silver box: slides, accents, a lot of resonance.",4);break;
+  }
+  return 1;
+}
+static void kGalUpdate(double dt){
+  /* lathe: passes from the free end toward the chuck, 0.050 in off the diameter each time */
+  if(KW.lrun){KW.lph+=dt*28;KW.lz+=dt*0.12;
+    if(KW.lz>-19.56){KW.lr0=KW.lr;KW.lz=-20.07;if(KW.lr<=0.0127+1e-6){KW.lrun=0;kSay("Finished: 1.000 in diameter. Take out your rule (G) and check it.",6);}else KW.lr=fmax(0.0127,KW.lr-0.00127);}}
+  else if(KW.lph>0)KW.lph+=dt*2;
+  /* mill: the table feeds the block under the cutter, then returns; the slot gets deeper */
+  if(KW.mrun){KW.millT+=dt;const double ph=fmod(KW.millT,9.0);KW.mz=ph<6?-0.12+0.24*ph/6:0.12-0.24*(ph-6)/3;
+    if(ph<dt){KW.mpass++;KW.mdep=fmin(0.03,KW.mdep+0.002);if(KW.mdep>=0.03-1e-6){KW.mrun=0;KW.millT=0;KW.mz=0;kSay("The slot is cut, 30 mm deep. The block is yours to measure.",5);}}}
+  for(int v=0;v<2;v++)KW.vise[v]+=(KW.viseW[v]-KW.vise[v])*fmin(1,dt*2.5);
+  KW.gov+=(KW.govW-KW.gov)*fmin(1,dt*0.8);KW.diff+=(KW.diffW-KW.diff)*fmin(1,dt*3);KW.stir=fmax(0.8,KW.stir-dt*0.15);KW.warp=fmax(0,KW.warp-dt*0.15);KW.antik=fmax(0,KW.antik-dt);
+  /* the three plates */
+  if(KW.plPhase>=0){KW.plT+=dt;
+    if(KW.plPhase==0&&KW.plT>2.4){KW.plPhase=1;KW.plT=0;kSay("The high spots show blue. Scrape them down.",2.5);}
+    else if(KW.plPhase==1&&KW.plT>2.2){KW.plPhase=2;KW.plT=0;
+      for(int q=0;q<2;q++){const int p=(KW.plPair+q)%3;KW.plErr[p]=KW.plErr[p]*0.7+0.5;}}
+    else if(KW.plPhase==2&&KW.plT>2.6){KW.plPhase=-1;KW.plStep++;char b[160];
+      const double mx=fmax(KW.plErr[0],fmax(KW.plErr[1],KW.plErr[2]));
+      if(mx<3)snprintf(b,sizeof b,"Tested on the granite: A %.1f, B %.1f, C %.1f \xc2\xb5m. Three plates that all fit each other must all be flat.",KW.plErr[0],KW.plErr[1],KW.plErr[2]);
+      else snprintf(b,sizeof b,"Tested on the granite: A %.0f, B %.0f, C %.0f \xc2\xb5m out of flat \xc2\xb7 %.0f spots per square inch. Again.",KW.plErr[0],KW.plErr[1],KW.plErr[2],kPlateSpots(KW.plPair));
+      kSay(b,7);sndTone(0,0.15,OSC_SINE,1200,1200,0.03,0,0);}
+    if(KW.plPhase==1&&fmod(KW.plT,0.35)<dt)sndNoise(0,0.07,FT_BP,3200,3,0.04,0,0);}
+  if(KW.lrun&&fmod(chT,0.5)<dt&&hyp2(PL.x-59.5,PL.z+22)<12)sndNoise(0,0.5,FT_BP,2600,2,0.02,0,0);
+  if(KW.mrun&&fmod(chT,0.4)<dt&&hyp2(PL.x-58.8,PL.z+5)<12)sndNoise(0,0.4,FT_BP,4200,3,0.02,0,0);
+  acidUpdate(dt);
+}
+static void kDrawGalleries(double t){
+  static const double STL[3]={0.72,0.74,0.78},IRN[3]={0.3,0.31,0.33},BRS[3]={0.8,0.62,0.3},PNT[3]={0.44,0.49,0.46},BLU[3]={0.12,0.22,0.6},BLK[3]={0.1,0.1,0.11},
+    ALU[3]={0.82,0.83,0.85},SKIN[3]={0.86,0.68,0.56},HOOD[3]={0.16,0.16,0.19},TROU[3]={0.12,0.13,0.17},HAIR[3]={0.33,0.22,0.14},CU[3]={0.85,0.5,0.3},VNL[3]={0.06,0.06,0.07};
+  const int east=CX>30&&hyp2(CX-57.5,CZ+28)<60,west=CX<-30&&hyp2(CX+57.5,CZ+28)<60;
+  if(east){
+    setWire(220,220,230);
+    /* the micrometer's wheel, the governor, the difference engine's crank, the Antikythera gears */
+    if(hyp2(CX-60,CZ+54)<14){
+      RT_MID=KM_GILT;kGearD(60.3,KF+1.06,-55.32,2,0.12,0.02,t*0.05,BRS);
+      const double w=t*KW.gov*7,sp=0.25+0.55*clampd((KW.gov-0.6)/1.8,0,1);
+      kGearD(57.32,KF+0.72,-55.9,0,0.1,0.02,w,IRN);
+      for(int s=0;s<2;s++){const double a=w+s*M_PI,bx=57.7+sin(a)*0.12*sin(sp*1.2),bz=-55.9+cos(a)*0.12*sin(sp*1.2),by=KF+0.95-0.12*cos(sp*1.2);
+        kCylP(57.7,KF+0.95,-55.9,bx,by,bz,0.004,0,BRS,0);drawMeshO(&M_ICO,mC(2,mT(bx,by,bz),mS(0.025,0.025,0.025)),DO(.texp1=TX_FLAT+1,.tint=BRS));}
+      kCylP(54.5,KF+1.59,-50.5,54.5,KF+1.7,-50.5,0.01,0,STL,0);{const double a=KW.diff*TAU;kCylP(54.5,KF+1.7,-50.5,54.5+sin(a)*0.15,KF+1.7,-50.5+cos(a)*0.15,0.008,0,STL,0);}
+      const double av=t*(KW.antik>0?1.2:0.15);
+      kGearD(54.65,KF+0.98,-47.9,2,0.075,0.004,av,BRS);kGearD(54.57,KF+0.96,-47.93,2,0.045,0.004,-av*0.075/0.045,BRS);kGearD(54.75,KF+0.93,-47.93,2,0.035,0.004,-av*2.1,BRS);
+      kGearD(54.58,KF+1.0,-47.96,2,0.028,0.004,av*2.7,BRS);kGearD(54.05,KF+0.86,-48.2,1,0.05,0.004,0.3,BRS);RT_MID=0;}
+    /* the three plates on the granite, the height gauge, a rule lying there */
+    if(hyp2(CX-57.5,CZ+37)<16){
+      const int ph=KW.plPhase;const int pa=KW.plPair,pb=(pa+1)%3;
+      for(int p=0;p<3;p++){double px=KPLX,pz=KPLZ[p],py=KF+0.9;
+        if(ph==0&&p==pb){const double a=KW.plT*5;px=KPLX+0.03*sin(a);pz=KPLZ[pa]+0.05*cos(a*0.7);py=KF+0.96;}
+        RT_MID=KM_IRON;kBoxD(px-0.15,py,pz-0.225,px+0.15,py+0.06,pz+0.225,IRN);RT_MID=0;
+        kBoxD(px-0.17,py+0.02,pz-0.03,px-0.15,py+0.035,pz+0.03,IRN);kBoxD(px+0.15,py+0.02,pz-0.03,px+0.17,py+0.035,pz+0.03,IRN);
+        if(ph==0&&p==pb)continue;
+        /* the transfer: blue where the plate bears, more and finer as it comes flat */
+        if(hyp2(px-CX,pz-CZ)<5&&(p==pa||p==pb||KW.plStep>0)){const double bear=clampd(1-KW.plErr[p]/60,0.08,0.92),cs=0.3/fmax(4,sqrt(kPlateSpots(p)*1.6)*3.2);
+          const double sh=ph==1&&(p==pa||p==pb)?1-0.5*clampd(KW.plT/2.2,0,1):1;cMat(TX_FLAT,40,70,170,1,0,1);
+          for(double u=-0.14;u<0.14;u+=cs)for(double v=-0.215;v<0.215;v+=cs){const int iu=(int)floor(u/cs*3+KW.plErr[p]),iv=(int)floor(v/cs*3+p*31);
+            if(hash2(iu,iv,2301+p)<=bear*sh){const double r=cs*0.32,ox=px+u+cs*0.5,oz=pz+v+cs*0.5,y=py+0.0605;
+              ctri(ox-r,y,oz-r,ox+r,y,oz-r,ox+r,y,oz+r,0);ctri(ox-r,y,oz-r,ox+r,y,oz+r,ox-r,y,oz+r,0);}}}}
+      if(ph==1){const int p=(int)(KW.plT/1.1)?pb:pa;const double a=fmod(KW.plT,1.1)/1.1,sx=KPLX-0.12+0.24*a,sz=KPLZ[p]+0.1*sin(KW.plT*17);
+        kCylP(sx-0.25,KF+1.2,sz,sx,KF+0.965,sz,0.008,0,STL,0);}
+      /* height gauge: base, column, arm, dial */
+      const double gz=ph==2?-37.75+1.5*clampd(KW.plT/2.4,0,1):-36.3,gx=57.75,dial=ph==2?sin(KW.plT*9)*KW.plErr[(int)clampd((gz+37.8)/0.55,0,2)]*0.02:0;
+      kBoxD(gx-0.06,KF+0.9,gz-0.08,gx+0.06,KF+0.93,gz+0.08,STL);kCylP(gx,KF+0.93,gz,gx,KF+1.25,gz,0.012,0,STL,0);
+      kBoxD(gx-0.5,KF+1.03,gz-0.012,gx,KF+1.05,gz+0.012,STL);kCylP(gx-0.5,KF+1.04,gz-0.02,gx-0.5,KF+1.04,gz+0.02,0.03,0,ALU,0);
+      kCylP(gx-0.5,KF+1.04,gz+0.021,gx-0.5+sin(dial)*0.025,KF+1.04+cos(dial)*0.025,gz+0.021,0.0015,0,BLK,1);
+      kCylP(gx-0.5,KF+1.01,gz,gx-0.5,KF+0.97,gz,0.003,0,STL,0);
+      {const double o[3]={57.45,KF+0.9,-36.2},u[3]={1,0,0},n[3]={0,1,0};ruleBuild();ruleDraw(ruleFrame(o,u,n),hyp3(57.48-CX,KF+0.9-CY,-36.25-CZ),0);}}
+    /* lathe: chuck and jaws, the bar (turned and not yet turned), the carriage and the tool, chips */
+    if(hyp2(CX-60,CZ+22)<16){
+      const double a=KW.lph,cz=-19.4,ez=-20.08,tz=KW.lrun?KW.lz:ez-0.06;
+      kCylP(KLX,KLY,cz,KLX,KLY,cz-0.08,0.09,a,STL,0);
+      for(int j=0;j<3;j++){const double ja=a+j*TAU/3,r=KW.lr0+0.02;kCylP(KLX+sin(ja)*r,KLY+cos(ja)*r,cz-0.08,KLX+sin(ja)*r,KLY+cos(ja)*r,cz-0.11,0.014,ja,STL,0);}
+      RT_MID=KM_STEEL;
+      if(KW.lrun&&tz>ez){kCylP(KLX,KLY,cz-0.08,KLX,KLY,tz,KW.lr0,a,STL,0);kCylP(KLX,KLY,tz,KLX,KLY,ez,KW.lr,a,STL,0);}
+      else kCylP(KLX,KLY,cz-0.08,KLX,KLY,ez,KW.lr0,a,STL,0);
+      RT_MID=0;
+      const double cr=KW.lrun?KW.lr:KW.lr0+0.01;
+      kBoxD(59.65,KF+1.0,tz-0.16,60.35,KF+1.08,tz+0.16,PNT);kBoxD(59.55,KF+0.82,tz-0.2,59.65,KF+1.06,tz+0.2,PNT);
+      kBoxD(59.7,KF+1.08,tz-0.08,59.95-cr,KF+1.15,tz+0.08,PNT);kBoxD(59.86-cr,KF+1.15,tz-0.04,59.94-cr,KF+1.24,tz+0.04,BLK);
+      kBoxD(59.92-cr,KLY-0.006,tz-0.006,KLX-cr+0.001,KLY+0.006,tz+0.006,STL);
+      kCylP(59.55,KF+0.95,tz+0.1,59.5,KF+0.95,tz+0.1,0.06,a*0.1,STL,0);
+      if(KW.lrun){cMat(TX_FLAT,120,90,70,1,0,1);for(int c=0;c<10;c++){const double ph=fmod(t*2.3+c*0.37,1.0),x=KLX-cr-0.02-ph*0.06,y=KLY-ph*0.35-0.02*sin(c+t*9),z=tz+0.02*sin(c*2.1+t*7);kDot(x,y,z,0.006);}}
+      /* the vises: moving jaw, screw and handle */
+      for(int v=0;v<2;v++){const double z=v?-21.0:-24.5,o=KW.vise[v],jx=54.13+o;
+        kBoxD(jx,KF+0.92,z-0.1,jx+0.1,KF+1.06,z+0.1,BLU);kBoxD(jx,KF+0.98,z-0.1,jx+0.01,KF+1.06,z+0.1,STL);
+        kCylP(54.1,KF+0.96,z,jx+0.25,KF+0.96,z,0.01,0,STL,0);const double ha=o*40;kCylP(jx+0.24,KF+0.96-sin(ha)*0.13,z-cos(ha)*0.13,jx+0.24,KF+0.96+sin(ha)*0.13,z+cos(ha)*0.13,0.006,0,STL,0);}}
+    /* the Bridgeport: table, vise, the block and its slot, the spindle, chips */
+    if(hyp2(CX-58.8,CZ+5)<16){
+      const double tz=KMZ+KW.mz,ty=KF+1.04;
+      kBoxD(58.75,ty,tz-0.535,58.98,ty+0.07,tz+0.535,PNT);
+      for(int k=0;k<3;k++)kBoxD(58.79+k*0.07,ty+0.07,tz-0.535,58.80+k*0.07,ty+0.071,tz+0.535,BLK);
+      for(int s=-1;s<=1;s+=2){kCylP(58.865,ty+0.035,tz+s*0.535,58.865,ty+0.035,tz+s*0.62,0.008,0,STL,0);kCylP(58.865,ty+0.035,tz+s*0.62,58.865,ty+0.035,tz+s*0.64,0.06,KW.mz*30,STL,0);}
+      kBoxD(58.77,ty+0.07,tz-0.12,58.96,ty+0.12,tz+0.12,BLU);kBoxD(58.77,ty+0.12,tz-0.12,58.96,ty+0.17,tz-0.09,BLU);kBoxD(58.77,ty+0.12,tz+0.09,58.96,ty+0.17,tz+0.12,BLU);
+      const double bt=ty+0.17,bz0=tz-0.075,bz1=tz+0.075,wv=0.00635,top=bt+0.03,d1=KW.mdep,d0=fmax(0,KW.mdep-0.002),cutz=KW.mrun?fmin(bz1,fmax(bz0,KMZ+0.0)):bz1;
+      RT_MID=KM_STEEL;kBoxD(KMX-0.04,ty+0.12,bz0,KMX-wv,top,bz1,ALU);kBoxD(KMX+wv,ty+0.12,bz0,KMX+0.04,top,bz1,ALU);
+      (void)cutz;{const double cz=KMZ;const int feed=KW.mrun&&fmod(KW.millT,9.0)<6;
+        if(feed&&cz>bz0&&cz<bz1){kBoxD(KMX-wv,ty+0.12,bz0,KMX+wv,top-d0,cz,ALU);kBoxD(KMX-wv,ty+0.12,cz,KMX+wv,top-d1,bz1,ALU);}
+        else kBoxD(KMX-wv,ty+0.12,bz0,KMX+wv,top-(feed&&cz>=bz1?d0:d1),bz1,ALU);}
+      RT_MID=0;
+      const double sa=KW.mrun?t*40:0,bot=top-KW.mdep+(KW.mrun?0:0.02);
+      kCylP(KMX,KF+1.33,KMZ,KMX,bot,KMZ,wv,sa,STL,0);kBoxD(KMX-0.001,bot,KMZ-wv,KMX+0.001,KF+1.3,KMZ+wv,BLK);
+      if(KW.mrun&&KW.mz>-0.075&&KW.mz<0.075){cMat(TX_FLAT,200,204,210,1,0,1);for(int c=0;c<8;c++){const double a=t*13+c*0.8,r=0.02+0.04*fmod(t*3+c*0.31,1.0);kDot(KMX+sin(a)*r,top+0.01+0.02*fmod(c*0.7+t*5,1.0),KMZ+cos(a)*r,0.004);}}
+      /* the Stirling engine's flywheel and its candle */
+      const double sa2=t*KW.stir*3;kGearD(54.02,KF+1.0,-6.55,2,0.07,0.006,sa2,BRS);kCylP(54.02,KF+1.0,-6.55,54.02+0.03*sin(sa2),KF+1.0+0.03*cos(sa2),-6.4,0.003,0,STL,0);
+      kCylP(54.02,KF+0.86,-6.9,54.02,KF+0.92,-6.9,0.012,0,SKIN,0);static const double FL[3]={1,0.75,0.3};drawMeshO(&M_ICO,mC(2,mT(54.02,KF+0.935,-6.9),mS(0.006,0.014,0.006)),DO(.lit=1,.tint=FL));}
+  }
+  if(west){
+    setWire(200,200,255);
+    /* the turntable, spinning when a record is on */
+    if(hyp2(CX+57.5,CZ+52)<14){const double a=KA.rec?t*3.49:0;kCylP(-57.5,KF+0.8,-52.05,-57.5,KF+0.812,-52.05,0.15,a,BLK,0);kCylP(-57.5,KF+0.812,-52.05,-57.5,KF+0.815,-52.05,0.145,a,VNL,0);
+      kCylP(-57.5,KF+0.815,-52.05,-57.5,KF+0.817,-52.05,0.045,a,KA.side?CU:BRS,0);kCylP(-57.5+0.03*sin(a),KF+0.818,-52.05+0.03*cos(a),-57.5+0.03*sin(a),KF+0.819,-52.05+0.03*cos(a),0.006,0,BLK,0);
+      const double ta=KA.rec?0.45:0.1;kCylP(-57.32,KF+0.83,-51.9,-57.32-sin(ta)*0.2,KF+0.83,-51.9-cos(ta)*0.2,0.004,0,STL,0);}
+    /* the modular's lights on the beat, and Richard */
+    if(hyp2(CX-KRX,CZ-KRZ)<22){const double v=KA.vis;const long st=(long)floor(v);const double fr=v-floor(v);
+      for(int i=0;i<nKLed;i++){const double*l=kLed[i];const int k=(int)l[3];const int on=k==0?(st+i)%4==0:k==1?KA.gate[(st+i)%16]:k==2?(int)(hash2((int)st,i,2401)*3)==0:((st/4+i)&1);
+        if(!on&&fr>0.5)continue;
+        const double b=on?1-fr*0.7:0.25;static const double LC[4][3]={{255,60,40},{80,255,90},{255,190,40},{80,160,255}};
+        cMat(TX_FLAT,LC[k][0]*b,LC[k][1]*b,LC[k][2]*b,1,0,1);RT_SELF=1;kDot(l[0],l[1],l[2],0.009);RT_SELF=0;}
+      /* Richard D James at the modular: low-poly, swaying on the beat, reaching for the knobs */
+      const double beat=v/4,bp=beat-floor(beat),sway=0.05*sin(beat*M_PI),nod=0.12*pow(sin(bp*M_PI),2),reach=1.15+0.28*sin(t*1.3)+0.1*sin(t*3.1),reach2=0.5+0.35*sin(t*0.9+1);
+      const M34 R=mC(2,mT(KRX,KF,KRZ),mRY(-M_PI/2));
+      for(int s=-1;s<=1;s+=2){part3(R,s*0.1,0.45,0,0.14,0.9,0.16,TX_FLAT,TROU);part3(R,s*0.1,0.04,0.05,0.12,0.08,0.28,TX_FLAT,BLK);}
+      const M34 B=mMul(R,mC(2,mT(0,0.9,0),mRZ(sway)));part3(B,0,0.32,0,0.44,0.66,0.26,TX_FLAT,HOOD);
+      for(int s=-1;s<=1;s+=2){const M34 A=mMul(B,mC(2,mT(s*0.27,0.58,0),mRX(-(s>0?reach:reach2))));part3(A,0,-0.28,0,0.12,0.56,0.13,TX_FLAT,HOOD);part3(A,0,-0.6,0,0.09,0.1,0.1,TX_FLAT,SKIN);}
+      const M34 Hd=mMul(B,mC(2,mT(0,0.7,0),mRX(nod)));part3(Hd,0,0.13,0,0.22,0.26,0.24,TX_FLAT,SKIN);part3(Hd,0,0.27,-0.02,0.24,0.06,0.25,TX_FLAT,HAIR);
+      part3(Hd,0,0.18,-0.12,0.23,0.14,0.04,TX_FLAT,HAIR);part3(Hd,0,0.04,0.115,0.16,0.07,0.02,TX_FLAT,HAIR);}
+    /* the tape room: reels, the drum machine's running light, the scope */
+    if(hyp2(CX+58,CZ+7)<16){const double rs=t*(2.2+KW.warp*1.5*sin(t*4));
+      for(int k=0;k<2;k++){const double z=k?-12.15:-12.65;kCylP(-61.1,KF+1.38,z,-61.08,KF+1.38,z,0.13,rs*(k?1.3:1),ALU,0);kCylP(-61.08,KF+1.38,z,-61.07,KF+1.38,z,0.08,0,CU,0);
+        for(int sp=0;sp<3;sp++){const double a=rs*(k?1.3:1)+sp*TAU/3;kBoxD(-61.075,KF+1.38+cos(a)*0.06-0.006,z+sin(a)*0.06-0.006,-61.06,KF+1.38+cos(a)*0.06+0.006,z+sin(a)*0.06+0.006,BLK);}}
+      const int st=(int)((long)floor(KA.vis)%16);for(int k=0;k<16;k++){static const double LO[3]={0.3,0.3,0.32},HI[3]={1,0.35,0.2},AC_[3]={1,0.75,0.3};
+        const double x=-59.37+k*0.047;if(k==st)drawMeshO(&M_UNIT,mC(2,mT(x+0.012,KF+0.866,-3.15),mS(0.025,0.012,0.04)),DO(.lit=1,.tint=HI));
+        else drawMeshO(&M_UNIT,mC(2,mT(x+0.012,KF+0.864,-3.15),mS(0.025,0.008,0.04)),DO(.tint=KA.gate[k]?AC_:LO));}
+      cMat(TX_FLAT,80,255,120,1,2,1);RT_SELF=1;const double ph=KA.vis;
+      for(int i=0;i<30;i++){const double u0=i/30.0,u1=(i+1)/30.0;
+        #define SCW(u) (0.5*(fmod((u)*3+ph,1.0)*2-1)*exp(-fmod((u)*3+ph,1.0)*1.5)+0.15*sin(((u)+ph)*37))
+        const double x0=-57.0+u0*0.25,x1=-57.0+u1*0.25,y0=KF+0.965+SCW(u0)*0.06,y1=KF+0.965+SCW(u1)*0.06,z=-3.515;
+        #undef SCW
+        ctri(x0,y0-0.002,z,x1,y1-0.002,z,x1,y1+0.002,z,0);ctri(x0,y0-0.002,z,x1,y1+0.002,z,x0,y0+0.002,z,0);}
+      RT_SELF=0;}
+  }
+}
 static void kWhereAt(double x,double y,double z,char*o,size_t n){
   const int inKeep=(fabs(x)<KB+0.8&&fabs(z)<KB+0.8)||hyp2(fabs(x)-KB,fabs(z)-KB)<KTR;
   if(inKeep&&y<-0.5){snprintf(o,n,"THE MOAT");return;}
@@ -5229,6 +5930,11 @@ static void kWhereAt(double x,double y,double z,char*o,size_t n){
     if(hyp2(x+62,z-13)<9){snprintf(o,n,"THE CHAPEL");return;}
     if(hyp2(x-62,z-13)<9){snprintf(o,n,"THE KING'S CABINET");return;}
     if(z>5.5){snprintf(o,n,x>0?"FRANCIS I WING":"WEST WING");return;}
+    if(fabs(x)>53.3&&z<2.2&&y>GUF-0.6){const char*r;  /* the side galleries' upper floors */
+      if(x>0)r=z<-46?"THE MUSEUM OF MARVELS":z<-28?"THE METROLOGY ROOM":z<-12?"THE LATHE ROOM":"THE MILL ROOM";
+      else r=z<-44?"THE RECORD ROOM":z<-16?"THE MODULAR STUDIO":"THE TAPE ROOM";
+      snprintf(o,n,"%s \xc2\xb7 %s",x>0?"EAST GALLERY":"WEST GALLERY",r);return;}
+    if(fabs(x)>53.3&&z<-59.6&&y>0.4){snprintf(o,n,"THE GALLERY STAIRS");return;}
     if(fabs(x)>52.5||z<-61.5){snprintf(o,n,fabs(x)<6.5&&z<-59?"PORTE ROYALE":"THE GALLERIES");return;}
     snprintf(o,n,x>23&&x<37&&z>-53&&z<-39?"COURTYARD \xc2\xb7 THE CHESS GAME":"THE COURTYARD");return;}
   if(kMoat(x,z)){snprintf(o,n,y>-0.4?"BRIDGE OVER THE MOAT":"THE MOAT");return;}
@@ -5257,7 +5963,7 @@ static void sgSetup(void){
 static void chBuild(void){
   if(chBuilt)return;chBuilt=1;kCols();
   kHelices();for(int f=0;f<3;f++)kKeepFloor(f);kKeepRoof();kOuter();kGround();kGrounds();
-  chDynInit();
+  chDynInit();kGalInit();acidGen(20261216u);
 }
 static void chBuildBVH(void){bvClear(&bvK);rtStaticList(&bvK,KSTv,nKST);bvBuild(&bvK);}
 static void sndGate(void){for(int i=0;i<5;i++)sndTone(i*0.07,0.5,OSC_SINE,440*pow(1.335,i),440*pow(1.335,i)*1.01,0.045,0,1);sndNoise(0,0.8,FT_BP,1800,0.7,0.05,0,0);}
@@ -5299,7 +6005,8 @@ static void chUse(void){
   if(hyp2(PL.x,PL.z-62)<7){score+=5;snprintf(chSay,sizeof chSay,"You toss a coin into the fountain. It falls upward. +5");chSayT=3;chSayI=-2;sndTone(0,0.4,OSC_SINE,1800,2400,0.04,0,0);return;}
   for(int k=0;k<6;k++)if(hyp2(PL.x-kBunny[k][0],PL.z-kBunny[k][1])<3){kBunny[k][2]=0;snprintf(chSay,sizeof chSay,"The topiary rabbit hops. Leaves everywhere.");chSayT=2.5;chSayI=-2;return;}
   if(hyp2(PL.x,PL.z-KGZ)<5){snprintf(chSay,sizeof chSay,"Walk through the ring to go back to the dacha.");chSayT=3;chSayI=-2;return;}
-  for(int i=0;i<10;i++){const KSal*q=&KSALS[i];if(fabs(q->nx*(PL.x-q->px)+q->nz*(PL.z-q->pz))<3&&hyp2(PL.x-q->px,PL.z-q->pz)<q->range+3){
+  if(kItUse())return;
+  for(int i=0;i<10;i++){const KSal*q=&KSALS[i];if(PL.y<GUF-1&&fabs(q->nx*(PL.x-q->px)+q->nz*(PL.z-q->pz))<3&&hyp2(PL.x-q->px,PL.z-q->pz)<q->range+3){
     snprintf(chSay,sizeof chSay,"\"Nutrisco et extinguo.\" The salamander winks.");chSayT=3;chSayI=-2;sndNoise(0,0.4,FT_LP,600,0.7,0.1,0,0);return;}}
 }
 static void chUpdate(double dt){
@@ -5331,6 +6038,7 @@ static void chUpdate(double dt){
   kWhereAt(PL.x,PL.y,PL.z,chWhere,sizeof chWhere);
   {uint32_t h=2166136261u;for(const char*p=chWhere;*p;p++)h=(h^(uint8_t)*p)*16777619u;int seen=0;for(int i=0;i<kSeenN;i++)if(kSeen[i]==h)seen=1;
     if(!seen&&kSeenN<64){kSeen[kSeenN++]=h;if(kSeenN>1){score+=25;char b[120];snprintf(b,sizeof b,"%s \xc2\xb7 +25",chWhere);toast(b,0xffffd78a,2.2);}chSeen=kSeenN;}}
+  kGalUpdate(dt);
   /* the prompt */
   chPrompt[0]=0;
   {int near=0;for(int i=0;i<nKarm;i++)if(fabs(karm[i].y-PL.y)<2&&hyp2(karm[i].x-PL.x,karm[i].z-PL.z)<2.8)near=1;
@@ -5338,7 +6046,8 @@ static void chUpdate(double dt){
     else if(fabs(PL.y-KFY[1])<2&&hyp2(PL.x-9.6,PL.z)<5.5)snprintf(chPrompt,sizeof chPrompt,"*F* catch a flying book");
     else if(fabs(PL.y-KFY[2])<2&&hyp2(PL.x-9.6,PL.z)<5)snprintf(chPrompt,sizeof chPrompt,"*F* touch the armillary");
     else if(hyp2(PL.x,PL.z-62)<7)snprintf(chPrompt,sizeof chPrompt,"*F* toss a coin");
-    else if(hyp2(PL.x,PL.z-KGZ)<5)snprintf(chPrompt,sizeof chPrompt,"Walk through the ring to go home");}
+    else if(hyp2(PL.x,PL.z-KGZ)<5)snprintf(chPrompt,sizeof chPrompt,"Walk through the ring to go home");
+    else kItPrompt();}
   /* sounds: birds outside, a chime now and then */
   birdT-=dt;if(birdT<=0){birdT=rnd(1.2,4);if(PL.y<1||PL.y>20){if(!(fabs(PL.x)<KB&&fabs(PL.z)<KB&&PL.y<20))sndChirp(rnd(-1,1));}}
   PL.hp=mind(100,PL.hp+dt*2);
@@ -5385,6 +6094,7 @@ static void chRender(void){
   setWire(160,200,255);if(kStagFade>0.03)kDrawStag(t);
   setWire(255,150,80);kDrawKoi(t);
   setWire(90,200,90);if(hyp2(-CX,62-CZ)<120)kDrawBunnies(t);
+  kDrawGalleries(t);
   if(thirdPerson){setWire(255,120,60);drawSoldier();}
   /* water: the moat, the Cosson, the fountain */
   kWaterRect(-84,15,84,40,4.2,0.8);kWaterRect(-84,-92,84,-70,4.2,0.8);kWaterRect(-84,-70,-62,15,4.4,0.8);kWaterRect(62,-70,84,15,4.4,0.8);
@@ -5392,6 +6102,7 @@ static void chRender(void){
   {const double cx=0,cz=62;for(int i=0;i<16;i++){const double a0=i*TAU/16,a1=(i+1)*TAU/16;kWaterTri(cx,0.25,cz,cx+sin(a0)*4.6,0.25,cz+cos(a0)*4.6,cx+sin(a1)*4.6,0.25,cz+cos(a1)*4.6,0.5);}}
   if(hyp2(-CX,62-CZ)<120)kDrawFountain(t);
   if(hyp2(-CX,KGZ-CZ)<90){kDrawWisps(t);kGateSwirl(0,0,KGZ,0,t);}
+  ruleAim();ruleDrawWorld();if(!thirdPerson&&PL.alive&&ruleOut)drawRuleVM();
   if(MODE==RTM)rtResolve();
   if(LUSHY)drawFlare();
 }
@@ -6101,6 +6812,13 @@ static void trBuild(void){
 static int tgPlot=-1,tgBuilt=0;static double tgX,tgZ,tgY,tgYaw,trGateCD=0,trPrevD=0,trPrevDH=0,trFlash=0;
 static int trPanel=-1,trSel=0,trSeenN=0,trGifts=0;static uint32_t trSeen[64];
 static char trWhere[96],trPrompt[140],trSayS[200];static double trSayT=0;static int trSayI=-1;
+/* the rule in hand: the trigger and F lay it out and read it; F still works things that offer it */
+static int ruleWeapon(void){
+  if(!ruleOut||!PL.alive)return 0;
+  static int rh=0;const int mw=fireReq||mouseHeld,fw=K[KC_F],w=mw||fw;fireReq=0;
+  if(w&&!rh){if(fw&&!mw&&msState==0&&inCh&&(chWorld?trPrompt[0]:chPrompt[0]))chUse();else ruleClick();}
+  rh=w;return 1;
+}
 typedef struct{int on,type,id,dir;double t;}TRideS;static TRideS trRide;
 static void msGains(const double*w){
   if(auLive())pthread_mutex_lock(&AU.mu);for(int a=0;a<nMS;a++)MS[a].gainT=w?w[a]:0;if(auLive())pthread_mutex_unlock(&AU.mu);}
@@ -6424,6 +7142,7 @@ static void trRender(void){
   if(hyp2(-CX,TGZ-CZ)<90){kGateSwirl(0,0,TGZ,0,trT);
     for(int i=0;i<14;i++){const double a=trT*0.3+i*0.45,x=sin(a+i)*(3+i*0.4),z=TGZ+cos(a*1.3)*(2.5+i*0.3)+(i&1?3:-3),y=0.8+1.4*(0.5+0.5*sin(trT*1.1+i*2.3)),f=0.6+0.4*sin(trT*5+i);
       cMat(TX_FLAT,120*f,255*f,150*f,1,2,1);kDot(x,y,z,0.07);}}
+  ruleAim();ruleDrawWorld();if(!thirdPerson&&PL.alive&&ruleOut)drawRuleVM();
   if(MODE==RTM)rtResolve();
   if(LUSHY)drawFlare();
 }
@@ -6446,7 +7165,7 @@ static void togglePeace(void){
   }
 }
 
-static void peaceReset(void){trReset();if(inCh){inCh=0;setFar(82,26);}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){trReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(82,26);}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   double cx,cy,cz,yaw,pit;
@@ -6475,7 +7194,8 @@ static void render3D(void){
     setWire(50,230,90);drawTerrain();drawStatics(statics,nStatics);if(peace){setWire(150,255,120);drawStatics(PSTv,nPST);}
     drawDynamic();drawBlended();
   }
-  if(gstate!=GS_MENU&&!thirdPerson&&PL.alive&&!peace)drawViewModel();
+  ruleAim();ruleDrawWorld();
+  if(gstate!=GS_MENU&&!thirdPerson&&PL.alive){if(ruleOut)drawRuleVM();else if(!peace)drawViewModel();}
   if(MODE==RTM){rtResolve();lushUnderwater();}
   if(LUSHY)drawFlare();
 }
@@ -7096,6 +7816,51 @@ static void drawPeaceHUD(double c0,double y0,double cw,double span){
     if(key){fillRect(x0,y-fs-1*s,fs*1.4,fs+6*s,HEX(0xffd400));txt("F",x0+fs*0.7,y,HEX(0x1a1a12),fs,AL_CENTER);}
     txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
 }
+/* the rule's face, drawn at screen resolution: zero end at x0, ppi pixels per inch; only the part between c0 and c1 */
+static void ruleInk(const char*s,double x,double y,double size,uint32_t c){drawText(s,x-textW(s,size,0)/2,y,c,size,0);}
+static int rIn(double yb,double sz,double yc0,double yc1){return yb-sz*0.8>=yc0&&yb+sz*0.12<=yc1;}
+static void ruleFace(double x0,double y0,double ppi,double ht,double c0,double c1,double yc0,double yc1){
+  char b[8];const uint32_t ink=RGBA(16,16,18,1);const double lw=maxd(1,0.0062*ppi),mmp=ht/19.05;
+  #define RVIS(x) ((x)>=c0+lw&&(x)<=c1-lw)
+  #define RRECT(x,y,w,h) do{const double ya_=maxd(y,yc0),yb_=mind((y)+(h),yc1);if(yb_>ya_)fillRect(x,ya_,w,yb_-ya_,ink);}while(0)
+  for(int i=1;i<192;i++){const double x=x0+i*ppi/32,l=rLen32(i)*mmp;if(!RVIS(x))continue;RRECT(x-lw/2,y0,lw,l);
+    if(i%8==0&&i%32&&rIn(y0+l+1.85*mmp,1.6*mmp,yc0,yc1)){snprintf(b,sizeof b,"%d",i%32);ruleInk(b,x,y0+l+1.85*mmp,1.6*mmp,ink);}}
+  for(int j=1;j<384;j++){const double x=x0+j*ppi/64,l=rLen64(j)*mmp;if(!RVIS(x))continue;RRECT(x-lw/2,y0+ht-l,lw,l);
+    if(j%16==0&&j%64&&rIn(y0+ht-l-0.35*mmp,1.6*mmp,yc0,yc1)){snprintf(b,sizeof b,"%d",j%64);ruleInk(b,x,y0+ht-l-0.35*mmp,1.6*mmp,ink);}}
+  for(int k=1;k<6;k++){const double x=x0+k*ppi+0.07*ppi+1.4*mmp;if(!RVIS(x)||!RVIS(x+2*mmp))continue;snprintf(b,sizeof b,"%d",k);
+    if(rIn(y0+ht*0.5+2.2*mmp,6*mmp,yc0,yc1))ruleInk(b,x,y0+ht*0.5+2.2*mmp,6*mmp,ink);}
+  if(c0<=x0&&c1>=x0+ppi&&yc0<=y0&&yc1>=y0+ht){ruleInk("THE L.S. STARRETT CO.",x0+0.5*ppi,y0+ht*0.5-0.2*mmp,1.15*mmp,ink);ruleInk("ATHOL, MASS. U.S.A.",x0+0.5*ppi,y0+ht*0.5+1.6*mmp,1.0*mmp,ink);}
+  if(c0<=x0+5*ppi&&c1>=x0+6*ppi&&yc0<=y0&&yc1>=y0+ht){ruleInk("No. C604R",x0+5.5*ppi,y0+ht*0.5-0.2*mmp,1.3*mmp,ink);ruleInk("4R",x0+5.5*ppi,y0+ht*0.5+1.8*mmp,1.3*mmp,ink);}
+  #undef RVIS
+  #undef RRECT
+}
+static void ruleBlade(double x,double y,double w,double h,double sy0,double sh){
+  for(int r=0;r<(int)ceil(h);r++){const double t=(y+r-sy0)/sh,k=0.8+0.1*sin(t*M_PI)+0.09*exp(-(t-0.32)*(t-0.32)/0.006);
+    fillRect(x,y+r,w,1,RGBA((int)mind(255,214*k),(int)mind(255,217*k),(int)mind(255,222*k),0.96));}
+}
+static void drawRuleHUD(void){
+  if(!ruleOut||gstate!=GS_PLAY||!PL.alive)return;
+  const double s=UI,w=CW,h=CH;char b[160],r[64];
+  if(!msState){txt(aimOK?"F or click: zero end here":"aim at something to measure",w/2,h*0.52+26*s,RGBA(232,238,244,.85),13*s,AL_CENTER);
+    txt("G: put the rule away",w/2,h*0.52+44*s,RGBA(232,238,244,.6),11*s,AL_CENTER);return;}
+  const double len=mind(w*0.62,780*s),ppi=len/6,ht=ppi*0.75,x0=w/2-len/2,y0=h-ht-46*s;
+  /* the blade */
+  fillRect(x0-3,y0-3,len+6,ht+6,RGBA(0,0,0,.35));ruleBlade(x0,y0,len,ht,y0,ht);strokeRect(x0,y0,len,ht,1,RGBA(110,112,118,.9));
+  ruleFace(x0,y0,ppi,ht,x0,x0+len,y0,y0+ht);
+  const double d=ruleDist(),q=d/RULE_IN,walk=floor(q/6-1e-9),pos=q-walk*6,hx=x0+pos*ppi;
+  fillRect(hx-1,y0-6*s,2,ht+12*s,RGBA(235,40,30,.95));
+  /* the loupe: x3 over the 64ths edge around the reading, the reading beside it */
+  {const double Z=3,lw=mind(280*s,len*0.4),lh=ht*1.15,lx=clampd(hx-lw/2,x0,x0+len-lw),ly=y0-lh-14*s;
+    const double zx0=lx+lw/2-pos*ppi*Z,zy0=ly+lh-3*s-ht*Z;
+    fillRect(lx-3,ly-3,lw+6,lh+6,RGBA(0,0,0,.45));ruleBlade(lx,ly,lw,lh,zy0,ht*Z);
+    ruleFace(zx0,zy0,ppi*Z,ht*Z,lx,lx+lw,ly,ly+lh);
+    fillRect(lx+lw/2-1,ly,2,lh,RGBA(235,40,30,.95));strokeRect(lx,ly,lw,lh,1,RGBA(200,204,210,.8));
+    ruleFmt(d,r,sizeof r);const int right=lx+lw/2<w/2;const double tx=right?lx+lw+18*s:lx-18*s;
+    snprintf(b,sizeof b,"%s",r);txt(b,tx,ly+lh*0.42,msState==2?HEX(0xffe066):HEX(0xe8eef4),24*s,right?AL_LEFT:AL_RIGHT);
+    snprintf(b,sizeof b,"%.1f mm",d*1000);txt(b,tx,ly+lh*0.42+22*s,RGBA(232,238,244,.85),15*s,right?AL_LEFT:AL_RIGHT);
+    if(walk>=1){snprintf(b,sizeof b,"laid %d\xc3\x97 end to end + %.3f in",(int)walk,pos);txt(b,tx,ly+lh*0.42+42*s,RGBA(232,238,244,.7),11*s,right?AL_LEFT:AL_RIGHT);}}
+  txt(msState==1?"aim at the far end \xc2\xb7 F or click: read it":"F or click: measure again \xc2\xb7 G: put the rule away",w/2,y0+ht+19*s,RGBA(232,238,244,.75),12*s,AL_CENTER);
+}
 static void drawHUD(void){
   const double s=UI,w=CW,h=CH;char b[160];
   if(gstate==GS_MENU){snprintf(b,sizeof b,"%s \xc2\xb7 %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-12*s,RGBA(230,226,200,.6),12*s,AL_CENTER);return;}
@@ -7153,6 +7918,7 @@ static void drawHUD(void){
   if(fpv){snprintf(b,sizeof b,"FPV INBOUND %dm",(int)jsround(fd));txt(b,w/2,h*0.3+30*s,blink?HEX(0xff9a1f):HEX(0xffd400),20*s,AL_CENTER);
     const double an=wrapA(atan2(fpv->x-PL.x,fpv->z-PL.z)-PL.yaw);tri2(cx+sin(an)*80*s,cy-cos(an)*80*s,12*s,an,HEX(0xff9a1f));}
   toasts:
+  drawRuleHUD();
   /* toasts */
   for(int i=0;i<nToasts;i++){gAlpha=mind(1,toasts[i].t/0.4);txt(toasts[i].s,w/2,h*0.64+i*24*s,toasts[i].c,17*s,AL_CENTER);gAlpha=1;}
   if(gameT<14&&PL.inTrench)txt("In a trench: SPACE against the wall to climb out",w/2,h*0.78,HEX(0xe8e4d2),14*s,AL_CENTER);
@@ -7378,6 +8144,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case ' ':if(!rep)PL.jumpBuf=0.18;break;
     case XK_Return:case XK_KP_Enter:if(gstate!=GS_PLAY&&ovVisible)goAction();break;
     case 'p':if(!rep&&gstate==GS_PLAY)togglePeace();break;
+    case 'g':if(!rep&&gstate==GS_PLAY&&PL.alive)ruleToggle();break;
     case XK_Escape:if(gstate==GS_PLAY)pauseGame();break;
     case XK_F11:if(!rep)toggleFullscreen();break;
   }
