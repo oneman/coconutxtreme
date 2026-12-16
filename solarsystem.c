@@ -19,13 +19,14 @@
  * procedural.
  *
  * Build:
- *   cc -O2 -o solarsystem solarsystem.c $(pkg-config --cflags --libs xcb xcb-shm) -lgmp -lm -lpthread
- * Packages: Debian/Ubuntu  libxcb1-dev libxcb-shm0-dev libgmp-dev
- *           Fedora         libxcb-devel gmp-devel
- *           Arch           libxcb gmp
+ *   cc -O2 -o solarsystem solarsystem.c $(pkg-config --cflags --libs xcb xcb-shm libpipewire-0.3) -lgmp -lm -lpthread
+ * Packages: Debian/Ubuntu  libxcb1-dev libxcb-shm0-dev libpipewire-0.3-dev libgmp-dev
+ *           Fedora         libxcb-devel pipewire-devel gmp-devel
+ *           Arch           libxcb pipewire gmp
  * Run:
  *   ./solarsystem [--fullscreen] [--size WxH] [--res 160..1280] [--renderer 1-2]
  *                 [--date "YYYY-MM-DD HH:MM"] [--go BODY|ISS] [--tour [STOP[.VIEW]]] [--fps N, 0 = uncapped]
+ *                 [--walk mercury|earth|moon|mars|ceres] [--five] [--mute] [--table]
  *
  * Controls: click to grab the mouse and look around (Esc lets go), W/S forward
  * and back, A/D sideways, R/F up and down, Q/E roll, arrows look too. Speed
@@ -51,6 +52,17 @@
  * The ISS is there too (Horizons, see THE ISS below): a 109 m flat-shaded
  * model with its arrays turned to the Sun, its orbit line, and a tour stop.
  * I rides along with it (or start with --go ISS).
+ *
+ * J gets out and walks on the target: Mercury, Earth, the Moon, Mars or Ceres
+ * (or start with --walk ceres). A man in a spacesuit under that world's real
+ * gravity, with the real Sun, Earth and planets overhead. WASD walks, Shift
+ * lopes, hold and release Space to jump, C crawls on hand picks, X turns on
+ * jets (R/F up and down), U swaps a nice suit for an Apollo one, V is first
+ * person, 1 3 4 5 6 change world, J goes back to the ship. K puts five men side
+ * by side, one per world's gravity, all on the same keys. --table prints the
+ * walking, loping, jumping and stopping numbers. Sound (breathing, boots, wind
+ * where there is air) is synthesized and played through PipeWire; without a
+ * PipeWire daemon it runs silent. The model is explained at ON FOOT below.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -60,12 +72,16 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <errno.h>
+#include <strings.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <xcb/xcb.h>
 #include <xcb/shm.h>
+#include <pipewire/pipewire.h>
+#include <spa/param/audio/format-utils.h>
 #include <gmp.h>
 
 #ifndef M_PI
@@ -699,13 +715,16 @@ static int W=640,H=360;             /* internal render resolution */
 static double HW=320,HH=180,FOC=300,KX=1,KY=1;
 static double FOVH=70,zoom=1;       /* horizontal field of view (deg) before zoom */
 static uint32_t*pix=NULL;static float*zb=NULL;
+static int*gid=NULL,gidOn=0,curTri=0; /* on foot: which triangle each pixel shows, lit afterwards */
+static double starK=1,glareK=1;       /* on foot: daylight washes out the stars, hills hide the Sun */
+static int hideBody,onFoot;static int footSkyHid(double X,double Y);
 static const int RES[]={160,240,320,400,480,640,800,960,1280};static int resIdx=5;
 #define NMODES 2
 static int MODE=1;static const char*MODES[]={"POLY","RAYTRACE"};
 static void setRes(void){
   const int L=RES[resIdx];const double k=(double)L/(CW>CH?CW:CH);
   W=(int)jsround(CW*k);if(W<80)W=80;H=(int)jsround(CH*k);if(H<60)H=60;
-  free(pix);free(zb);pix=calloc((size_t)W*H,4);zb=calloc((size_t)W*H,sizeof(float));
+  free(pix);free(zb);free(gid);pix=calloc((size_t)W*H,4);zb=calloc((size_t)W*H,sizeof(float));gid=calloc((size_t)W*H,sizeof(int));
   HW=W/2.0;HH=H/2.0;FOC=HW/tan(FOVH/2*DEG)*zoom;KX=HW/FOC*1.03;KY=HH/FOC*1.03;
 }
 static double fovNow(void){return 2*atan(HW/FOC)/DEG;}
@@ -736,7 +755,8 @@ static void genStars(void){
 }
 static void drawStars(void){
   memset(pix,0,sizeof(uint32_t)*(size_t)W*H);
-  const double dim=zoom>1?mind(4,sqrt(zoom)):1; /* a telescope gathers more light */
+  const double dim=(zoom>1?mind(4,sqrt(zoom)):1)*starK; /* a telescope gathers more light */
+  if(dim<=0.01)return;
   for(int i=0;i<NSTAR+NDUST;i++){const double d[3]={starD[i][0],starD[i][1],starD[i][2]};double x,y;if(project(d,&x,&y)<=0)continue;
     addPx((int)x,(int)y,starC[i][0]*dim,starC[i][1]*dim,starC[i][2]*dim);}
 }
@@ -751,6 +771,7 @@ static void buildVisList(void){
   nVis=0;
   for(int b=0;b<NB;b++){if(!shown(b))continue;const double d=len3(REL[b]),Ro=outerR(b);
     rpxOf[b]=FOC*BD[b].Req/maxd(d,BD[b].Req*1.0001);
+    if(b==hideBody)continue;
     if(rpxOf[b]<0.75&&!(b==SATURN&&FOC*RING_OUT/d>=1.5))continue;
     const double cz=dot3(REL[b],CF);if(cz<-Ro)continue;
     Vis v={b,0,0,W-1,H-1,d,rpxOf[b]};
@@ -824,7 +845,7 @@ static void rasterTri(int a,int b,int c){
     for(int i=y*W+xs,end=y*W+xe;i<end;i++){
       if(q[0]>zb[i]){double r=clampd(q[1],0,255),g=clampd(q[2],0,255),bb=clampd(q[3],0,255);
         if(MBL){const double al=clampd(q[4],0,1);const uint32_t p=pix[i];r=lerp((p>>16)&255,r,al);g=lerp((p>>8)&255,g,al);bb=lerp(p&255,bb,al);}
-        else zb[i]=(float)q[0];
+        else{zb[i]=(float)q[0];if(gidOn)gid[i]=curTri;}
         pix[i]=PACK(r,g,bb);}
       for(int k=0;k<5;k++)q[k]+=gx[k];}
   }
@@ -892,7 +913,7 @@ static void drawDots(void){
 /* ---------------- the Sun's glare (dimmed by anything in front of it) ---------------- */
 static void drawGlare(void){
   const double z=dot3(REL[SUN],CF);if(z<=0)return;double sx,sy;project(REL[SUN],&sx,&sy);
-  const double o[3]={0,0,0},v=sunVisible(o,-1,-2);if(v<=0.001)return;
+  const double o[3]={0,0,0},v=sunVisible(o,hideBody,-2)*glareK;if(v<=0.001)return;
   const double rs=FOC*BD[SUN].Req/len3(REL[SUN]),r1=mind(rs*0.5,W*0.02)+2.2,r2=W*0.09,r3=W*0.4;
   for(int y=0;y<H;y++)for(int x=0;x<W;x++){const double q=hyp2(x+0.5-sx,y+0.5-sy);if(q<rs*0.98)continue;
     const double g=(1.4*exp(-(q-rs)/r1)+0.2*exp(-q/r2)+0.05*exp(-q/r3))*v;if(g<0.004)continue;
@@ -1484,7 +1505,7 @@ static void advanceTime(double dt){
   const double lo=stepN*STEP,hi=(stepN+1)*STEP;lagging=want<lo||want>=hi;simT=clampd(want,lo,hi-1e-6);
 }
 
-enum{KW,KA,KS,KD,KR,KF,KQ,KE,KUP,KDOWN,KLEFT,KRIGHT,KSHIFT,KCOUNT};
+enum{KW,KA,KS,KD,KR,KF,KQ,KE,KUP,KDOWN,KLEFT,KRIGHT,KSHIFT,KSPACE,KC,KCOUNT};
 static int K[KCOUNT];
 static int target=EARTH,showLabels=1,showHelp=1,lightLock=0;
 static int issRide=0;
@@ -1567,6 +1588,7 @@ static void drawLabels(void){
   const double sc=(double)CW/W;
   for(int b=0;b<NB;b++){if(!shown(b))continue;double X,Y;if(!toScreen(REL[b],&X,&Y))continue;const double r=rpxOf[b]*sc;
     if(X<-r||Y<-r||X>CW+r||Y>CH+r)continue;
+    if(onFoot&&(b==hideBody||footSkyHid(X,Y)||(starK<0.1&&b!=SUN&&r<3)))continue;
     if(BD[b].parent!=SUN&&b!=SUN&&b!=target){double Xp,Yp;if(toScreen(REL[BD[b].parent],&Xp,&Yp)&&hyp2(X-Xp,Y-Yp)<34*UI)continue;}
     if(r>40*UI)continue; /* big enough to see: the panel names it */
     const uint32_t col=(BCOL[b]&0xffffff)|0xd0000000u;
@@ -1574,6 +1596,7 @@ static void drawLabels(void){
     char d[64];fmtShortDist(len3(REL[b]),d,sizeof d);
     const double lx=X+maxd(r,9*UI)+4*UI,ly=Y-2*UI;
     txt(BD[b].name,lx,ly,col,13*UI,AL_LEFT);if(!tourTagged(b))txt(d,lx,ly+14*UI,(col&0xffffff)|0x90000000u,10*UI,AL_LEFT);}
+  if(onFoot)return;
   if(issOK){double P[3],X,Y,Xe,Ye;issRel(P);const double d=len3(P),sz=0.109*FOC/d*sc;
     if(!issHidden(P)&&sz<8*UI&&toScreen(P,&X,&Y)&&X>0&&Y>0&&X<CW&&Y<CH&&!tourShowsISS()&&(issRide||!toScreen(REL[EARTH],&Xe,&Ye)||hyp2(X-Xe,Y-Ye)>=34*UI)){
       char dd[64];fmtShortDist(d,dd,sizeof dd);const uint32_t col=0xd0f4f0e8;const double lx=X+9*UI+4*UI,ly=Y-2*UI;
@@ -1626,7 +1649,7 @@ static void drawHUD(void){
       "CLICK mouse look (Esc lets go)   W/S A/D R/F fly   Q/E roll   arrows look",
       "WHEEL or +/- speed   SHIFT x10   L light speed   Z/X zoom",
       "0 Sun 1 Mercury 2 Venus 3 Earth 4 Moon 5 Mars 6 Ceres 7 Jupiter 8 Saturn 9 Jupiter's moons   TAB every body",
-      "G or ENTER go to target   C face it   T ride with it / the Sun   I ride with the ISS",
+      "G or ENTER go to target   C face it   T ride with it / the Sun   I ride with the ISS   J get out and WALK on it",
       ", . time slower/faster   / backwards   SPACE pause   N now",
       "P measurement tour   O orbits   B labels   H this help   F1 POLY  F2 RAYTRACE   [ ] resolution   F11 fullscreen   CTRL+Q quit"};
     double yy=CH-12*UI-6*lh*0.95;for(int i=0;i<6;i++){txt(HL[i],16*UI,yy,dim,12*UI,AL_LEFT);yy+=lh*0.95;}}
@@ -2037,17 +2060,776 @@ static void drawISS(void){
     const double lam=o->two?fabs(dot3(o->n,L)):maxd(0,dot3(o->n,L)),k=0.12+0.95*lam*sv;
     fillPoly(pts,4,PACK(clampd(o->c[0]*k,0,255),clampd(o->c[1]*k,0,255),clampd(o->c[2]*k,0,255))|0xff000000u);}
 }
+/* =====================================================================
+ *  SOUND (on foot only): badaboom's synth and PipeWire stream, with the
+ *  drones swapped for the inside of a spacesuit. In vacuum nothing outside
+ *  makes a noise: you hear the backpack fan, your own breathing and whatever
+ *  comes up through your boots. Mars adds a thin wind, Earth a proper one.
+ * ===================================================================== */
+#define SR 48000
+#define CTRL 32 /* control-rate block: filter coefficients are refreshed every CTRL samples */
+enum{FT_LP,FT_BP,FT_HP};
+typedef struct{double b0,b1,b2,a1,a2,z1,z2;}Biquad;
+static void bqSet(Biquad*q,int type,double f,double Q){
+  f=clampd(f,1,SR*0.499);const double w=2*M_PI*f/SR,cw=cos(w),sw=sin(w);double alpha,b0,b1,b2;
+  if(type==FT_BP){alpha=sw/(2*(Q>1e-4?Q:1e-4));b0=alpha;b1=0;b2=-alpha;}
+  else{alpha=sw/(2*pow(10,Q/20));if(type==FT_LP){b0=(1-cw)/2;b1=1-cw;b2=(1-cw)/2;}else{b0=(1+cw)/2;b1=-(1+cw);b2=(1+cw)/2;}}
+  const double a0=1+alpha;q->b0=b0/a0;q->b1=b1/a0;q->b2=b2/a0;q->a1=-2*cw/a0;q->a2=(1-alpha)/a0;
+}
+static inline double bqRun(Biquad*q,double x){const double y=q->b0*x+q->z1;q->z1=q->b1*x-q->a1*y+q->z2;q->z2=q->b2*x-q->a2*y;return y;}
+typedef struct{uint32_t s;}NRng;
+static inline double nrand(NRng*r){r->s^=r->s<<13;r->s^=r->s>>17;r->s^=r->s<<5;return (double)r->s/2147483648.0-1.0;}
+typedef struct{
+  int on,noise,ftype;int64_t start,attEnd,decEnd,stop;  /* sample clock */
+  double peak,g,gmul,f,fmul;int64_t fEnd;double q,pl,pr,ph;Biquad bq;NRng rng;
+}OneShot;
+#define MAXV 64
+static struct{
+  pthread_mutex_t mu;int ready,running;int64_t t;OneShot v[MAXV];
+  double out,outT,fan,fanT,wind,windT,windF,windFT,jet,jetT,ph1,ph2; /* steady layers and where they are heading */
+  Biquad bqFan,bqWind,bqJet;NRng rng;double env;
+}SYN;
+static int muted=0;
+static struct pw_thread_loop*pwLoop=NULL;static struct pw_stream*pwStream=NULL;
+static void synthRender(float*out,int n){
+  pthread_mutex_lock(&SYN.mu);
+  if(!SYN.running){memset(out,0,sizeof(float)*2*(size_t)n);pthread_mutex_unlock(&SYN.mu);return;}
+  const double ksm=1-exp(-1.0/(SR*0.08)),rel=1-exp(-1.0/(SR*0.25)),atk=1-exp(-1.0/(SR*0.002));
+  for(int i=0;i<n;i++){
+    const int64_t t=SYN.t;double L=0,R=0;const int ctrl=(t%CTRL)==0;
+    for(int k=0;k<MAXV;k++){OneShot*v=&SYN.v[k];if(!v->on||t<v->start)continue;
+      if(t>=v->stop){v->on=0;continue;}
+      double s;
+      if(v->noise){if(t==v->start||ctrl)bqSet(&v->bq,v->ftype,v->f,v->q);s=bqRun(&v->bq,nrand(&v->rng));}
+      else{s=sin(TAU*v->ph);v->ph+=v->f/SR;if(v->ph>=1)v->ph-=1;}
+      s*=v->g;L+=s*v->pl;R+=s*v->pr;
+      if(t<v->attEnd){v->g*=v->gmul;if(t+1==v->attEnd){v->g=v->peak;const double len=(double)(v->decEnd-v->attEnd);v->gmul=len>0?pow(0.0001/v->peak,1.0/len):1;}}
+      else if(t<v->decEnd){v->g*=v->gmul;if(t+1==v->decEnd)v->g=0.0001;}
+      if(t<v->fEnd)v->f*=v->fmul;}
+    SYN.out+=(SYN.outT-SYN.out)*ksm;SYN.fan+=(SYN.fanT-SYN.fan)*ksm;SYN.wind+=(SYN.windT-SYN.wind)*ksm;SYN.windF+=(SYN.windFT-SYN.windF)*ksm;SYN.jet+=(SYN.jetT-SYN.jet)*ksm;
+    if(ctrl){bqSet(&SYN.bqFan,FT_BP,620,0.8);bqSet(&SYN.bqWind,FT_BP,SYN.windF,0.7);bqSet(&SYN.bqJet,FT_BP,1500,0.5);}
+    const double nz=nrand(&SYN.rng);SYN.ph1+=118.0/SR;if(SYN.ph1>=1)SYN.ph1-=1;SYN.ph2+=236.7/SR;if(SYN.ph2>=1)SYN.ph2-=1;
+    const double bed=SYN.fan*(0.5*sin(TAU*SYN.ph1)+0.22*sin(TAU*SYN.ph2)+bqRun(&SYN.bqFan,nz))+SYN.wind*bqRun(&SYN.bqWind,nz)+SYN.jet*bqRun(&SYN.bqJet,nz);
+    L=(L+bed)*SYN.out;R=(R+bed)*SYN.out;
+    const double pk=fmax(fabs(L),fabs(R)),want=pk>0.7?0.7/pk:1;SYN.env+=(want-SYN.env)*(want<SYN.env?atk:rel); /* soft limiter */
+    L=clampd(L*SYN.env,-1,1);R=clampd(R*SYN.env,-1,1);out[i*2]=(float)L;out[i*2+1]=(float)R;SYN.t++;}
+  pthread_mutex_unlock(&SYN.mu);
+}
+static void onProcess(void*ud){
+  (void)ud;struct pw_buffer*b=pw_stream_dequeue_buffer(pwStream);if(!b)return;
+  struct spa_buffer*buf=b->buffer;float*dst=buf->datas[0].data;if(!dst){pw_stream_queue_buffer(pwStream,b);return;}
+  const uint32_t stride=sizeof(float)*2;uint32_t n=buf->datas[0].maxsize/stride;
+#if PW_CHECK_VERSION(0,3,49)
+  if(b->requested&&b->requested<n)n=(uint32_t)b->requested;
+#endif
+  synthRender(dst,(int)n);
+  buf->datas[0].chunk->offset=0;buf->datas[0].chunk->stride=(int32_t)stride;buf->datas[0].chunk->size=n*stride;
+  pw_stream_queue_buffer(pwStream,b);
+}
+static void onState(void*ud,enum pw_stream_state old,enum pw_stream_state st,const char*err){
+  (void)ud;(void)old;if(st==PW_STREAM_STATE_ERROR)fprintf(stderr,"solarsystem: PipeWire stream error: %s (continuing without sound)\n",err?err:"?");}
+static const struct pw_stream_events streamEvents={PW_VERSION_STREAM_EVENTS,.state_changed=onState,.process=onProcess};
+static void synthInit(void){pthread_mutex_init(&SYN.mu,NULL);SYN.env=1;SYN.windF=SYN.windFT=300;SYN.rng.s=0x1234567u;SYN.outT=muted?0:0.8;SYN.running=1;}
+static void audioInit(void){ /* first time you step out; without a PipeWire daemon it all runs silent */
+  if(SYN.ready)return;
+  SYN.ready=1;synthInit();pw_init(NULL,NULL);
+  pwLoop=pw_thread_loop_new("solarsystem-audio",NULL);
+  if(!pwLoop){fprintf(stderr,"solarsystem: no PipeWire loop, sound off\n");SYN.running=0;return;}
+  struct pw_properties*props=pw_properties_new(PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CATEGORY,"Playback",PW_KEY_MEDIA_ROLE,"Game",
+    PW_KEY_APP_NAME,"Solar System",PW_KEY_NODE_NAME,"solarsystem",PW_KEY_NODE_LATENCY,"512/48000",NULL);
+  pwStream=pw_stream_new_simple(pw_thread_loop_get_loop(pwLoop),"Solar System",props,&streamEvents,NULL);
+  if(!pwStream){fprintf(stderr,"solarsystem: cannot reach PipeWire (%s), sound off\n",strerror(errno));SYN.running=0;pw_thread_loop_destroy(pwLoop);pwLoop=NULL;return;}
+  uint8_t pod[1024];struct spa_pod_builder bld=SPA_POD_BUILDER_INIT(pod,sizeof pod);const struct spa_pod*params[1];
+  struct spa_audio_info_raw info=SPA_AUDIO_INFO_RAW_INIT(.format=SPA_AUDIO_FORMAT_F32,.channels=2,.rate=SR);
+  info.position[0]=SPA_AUDIO_CHANNEL_FL;info.position[1]=SPA_AUDIO_CHANNEL_FR;
+  params[0]=spa_format_audio_raw_build(&bld,SPA_PARAM_EnumFormat,&info);
+  if(pw_stream_connect(pwStream,PW_DIRECTION_OUTPUT,PW_ID_ANY,PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS,params,1)<0){
+    fprintf(stderr,"solarsystem: PipeWire connect failed, sound off\n");SYN.running=0;pw_stream_destroy(pwStream);pwStream=NULL;pw_thread_loop_destroy(pwLoop);pwLoop=NULL;return;}
+  pw_thread_loop_start(pwLoop);
+}
+static void audioShutdown(void){
+  if(!pwLoop)return;
+  pw_thread_loop_stop(pwLoop);if(pwStream)pw_stream_destroy(pwStream);
+  pw_thread_loop_destroy(pwLoop);pwLoop=NULL;pwStream=NULL;pw_deinit();
+}
+static int auLive(void){return SYN.ready&&SYN.running&&!muted;}
+static OneShot*voiceNew(double delay,double att,double dur,double gain,double f0,double f1,double pan){ /* call with the lock held */
+  OneShot*v=NULL;for(int k=0;k<MAXV;k++)if(!SYN.v[k].on){v=&SYN.v[k];break;}
+  if(!v)return NULL;
+  memset(v,0,sizeof*v);v->on=1;v->start=SYN.t+(int64_t)(delay*SR);int64_t at=(int64_t)(att*SR);if(at<1)at=1;const int64_t len=(int64_t)(dur*SR);
+  v->attEnd=v->start+at;v->decEnd=v->start+(len>at?len:at+1);v->stop=v->decEnd+(int64_t)(0.05*SR);
+  v->peak=maxd(0.0002,gain);v->g=0.0001;v->gmul=pow(v->peak/0.0001,1.0/(double)at);
+  v->f=f0;v->fmul=1;if(f1>0&&f1!=f0){v->fmul=pow(f1/f0,1.0/(double)len);v->fEnd=v->start+len;}
+  const double x=(clampd(pan,-1,1)+1)*0.25*M_PI;v->pl=cos(x);v->pr=sin(x);return v;}
+static void sndNoise(double delay,double att,double dur,int type,double f0,double f1,double q,double gain,double pan){
+  if(!auLive())return;
+  pthread_mutex_lock(&SYN.mu);OneShot*v=voiceNew(delay,att,dur,gain,f0,f1,pan);
+  if(v){v->noise=1;v->ftype=type;v->q=q;v->rng.s=(uint32_t)(frand()*4294967295.0)|1u;}pthread_mutex_unlock(&SYN.mu);}
+static void sndTone(double delay,double att,double dur,double f0,double f1,double gain,double pan){
+  if(!auLive())return;
+  pthread_mutex_lock(&SYN.mu);voiceNew(delay,att,dur,gain,f0,f1,pan);pthread_mutex_unlock(&SYN.mu);}
+/* a boot: the thud comes up through the suit on any world, the crunch only where there is air to carry it */
+static void sndBoot(double hit,double air,double pan){const double k=clampd(0.10+hit*0.16,0,0.9);
+  sndTone(0,0.004,0.16,88,38,k*0.9,pan*0.4);sndNoise(0,0.003,0.10,FT_LP,260,120,0.7,k*0.8,pan*0.4);
+  if(air>0){sndNoise(0.004,0.004,0.13,FT_BP,1500,700,0.9,k*0.55*air,pan);sndNoise(0.03,0.004,0.09,FT_BP,2600,1500,1.2,k*0.3*air,pan);}}
+static void sndPush(double v){sndNoise(0,0.05,0.28,FT_LP,320,140,0.7,clampd(0.06+v*0.05,0,0.3),0);}  /* suit fabric and regolith as the legs drive */
+static void sndFall(void){sndTone(0,0.004,0.4,70,28,0.8,0);sndNoise(0,0.004,0.5,FT_LP,420,90,0.7,0.7,0);sndNoise(0.12,0.05,0.5,FT_BP,1100,500,1.5,0.35,0);}
+static void sndBreath(int in,double effort){const double d=lerp(1.25,0.55,effort),g=lerp(0.10,0.42,effort);
+  if(in)sndNoise(0,d*0.55,d,FT_BP,760,1250,1.4,g,0);else sndNoise(0,d*0.25,d*1.15,FT_BP,620,360,1.1,g*1.1,0);}
+static void sndQuindar(void){sndTone(0,0.004,0.25,2525,2525,0.05,0);sndTone(0.45,0.004,0.25,2475,2475,0.05,0);} /* Apollo's radio keying tones */
+static void sndAlarm(void){sndTone(0,0.004,0.09,980,980,0.07,0);sndTone(0.13,0.004,0.09,980,980,0.07,0);}
+static void auLayers(double fan,double wind,double windF,double jet){if(!SYN.ready||!SYN.running)return;
+  pthread_mutex_lock(&SYN.mu);SYN.fanT=fan;SYN.windT=wind;SYN.windFT=windF;SYN.jetT=jet;SYN.outT=muted?0:0.8;pthread_mutex_unlock(&SYN.mu);}
+
+/* =====================================================================
+ *  ON FOOT (J): get out and walk on Mercury, Earth, the Moon, Mars, Ceres
+ *
+ *  Gravity is worked out where you stand, from the body's GM, shape, J2 and
+ *  spin (Ceres: 0.262 m/s2 at its equator, 0.287 at the poles). Everything
+ *  else about getting around follows from that number:
+ *   - A walk is an inverted pendulum, so above v = sqrt(g*leg) the ground
+ *     cannot hold you down. People change to a run at about Froude number
+ *     v2/(g*leg) = 0.5, which is the pace used here.
+ *   - A jump is the Samozino squat-jump model: the push fades with speed
+ *     (F = F0(1 - v/V0), F0 33 N per kg of body, V0 3 m/s mean).
+ *   - Boots grip with friction MU, and friction needs weight. Hops do not
+ *     cheat it: a landing grips harder, but averaged over the flight the push
+ *     is still m*g, so speeding up, slowing down and turning are all limited
+ *     to MU*g. On Ceres that is 0.16 m/s2.
+ *   - In the air your spin is what you left the ground with. Swinging the arms
+ *     can hold off a slow one; anything faster and you land on your face.
+ *  The suit, the friction, the run costs and the tumbling odds are estimates.
+ * ===================================================================== */
+#define NW 5
+#define LEG 0.92   /* hip to sole, m */
+#define MU 0.6     /* boot on loose ground */
+#define BODYKG 80.0
+#define COMH 1.0
+typedef struct{int b;const char*name;double air,J2,RJ,relief,crat,rock;float alb[3],alb2[3];}WDef; /* air density kg/m3, J2 and its radius */
+static const WDef WD[NW]={
+  {MERCURY,"MERCURY",0,5.03e-5,2440,1.15,1.0,0.30,{124,115,105},{94,88,82}},
+  {EARTH,"EARTH",1.2,1.08262545e-3,6378.137,0.7,0,0.10,{88,124,52},{136,122,74}},
+  {MOON,"THE MOON",0,2.033e-4,1738,1.0,1.0,0.26,{136,133,128},{104,102,99}},
+  {MARS,"MARS",0.016,1.96045e-3,3396.19,0.8,0.35,0.55,{186,108,66},{134,82,56}},
+  {CERES,"CERES",0,2.6499e-2,470,1.0,0.9,0.32,{86,84,82},{60,59,60}}};
+static const uint32_t WCOL[NW]={0xffd9b26a,0xff6fb4ff,0xffe8e8e8,0xffff8a5a,0xff8ff0c0}; /* stripe on each world's suit */
+typedef struct{const char*name;double kg,stroke,joint,vmax,auth,crawl;}SuitDef; /* mass, push-off stroke m, joint work J/m, top lope, arm-swing control rad/s, crawl m/s */
+static const SuitDef SUIT[2]={{"NICE SUIT",50,0.35,40,4.5,0.26,0.6},{"APOLLO SUIT",80,0.12,250,2.6,0.13,0.25}};
+static int suit=0;
+static int onFoot=0,here=4,five=0,firstPerson=0,jetsOn=0,lampOn=0,trackOn=1;
+static double camD=5.5,camYaw=0,camPitch=-0.12;
+
+/* ---- the numbers ---- */
+static void normalPoint(int b,const double*n,double*pr){ /* body-frame surface point (km) where the ellipsoid's normal is n */
+  const double a=BD[b].Req,c=BD[b].Rpol,k=sqrt(a*a*(n[0]*n[0]+n[1]*n[1])+c*c*n[2]*n[2]);set3(pr,a*a*n[0]/k,a*a*n[1]/k,c*c*n[2]/k);}
+static double gravAt(int w,const double*n){ /* m/s2, spin taken off */
+  const WDef*q=&WD[w];double pr[3];normalPoint(q->b,n,pr);const double r=len3(pr),s=pr[2]/r,P2=(3*s*s-1)/2,om=BD[q->b].Wd*DEG/86400,k=q->RJ/r;
+  return 1000*(BD[q->b].GM/(r*r)*(1-3*q->J2*k*k*P2)-om*om*r*(1-s*s));}
+static double gravMid(int w){const double n[3]={sqrt(0.5),0,sqrt(0.5)};return gravAt(w,n);} /* at 45 degrees */
+static double kgAll(void){return BODYKG+SUIT[suit].kg;}
+static double jumpV(double g,double effort){ /* take-off speed, m/s */
+  const double f=33.0*BODYKG/kgAll(),s=SUIT[suit].stroke*effort;if(f<=g||s<=0)return 0;
+  const double b=2*s*f/6,c=2*s*(f-g);return (-b+sqrt(b*b+4*c))/2;}
+static double walkV(double g){return mind(suit?1.1:1.5,sqrt(0.5*maxd(g,0)*LEG));}
+static double floatV(double g){return sqrt(maxd(g,0)*LEG);}
+static double runCost(double g){return 0.39*kgAll()*g+SUIT[suit].joint;} /* J per metre */
+static double runV(double g){return mind(SUIT[suit].vmax,1000/runCost(g));}   /* as fast as 1 kW of effort carries you */
+static double lopeUp(double g){const double q=1-mind(1,g/9.81),h=0.03+0.12*q*q;return sqrt(2*g*h);} /* take-off speed of an easy lope */
+static void walkTable(void){
+  for(suit=0;suit<2;suit++){
+    printf("%s (%.0f kg man + %.0f kg suit), at 45 degrees latitude\n",SUIT[suit].name,BODYKG,SUIT[suit].kg);
+    printf("%-9s %7s %7s | %6s %7s %6s | %7s %7s | %8s %8s | %9s %9s | %8s\n","","g m/s2","weighs","walk","floats","lope","jump","in air","to lope","distance","1km walk","1km lope","escape");
+    for(int w=0;w<NW;w++){const double g=gravMid(w),v=jumpV(g,1),vr=runV(g),aa=mind(MU*g,3.2),ta=vr/aa; /* friction or legs, whichever gives out first */
+      const double T=1000/vr+ta; /* speeding up and slowing down cost v/2a each */
+      printf("%-9s %7.3f %5.0f N | %6.2f %7.2f %6.2f | %5.2f m %5.1f s | %6.1f s %6.1f m | %5.0f min %5.1f min | %5.0f m/s\n",WD[w].name,g,g*kgAll(),walkV(g),floatV(g),vr,
+        v*v/2/g,2*v/g,ta,vr*vr/2/aa,1000/walkV(g)/60,T/60,sqrt(2*BD[WD[w].b].GM/BD[WD[w].b].Req)*1000);}
+    puts("");}
+  suit=0;}
+
+/* ---- where you stand ---- */
+static double fE[3],fN[3],fU[3];   /* east, north, up where you are, in the body's own frame; carried along as you walk */
+static double wE[3],wN[3],wU[3];   /* the same in the world frame, this frame */
+static double siteR=1e6;           /* radius of curvature, m */
+static double sunL[3]={0,0,1},sunI=1,sunEl=0.5; /* Sun in local e,n,u; brightness after eclipses; elevation */
+static double sunDist=1;           /* AU */
+static uint32_t seed=1;static double spawnYaw=0,padH=0;
+static int hideBody=-1;            /* renderScene leaves this one out: you are standing on it */
+
+/* ---- ground: rolling noise, craters in four sizes, rocks; metres, flat-earth e,n (the curve is added when drawing) ---- */
+static inline float hash2f(int x,int y,uint32_t s){uint32_t h=(uint32_t)x*374761393u+(uint32_t)y*668265263u+s*1442695041u;h=(h^(h>>13))*1274126177u;h^=h>>16;return (float)h*(1.f/4294967296.f);}
+static float vn2(double x,double y,uint32_t s){const int xi=(int)floor(x),yi=(int)floor(y);const float fx=(float)(x-xi),fy=(float)(y-yi),u=fx*fx*(3-2*fx),v=fy*fy*(3-2*fy);
+  const float a=hash2f(xi,yi,s),b=hash2f(xi+1,yi,s),c=hash2f(xi,yi+1,s),d=hash2f(xi+1,yi+1,s);const float p=a+(b-a)*u,q=c+(d-c)*u;return p+(q-p)*v;}
+static inline void vn2d(double x,double y,uint32_t s,double*gx,double*gy){ /* slope of vn2, straight from its four corners */
+  const int xi=(int)floor(x),yi=(int)floor(y);const float fx=(float)(x-xi),fy=(float)(y-yi),u=fx*fx*(3-2*fx),v=fy*fy*(3-2*fy),a=hash2f(xi,yi,s),b=hash2f(xi+1,yi,s),c=hash2f(xi,yi+1,s),d=hash2f(xi+1,yi+1,s);
+  *gx=((b-a)*(1-v)+(d-c)*v)*6*fx*(1-fx);*gy=((c-a)*(1-u)+(d-b)*u)*6*fy*(1-fy);}
+static double craterField(double e,double n,double minL){
+  static const double DC[4]={9,42,190,900};double h=0;const double cr=WD[here].crat;if(cr<=0)return 0;
+  for(int k=0;k<4;k++){const double D=DC[k],cs=D*2.4;if(D<minL*3)continue;const int ci=(int)floor(e/cs),cj=(int)floor(n/cs);
+    for(int j=cj-1;j<=cj+1;j++)for(int i=ci-1;i<=ci+1;i++){const uint32_t s=seed+900u+(uint32_t)k*7u;if(hash2f(i,j,s)>0.55*cr)continue;
+      const double r=D*(0.22+0.28*hash2f(i,j,s+1)),x0=(i+0.2+0.6*hash2f(i,j,s+2))*cs,y0=(j+0.2+0.6*hash2f(i,j,s+3))*cs,q=hyp2(e-x0,n-y0)/r;if(q>2.4)continue;
+      const double worn=0.25+0.75*hash2f(i,j,s+4),dep=0.36*r*worn,rim=0.08*r*worn; /* fresh ones are a fifth as deep as they are wide */
+      h+=q<1?(rim+dep)*q*q-dep:rim*(exp(-(q-1)*3.2)-0.0113*(q-1)/1.4);}}
+  return h;}
+static double groundRaw(double e,double n,double minL){
+  const double rl=WD[here].relief;double big=0,small=0;int k=0;
+  for(double L=4096;L>=0.5;L*=0.5,k++){if(L<2*minL)break;const double a=rl*0.034*pow(L,0.97)*(vn2(e/L+k*17.3,n/L-k*9.1,seed+(uint32_t)k)-0.5);if(L>2)big+=a;else small+=a;}
+  big+=craterField(e,n,minL);
+  if(WD[here].b==MARS&&minL<1.2)small+=0.05*sin(TAU*(e*0.86+n*0.5+5*vn2(e/23,n/23,seed+77))/3.4)*vn2(e/60,n/60,seed+78); /* wind ripples */
+  const double w=smooth(13,42,hyp2(e,n));return lerp(padH,big,w)+small;} /* a level pad where you start */
+/* nested grids round you: 0.25 m cells out to 8 m, doubling twelve times to 32 km */
+#define TN 64
+#define TL 13
+static float tH[TL][TN+1][TN+1],tO[TL][TN+1][TN+1],tT[TL][TN+1][TN+1],tGx[TL][TN+1][TN+1],tGy[TL][TN+1][TN+1],tB[TL][TN+1][TN+1],tA[TL][TN+1][TN+1]; /* height, with rocks, shadow top, slopes, bent height, tint */
+static int tcx[TL],tcy[TL],tValid=0;
+static inline double tStep(int k){return 0.25*(double)(1<<k);}
+/* rocks (trees on Earth): two hashed scatters, small and big */
+typedef struct{double e,n,r;uint32_t h;}Rock;
+static const double RCELL[2]={3.0,24.0};
+static int rockAt(int big,int i,int j,Rock*o){const uint32_t s=seed+(big?501u:401u);double p=WD[here].rock;if(big)p=WD[here].b==EARTH?0.35:p*0.7;
+  if(hash2f(i,j,s)>p)return 0;const double c=RCELL[big],f=hash2f(i,j,s+1);
+  o->r=big?(WD[here].b==EARTH?0.2+0.14*f:0.7+1.9*f*f*f):0.07+0.36*f*f*f;o->e=(i+0.15+0.7*hash2f(i,j,s+2))*c;o->n=(j+0.15+0.7*hash2f(i,j,s+3))*c;o->h=(uint32_t)(hash2f(i,j,s+4)*4294967040.0);
+  return hyp2(o->e,o->n)>(big?17:3.5);}
+#define ROCKH 0.75
+static double landerE=0,landerN=0;
+static double occluder(double e,double n,double h,double step){ /* ground with the rocks, crowns and lander on it, for shadows */
+  double o=h;if(step>2.1)return o;
+  for(int big=step>0.6?1:0;big<2;big++){const double c=RCELL[big];const int ci=(int)floor(e/c),cj=(int)floor(n/c);
+    for(int j=cj-1;j<=cj+1;j++)for(int i=ci-1;i<=ci+1;i++){Rock r;if(!rockAt(big,i,j,&r))continue;
+      if(big&&WD[here].b==EARTH){const double H=r.r*26,q=hyp2(e-r.e,n-r.n)/(r.r*7);if(q<1)o=maxd(o,h+H*(1-0.75*q));continue;}
+      const double q=hyp2(e-r.e,n-r.n)/r.r;if(q<1)o=maxd(o,h+r.r*ROCKH*sqrt(1-q*q));}}
+  return o;}
+static double tintAt(double e,double n){return smooth(0.3,0.72,0.5*vn2(e/37,n/37,seed+30)+0.3*vn2(e/7,n/7,seed+31)+0.2*vn2(e/240,n/240,seed+32));}
+static void terrainCenter(double e,double n){
+  static float nh[TN+1][TN+1],no[TN+1][TN+1],na[TN+1][TN+1];
+  for(int k=0;k<TL;k++){const double s=tStep(k);const int cx=2*(int)floor(e/(2*s)+0.5),cy=2*(int)floor(n/(2*s)+0.5);if(tValid&&cx==tcx[k]&&cy==tcy[k])continue;
+    const int dx=cx-tcx[k],dy=cy-tcy[k];
+    for(int j=0;j<=TN;j++)for(int i=0;i<=TN;i++){const int oi=i+dx,oj=j+dy;
+      if(tValid&&oi>=0&&oj>=0&&oi<=TN&&oj<=TN){nh[j][i]=tH[k][oj][oi];no[j][i]=tO[k][oj][oi];na[j][i]=tA[k][oj][oi];continue;}
+      const double x=(cx+i-TN/2)*s,y=(cy+j-TN/2)*s,h=groundRaw(x,y,s);nh[j][i]=(float)h;no[j][i]=(float)occluder(x,y,h,s);na[j][i]=(float)tintAt(x,y);}
+    memcpy(tH[k],nh,sizeof nh);memcpy(tO[k],no,sizeof no);memcpy(tA[k],na,sizeof na);tcx[k]=cx;tcy[k]=cy;
+    for(int j=0;j<=TN;j++)for(int i=0;i<=TN;i++){const int a=i>0?i-1:0,b=i<TN?i+1:TN,c=j>0?j-1:0,d=j<TN?j+1:TN;
+      tGx[k][j][i]=(nh[j][b]-nh[j][a])/(float)((b-a)*s);tGy[k][j][i]=(nh[d][i]-nh[c][i])/(float)((d-c)*s);}}
+  tValid=1;}
+static inline int tLevel(double e,double n,double*fi,double*fj){ /* finest grid with e,n inside, and where in it */
+  for(int k=0;k<TL;k++){const double s=tStep(k),x=e/s-tcx[k]+TN/2,y=n/s-tcy[k]+TN/2;if(x>=0&&y>=0&&x<TN&&y<TN){*fi=x;*fj=y;return k;}}
+  return -1;}
+static inline double bil(float g[TN+1][TN+1],double x,double y){const int i=(int)x,j=(int)y;const double u=x-i,v=y-j;
+  return (g[j][i]*(1-u)+g[j][i+1]*u)*(1-v)+(g[j+1][i]*(1-u)+g[j+1][i+1]*u)*v;}
+/* height of the ground as drawn (the same two triangles per cell) */
+static double meshH(double e,double n){
+  const double s=0.25,x=e/s,y=n/s;const int i=(int)floor(x),j=(int)floor(y);const double u=x-i,v=y-j;double h[4];
+  const int a=i-tcx[0]+TN/2,b=j-tcy[0]+TN/2;
+  if(tValid&&a>=0&&b>=0&&a<TN&&b<TN){h[0]=tH[0][b][a];h[1]=tH[0][b][a+1];h[2]=tH[0][b+1][a];h[3]=tH[0][b+1][a+1];}
+  else for(int q=0;q<4;q++)h[q]=groundRaw((i+(q&1))*s,(j+(q>>1))*s,s);
+  return u>v?h[0]+(h[1]-h[0])*u+(h[3]-h[1])*v:h[0]+(h[3]-h[2])*u+(h[2]-h[0])*v;}
+static double gkN[2];static int gkRock;   /* what groundH found: the way out of the rock you ran into */
+static double groundH(double e,double n){
+  double g=meshH(e,n);gkRock=0;
+  for(int big=0;big<2;big++){const double c=RCELL[big];const int ci=(int)floor(e/c),cj=(int)floor(n/c);
+    for(int j=cj-1;j<=cj+1;j++)for(int i=ci-1;i<=ci+1;i++){Rock r;if(!rockAt(big,i,j,&r))continue;const double dx=e-r.e,dy=n-r.n,d=hyp2(dx,dy);if(d>=r.r)continue;
+      const double h=meshH(r.e,r.n)+(big&&WD[here].b==EARTH?9:r.r*ROCKH*sqrt(1-d*d/(r.r*r.r)));if(h>g){g=h;gkRock=1;gkN[0]=d>1e-6?dx/d:1;gkN[1]=d>1e-6?dy/d:0;}}}
+  {const double dx=e-landerE,dy=n-landerN,d=hyp2(dx,dy);if(d<2.3){g=maxd(g,padH+4);gkRock=1;gkN[0]=dx/maxd(d,1e-6);gkN[1]=dy/maxd(d,1e-6);}}
+  return g;}
+static void slopeAt(double e,double n,double*gx,double*gy){const double q=0.45;*gx=(meshH(e+q,n)-meshH(e-q,n))/(2*q);*gy=(meshH(e,n+q)-meshH(e,n-q))/(2*q);}
+
+/* ---- dust: every grain flies the parabola its world gives it ---- */
+typedef struct{double p[3],v[3],t,life,sz,g,air;}Dust;
+#define MAXDUST 900
+static Dust dust[MAXDUST];static int nDust=0;
+static void dustAdd(const double*p,const double*v,double g,double air,double sz){if(nDust>=MAXDUST)return;Dust*d=&dust[nDust++];memcpy(d->p,p,sizeof d->p);memcpy(d->v,v,sizeof d->v);d->t=0;d->life=mind(40,2.6*maxd(v[2],0.1)/g+0.3);d->sz=sz;d->g=g;d->air=air;}
+static void dustKick(double e,double n,double u,double hit,const double*drift,double g,double air){
+  const int c=(int)clampd(4+hit*9,3,26);for(int i=0;i<c;i++){const double a=rnd(0,TAU),s=rnd(0.15,0.75)*(0.35+0.5*hit);const double p[3]={e+cos(a)*0.12,n+sin(a)*0.12,u+0.02},v[3]={cos(a)*s+drift[0]*0.35,sin(a)*s+drift[1]*0.35,rnd(0.2,0.9)*(0.3+0.45*hit)};
+    dustAdd(p,v,g,air,rnd(0.012,0.035));}}
+static void dustStep(double dt){int j=0;for(int i=0;i<nDust;i++){Dust*d=&dust[i];d->t+=dt;d->v[2]-=d->g*dt;if(d->air>0)for(int k=0;k<3;k++)d->v[k]*=exp(-dt*d->air*7);
+    for(int k=0;k<3;k++)d->p[k]+=d->v[k]*dt;if(d->t>d->life||(d->v[2]<0&&d->p[2]<meshH(d->p[0],d->p[1])))continue;if(i!=j)dust[j]=*d;j++;}nDust=j;}
+typedef struct{float e,n,c,s,left;}Print;
+#define MAXPRINT 1200
+static Print prints[MAXPRINT];static int nPrints=0;
+static void printAdd(double e,double n,double yaw,int left){Print*p=&prints[nPrints++%MAXPRINT];p->e=(float)e;p->n=(float)n;p->c=(float)cos(yaw);p->s=(float)sin(yaw);p->left=(float)left;}
+
+/* ---- the man ---- */
+enum{ST_STAND,ST_PUSH,ST_AIR,ST_DOWN};
+static const char*STN[]={"WALKING","PUSHING OFF","IN THE AIR","DOWN"};
+typedef struct{
+  int w;double g,air;                /* the world whose gravity this one feels */
+  double p[3],v[3],yaw;              /* p: where the soles are (e,n,u), m */
+  int st;double stT,tc,vIn,vOut,dv[2],dep,dep0;int both,crawling,running;
+  double tilt[2],om[2],mill;         /* lean e,n (rad), spin left over from the push (rad/s), how hard the arms are going */
+  double squat,charge,held,ru;       /* crouch depth m, jump charge 0..1 */
+  double foot[2][3],from[2][3],ph;int lead;
+  double airT,u0,apex,x0[2],lastAir,lastApex,lastLen;
+  double dist,watts,breath,gas,getup;int steps,falls,breathIn;
+}Man;
+static Man man[NW];
+typedef struct{double wx,wy,jz;int run,jump,crawl;}Ctl;
+static char toastS[96];static double toastT=0;
+static void toast(const char*s){snprintf(toastS,sizeof toastS,"%s",s);toastT=2.8;}
+#define JETN 60.0  /* N; cold nitrogen, Isp 70 s */
+static double footT=0;static double nowT(void){return footT;}
+static double footH(const Man*m,double e,double n){const double h=groundH(e,n);return h>m->p[2]+0.35?m->p[2]:h;} /* where a sole can rest: ground or rock, not a cliff */
+static double mSlope(const Man*m){double a,b;slopeAt(m->p[0],m->p[1],&a,&b);return m->v[0]*a+m->v[1]*b;}
+static void manReset(Man*m,int w,double e,double n){memset(m,0,sizeof*m);m->w=w;m->g=gravMid(w);m->air=WD[w].air;m->p[0]=e;m->p[1]=n;m->p[2]=m->ru=meshH(e,n);m->yaw=spawnYaw;m->gas=10;
+  for(int i=0;i<2;i++){const double s=i?0.13:-0.13;m->foot[i][0]=e+cos(m->yaw)*s;m->foot[i][1]=n-sin(m->yaw)*s;m->foot[i][2]=meshH(m->foot[i][0],m->foot[i][1]);memcpy(m->from[i],m->foot[i],sizeof m->foot[i]);}}
+static void startPush(Man*m,double vIn,double vOut,double tx,double ty,double tc,int both,double ge){
+  m->st=ST_PUSH;m->stT=0;m->tc=tc;m->vIn=vIn;m->vOut=vOut;m->both=both;m->dep0=0;
+  double dx=tx-m->v[0],dy=ty-m->v[1];const double l=hyp2(dx,dy),grip=MU*(vIn+vOut+ge*tc),legs=3.2*(tc+2*vOut/maxd(ge,0.05)),lim=mind(grip,legs); /* what friction allows, what legs can do */
+  if(l>lim){dx*=lim/l;dy*=lim/l;}m->dv[0]=dx;m->dv[1]=dy;
+  m->dep=clampd((vIn>0.2?vIn:vOut)*tc*0.34,0.03,0.42);}
+static void jumpNow(Man*m,const Ctl*c,double vIn,double ge,int loud){
+  const double vj=jumpV(maxd(ge,0),m->charge),wl=mind(1,hyp2(c->wx,c->wy)),th=wl>0.1?30*DEG:0;
+  const double up=vj*cos(th),fw=vj*sin(th)/maxd(wl,1e-9);m->squat=maxd(m->squat,0.02);
+  startPush(m,vIn,up,0,0,clampd(2*SUIT[suit].stroke*maxd(m->charge,0.2)/maxd(vj,0.4),0.12,0.6),1,ge);
+  m->dv[0]=wl>0.1?c->wx*fw:0;m->dv[1]=wl>0.1?c->wy*fw:0;m->dep0=m->squat;m->held=0;m->charge=0;if(loud)sndPush(vj);}
+static void fallDown(Man*m,int loud,const char*why){m->st=ST_DOWN;m->stT=0;m->falls++;m->getup=1.2+1.3/sqrt(maxd(m->g,0.12))+2.6*kgAll()*m->g/785;m->held=m->charge=0;
+  if(loud){sndFall();if(why)toast(why);}}
+static void plant(Man*m,int f,double hit,int loud){double*q=m->foot[f];q[2]=footH(m,q[0],q[1]);m->steps++;if(WD[here].b!=EARTH&&!gkRock)printAdd(q[0],q[1],m->yaw,f);
+  if(loud)sndBoot(hit,m->air>1?1:m->air>0?0.12:0,f?0.5:-0.5);if(hit>0.05&&WD[here].b!=EARTH)dustKick(q[0],q[1],q[2],hit,m->v,m->g,m->air);}
+static void manStep(Man*m,const Ctl*c,double dt,int loud){
+  const SuitDef*S=&SUIT[suit];const double mt=kgAll(),wl=hyp2(c->wx,c->wy);double jx=0,jy=0,jz=0;
+  if(jetsOn&&m->gas>0){const double a=JETN/mt;jz=c->jz*a;if(m->st==ST_AIR){jx=c->wx*a;jy=c->wy*a;}const double f=hyp3(jx,jy,jz)*mt;m->gas=maxd(0,m->gas-f*dt/(70*9.81));}
+  const double ge=m->g-jz;double vh=hyp2(m->v[0],m->v[1]),want=110;
+  m->stT+=dt;m->crawling=0;
+  if(m->st!=ST_DOWN){const double ty=wl>0.1?atan2(c->wx,c->wy):(firstPerson?camYaw:m->yaw),d=remainder(ty-m->yaw,TAU),rt=(m->st==ST_AIR?0.9:mind(6,2.5+2.5*sqrt(m->g/3)))*dt;m->yaw+=clampd(d,-rt,rt);}
+  if(m->st==ST_STAND&&ge<=0){m->st=ST_AIR;m->airT=0;m->u0=m->apex=m->p[2];m->x0[0]=m->p[0];m->x0[1]=m->p[1];m->both=1;}
+  if(m->st==ST_STAND){
+    m->running=0;const double vW=walkV(ge),vC=floatV(ge);
+    if(c->jump){m->held+=dt;m->charge=mind(1,m->held/maxd(0.45,1.05*sqrt(2*S->stroke/ge)));} /* you cannot squat faster than you fall */
+    else if(m->held>0){jumpNow(m,c,0,ge,loud);return;}
+    const int crawl=c->crawl&&!c->jump;m->crawling=crawl;
+    if(!crawl&&c->run&&wl>0.1&&!c->jump){startPush(m,0,lopeUp(ge),c->wx*runV(m->g),c->wy*runV(m->g),0.42,0,ge);m->running=1;m->ph=0;return;}
+    if(!crawl&&vh>vC*1.12+0.05){startPush(m,0,lopeUp(ge)*0.6,0,0,0.35,0,ge);m->running=1;return;} /* too fast to walk it off: keep hopping, shed speed at each touch */
+    const double sp=crawl?S->crawl:c->jump?vW*0.25:vW,tx=c->wx*sp,ty=c->wy*sp,am=crawl?1.2:mind(2.6,MU*ge*0.85);
+    double dx=tx-m->v[0],dy=ty-m->v[1];const double l=hyp2(dx,dy);if(l>am*dt){dx*=am*dt/l;dy*=am*dt/l;}m->v[0]+=dx;m->v[1]+=dy;
+    const double k=mind(1,dt*4);for(int i=0;i<2;i++){m->tilt[i]+=(clampd((i?dy:dx)/dt/maxd(ge,0.1),-0.35,0.35)*(l>1e-9?1:0)-m->tilt[i])*k;m->om[i]=0;}
+    m->squat+=((crawl?0.34:m->charge*S->stroke)-m->squat)*mind(1,dt*(crawl?4:14));
+    vh=hyp2(m->v[0],m->v[1]);want+=vh*(crawl?500:0.22*mt*ge+S->joint);
+  }else if(m->st==ST_PUSH){
+    const double f=dt/m->tc,s=clampd(m->stT/m->tc,0,1);m->v[0]+=m->dv[0]*f;m->v[1]+=m->dv[1]*f;vh=hyp2(m->v[0],m->v[1]);
+    m->squat=m->dep0>0?m->dep0*(1-s*s):m->dep*sin(M_PI*s);
+    const double lx=m->dv[0]/maxd(0.1,m->vIn+m->vOut+ge*m->tc),ly=m->dv[1]/maxd(0.1,m->vIn+m->vOut+ge*m->tc),k=mind(1,dt*7);m->tilt[0]+=(lx*0.8-m->tilt[0])*k;m->tilt[1]+=(ly*0.8-m->tilt[1])*k;
+    want+=m->running?runCost(m->g)*vh:400;
+    if(m->stT>=m->tc){m->squat=0;
+      if(m->vOut>0.02){const double push=hyp3(m->dv[0],m->dv[1],m->vOut);m->st=ST_AIR;m->stT=0;m->airT=0;m->v[2]=m->vOut+mSlope(m);m->u0=m->apex=m->p[2];m->x0[0]=m->p[0];m->x0[1]=m->p[1];
+        for(int i=0;i<2;i++)m->om[i]=m->om[i]*0.2+gauss()*0.037*push; /* nobody pushes exactly through their own middle */
+        if(!m->both){m->lead=1-m->lead;m->steps++;}}
+      else{m->st=ST_STAND;m->stT=0;}}
+  }else if(m->st==ST_AIR){
+    m->airT+=dt;m->v[0]+=jx*dt;m->v[1]+=jy*dt;m->v[2]-=ge*dt;
+    if(m->air>0){const double sp=len3(m->v),k=0.5*m->air*0.8*sp/mt*dt;for(int i=0;i<3;i++)m->v[i]*=1-k;}
+    const double au=jetsOn?0.8:S->auth;double mill=0;for(int i=0;i<2;i++){const double co=clampd(-m->om[i]-1.5*m->tilt[i],-au,au);m->tilt[i]+=(m->om[i]+co)*dt;mill+=fabs(co)/au;}
+    if(jetsOn)for(int i=0;i<2;i++)m->om[i]*=exp(-dt*1.5);
+    m->mill+=(mind(1,mill*0.8)-m->mill)*mind(1,dt*3);if(m->p[2]>m->apex)m->apex=m->p[2];
+    if(c->jump){m->held+=dt;m->charge=mind(1,m->held/0.5);}else m->held=m->charge=0;
+    m->squat+=((m->both?0.10:0.04)-m->squat)*mind(1,dt*4);want+=200*m->mill;
+  }else{ /* DOWN */
+    const double l=hyp2(m->v[0],m->v[1]),f=mind(l,MU*m->g*dt);if(l>1e-9){m->v[0]-=m->v[0]/l*f;m->v[1]-=m->v[1]/l*f;}
+    const double s=m->stT/m->getup,tl=hyp2(m->tilt[0],m->tilt[1]);double dir[2]={sin(m->yaw),cos(m->yaw)};if(tl>0.05){dir[0]=m->tilt[0]/tl;dir[1]=m->tilt[1]/tl;}
+    const double tgt=s<0.6?1.45:1.45*(1-smooth(0.6,1,s)),k=mind(1,dt*(s<0.6?2.2*sqrt(maxd(m->g,0.25)):9));for(int i=0;i<2;i++)m->tilt[i]+=(dir[i]*tgt-m->tilt[i])*k;
+    m->squat+=((s<0.6?0.30:0.30*(1-smooth(0.6,1,s)))-m->squat)*mind(1,dt*6);want=450;
+    if(s>=1&&hyp2(m->v[0],m->v[1])<maxd(0.1,floatV(m->g))){m->st=ST_STAND;m->stT=0;m->tilt[0]=m->tilt[1]=m->om[0]=m->om[1]=0;}}
+  /* sideways: rocks are walls until you are above them, and something to kick off */
+  {const double ne=m->p[0]+m->v[0]*dt,nn=m->p[1]+m->v[1]*dt,h=groundH(ne,nn);
+    if(gkRock&&h-m->p[2]>(m->st==ST_AIR?0.15:0.38)){const double vn=m->v[0]*gkN[0]+m->v[1]*gkN[1];
+      if(vn<0){m->v[0]-=gkN[0]*vn;m->v[1]-=gkN[1]*vn;
+        if(c->jump&&(m->st==ST_AIR||m->st==ST_STAND)){const double vj=jumpV(0,0.7);m->v[0]+=gkN[0]*vj;m->v[1]+=gkN[1]*vj;m->v[2]=maxd(m->v[2],vj*0.25);m->held=m->charge=0;
+          if(m->st==ST_STAND){m->st=ST_AIR;m->airT=0;m->both=1;m->u0=m->apex=m->p[2];m->x0[0]=m->p[0];m->x0[1]=m->p[1];}if(loud){sndPush(vj);toast("KICKED OFF THE ROCK");}}}
+      m->p[0]+=gkN[0]*0.01;m->p[1]+=gkN[1]*0.01;}
+    else{m->p[0]=ne;m->p[1]=nn;}}
+  m->dist+=hyp2(m->v[0],m->v[1])*dt;
+  const double hg=groundH(m->p[0],m->p[1]);
+  if(m->st==ST_AIR){m->p[2]+=m->v[2]*dt;m->ru+=(m->p[2]-m->ru)*mind(1,dt*25);
+    if(m->p[2]<=hg&&m->v[2]<mSlope(m)+0.02){double gx,gy;slopeAt(m->p[0],m->p[1],&gx,&gy);const double nl=1/hyp3(gx,gy,1),n[3]={-gx*nl,-gy*nl,nl},vn=maxd(0,-dot3(m->v,n));
+      m->p[2]=hg;for(int i=0;i<3;i++)m->v[i]+=n[i]*vn;m->lastAir=m->airT;m->lastApex=m->apex-m->u0;m->lastLen=hyp2(m->p[0]-m->x0[0],m->p[1]-m->x0[1]);
+      vh=hyp2(m->v[0],m->v[1]);const double tl=hyp2(m->tilt[0],m->tilt[1]);
+      for(int f=0;f<2;f++)if(m->both||f==m->lead){m->foot[f][0]=m->p[0]+cos(m->yaw)*(f?0.13:-0.13)+m->v[0]*0.06;m->foot[f][1]=m->p[1]-sin(m->yaw)*(f?0.13:-0.13)+m->v[1]*0.06;plant(m,f,vn,loud);if(m->both)m->steps--;}
+      if(m->both)m->steps++;
+      if(tl>0.62){fallDown(m,loud,"SPUN TOO FAR: LANDED ON YOUR FACE");return;}
+      if(vn>7.5){fallDown(m,loud,"THAT WAS A HARD LANDING");return;}
+      for(int i=0;i<2;i++)m->om[i]*=0.2;
+      if(c->jump&&m->charge>0.05){jumpNow(m,c,vn,ge,loud);}
+      else if(c->run&&wl>0.1){startPush(m,vn,lopeUp(maxd(ge,0.02)),c->wx*runV(m->g),c->wy*runV(m->g),clampd(0.7/maxd(vh,1.2),0.16,0.45),0,ge);m->running=1;}
+      else if(vh>floatV(ge)*1.12+0.05){startPush(m,vn,lopeUp(maxd(ge,0.02))*0.6,0,0,clampd(0.7/maxd(vh,1.2),0.16,0.45),0,ge);m->running=1;}
+      else{startPush(m,vn,0,c->wx*walkV(ge),c->wy*walkV(ge),clampd(0.55/maxd(vn,0.6),0.14,0.6),m->both,ge);m->running=0;}}
+  }else{
+    const double ub=m->p[2]+m->v[2]*dt-0.5*ge*dt*dt,vb=m->v[2]-ge*dt;
+    if(hg>=ub||m->st==ST_DOWN||m->crawling){m->p[2]=hg;m->v[2]=mSlope(m);}
+    else if(ub-hg>0.07){m->st=ST_AIR;m->stT=0;m->airT=0;m->both=0;m->u0=m->apex=m->p[2];m->x0[0]=m->p[0];m->x0[1]=m->p[1];m->p[2]=ub;m->v[2]=vb;} /* the ground dropped away faster than you fall */
+    else{m->p[2]=ub;m->v[2]=vb;}
+    m->ru+=(m->p[2]-m->ru)*mind(1,dt*16);}
+  /* feet */
+  const double sy=sin(m->yaw),cy=cos(m->yaw);vh=hyp2(m->v[0],m->v[1]);
+  if(m->st==ST_STAND){
+    const double Fr=vh*vh/(maxd(ge,0.05)*LEG),sl=m->crawling?0.5:clampd(0.5*LEG*2.3*pow(maxd(Fr,0.01),0.3),0.22,0.85); /* Alexander's stride length rule */
+    double off=0;for(int f=0;f<2;f++){const double s=f?0.13:-0.13;off=maxd(off,hyp2(m->foot[f][0]-m->p[0]-cy*s,m->foot[f][1]-m->p[1]+sy*s));}
+    const int mv=vh>0.04||off>0.16;if(mv||m->ph>0){const int f=m->lead;const double s=f?0.13:-0.13,pace=vh>0.04?vh/sl:1.1*mind(1,sqrt(m->g/3)+0.3);m->ph+=pace*dt;
+      const double q=smooth(0,1,m->ph),ax=m->p[0]+cy*s+m->v[0]/maxd(vh,1e-6)*(vh>0.04?sl*0.5:0),ay=m->p[1]-sy*s+m->v[1]/maxd(vh,1e-6)*(vh>0.04?sl*0.5:0);
+      m->foot[f][0]=lerp(m->from[f][0],ax,q);m->foot[f][1]=lerp(m->from[f][1],ay,q);m->foot[f][2]=footH(m,m->foot[f][0],m->foot[f][1])+(0.05+0.05*mind(1,m->g/5))*sin(M_PI*clampd(m->ph,0,1));
+      if(m->ph>=1){plant(m,f,m->crawling?0.02:0.05+0.5*vh*mind(1,m->g/4),loud);m->lead=1-f;m->ph=mv?0:-1e-9;memcpy(m->from[m->lead],m->foot[m->lead],sizeof m->foot[0]);}}
+  }else if(m->st==ST_AIR||m->st==ST_PUSH){
+    const double tl=ge>0.01?(m->v[2]+sqrt(maxd(0,m->v[2]*m->v[2]+2*ge*maxd(0,m->p[2]-hg))))/ge:9,tot=m->airT+tl,s=m->st==ST_AIR?clampd(m->airT/maxd(tot,0.05),0,1):0,tu=m->both?0.22*sin(M_PI*s):0;
+    for(int f=0;f<2;f++){if(m->st==ST_PUSH&&(m->both||f==m->lead))continue;const double sd=f?0.13:-0.13;double fw,up;
+      if(m->both){fw=0.10*sin(M_PI*s);up=tu;}
+      else if(f==m->lead){fw=lerp(-0.42,0.34,smooth(0,0.75,s));up=0.30*sin(M_PI*clampd(s*1.1,0,1));if(m->st==ST_PUSH){fw=-0.4;up=0.2;}}
+      else{fw=lerp(-0.1,-0.45,smooth(0,0.5,s))+(m->st==ST_PUSH?0.3:0);up=0.10+0.16*s;}
+      const double t[3]={m->p[0]+cy*sd+sy*fw,m->p[1]-sy*sd+cy*fw,m->p[2]+up};for(int k=0;k<3;k++)m->foot[f][k]+=m->v[k]*dt+(t[k]-m->foot[f][k]-m->v[k]*dt)*mind(1,dt*9);}
+    for(int f=0;f<2;f++)memcpy(m->from[f],m->foot[f],sizeof m->foot[f]);m->ph=0;
+  }else for(int f=0;f<2;f++){const double s=f?0.13:-0.13;m->foot[f][0]+=(m->p[0]+cy*s-m->foot[f][0])*mind(1,dt*5);m->foot[f][1]+=(m->p[1]-sy*s-m->foot[f][1])*mind(1,dt*5);m->foot[f][2]=footH(m,m->foot[f][0],m->foot[f][1]);memcpy(m->from[f],m->foot[f],sizeof m->foot[f]);m->ph=0;}
+  if(m->st!=ST_AIR)m->mill*=exp(-dt*3);
+  m->watts+=(want-m->watts)*mind(1,dt/4);const double ef=clampd((m->watts-110)/900,0,1);m->breath+=dt*lerp(13,42,ef)/60*2;
+  if(m->breath>=1){m->breath-=1;m->breathIn=!m->breathIn;if(loud)sndBreath(m->breathIn,ef);}
+}
+
+/* ---- getting out, changing world, getting back in ---- */
+static int worldOf(int b){for(int w=0;w<NW;w++)if(WD[w].b==b)return w;return -1;}
+static void frameUp(void){toWorld(WD[here].b,fE,wE);toWorld(WD[here].b,fN,wN);toWorld(WD[here].b,fU,wU);}
+static void footCamera(void);
+static void footLand(int w){ /* pick a spot: morning light, dry land on Earth, Earth in the sky on the Moon; or right under the ship if it is close */
+  here=w;const int b=WD[w].b;double s[3],S[3],best[3]={0,0,1},bs=-1e9,cu[3]={-REL[b][0],-REL[b][1],-REL[b][2]};sub3(REL[SUN],REL[b],s);sunDist=len3(s)/AU;norm3(s);toBody(b,s,S);norm3(S);
+  static uint8_t*cls=NULL;if(b==EARTH&&!cls){cls=malloc(1024*512);earthClasses(cls);}
+  double q[3]={-S[1],S[0],0},r[3];if(len3(q)<1e-6)set3(q,1,0,0);norm3(q);cross3(S,q,r);
+  double E[3]={0,0,0};if(b==MOON){double e[3];sub3(REL[EARTH],REL[MOON],e);norm3(e);toBody(b,e,E);norm3(E);}
+  for(int el=20;el<=44;el+=4)for(int i=0;i<180;i++){const double a=TAU*i/180,c=cos(el*DEG),z=sin(el*DEG);double n[3];for(int k=0;k<3;k++)n[k]=S[k]*z+(q[k]*cos(a)+r[k]*sin(a))*c;
+    double sc=-0.02*abs(el-27)-0.6*fabs(n[2]);if(b==MOON){const double ee=asin(clampd(dot3(n,E),-1,1))/DEG;sc+=ee<8?-3+0.02*ee:-0.05*fabs(ee-10.5);}
+    if(b==EARTH){const double la=asin(n[2]),lo=atan2(n[1],n[0]);const int x=clampi((int)((lo+M_PI)/TAU*1024),0,1023),y=clampi((int)((M_PI/2-la)/M_PI*512),0,511);sc+=cls[y*1024+x]==1?0:-5;}
+    if(sc>bs){bs=sc;memcpy(best,n,sizeof best);}}
+  if(camFrame==b&&!onFoot&&surfAlt(b,REL[b])<BD[b].Req*0.25){double o[3];toBody(b,cu,o);const double k=BD[b].Req/BD[b].Rpol;o[2]*=k*k;norm3(o);if(dot3(o,S)>0.12)memcpy(best,o,sizeof best);}
+  memcpy(fU,best,sizeof fU);const double Z[3]={0,0,1};cross3(Z,fU,fE);if(len3(fE)<1e-6)set3(fE,1,0,0);norm3(fE);cross3(fU,fE,fN);norm3(fN);
+  siteR=meanR(b)*1000;seed=(uint32_t)(1000+w*131)+(uint32_t)(int)(fU[0]*40)*17u+(uint32_t)(int)(fU[2]*40)*29u;
+  double pad=0;padH=0;{double big=0;int k=0;for(double L=4096;L>2;L*=0.5,k++)big+=WD[here].relief*0.034*pow(L,0.97)*(vn2(k*17.3,-k*9.1,seed+(uint32_t)k)-0.5);pad=big;}padH=pad;
+  frameUp();const double sa=atan2(dot3(s,wE),dot3(s,wN));spawnYaw=sa+2.35; /* Sun behind one shoulder */
+  if(b==MOON){const double ea=atan2(dot3(E,fE),dot3(E,fN))+0.12;if(fabs(remainder(ea-sa,TAU))>1.2)spawnYaw=ea;} /* face the Earth */
+  landerE=sin(spawnYaw-0.5)*17;landerN=cos(spawnYaw-0.5)*17;
+  tValid=0;nDust=nPrints=0;terrainCenter(0,0);
+  for(int i=0;i<NW;i++){const int ww=five?i:w;const double off=five?(i-2)*2.4:0;manReset(&man[i],ww,cos(spawnYaw)*off,-sin(spawnYaw)*off);if(ww==w)man[i].g=gravAt(w,fU);}
+  if(!five)man[w]=man[0];
+  camYaw=spawnYaw+(five?0.35:-0.08);camPitch=five?-0.16:-0.15;target=b;
+  set3(camOff,0,0,0);camFrame=b;footCamera();
+  char t[96];snprintf(t,sizeof t,"%s   g = %.*f m/s2",WD[w].name,man[w].g<1?3:2,man[w].g);toast(t);
+}
+static void footIn(int b){const int w=worldOf(b);if(w<0){snprintf(toastS,sizeof toastS,"NO WALKING ON %s: TRY MERCURY, EARTH, MOON, MARS OR CERES",BD[b].name);toastT=2.8;return;}
+  if(touring)tourStop();
+  issRide=jumping=cruising=faceTarget=0;set3(vel,0,0,0);setZoom(1);audioInit();footLand(w);onFoot=1;sndQuindar();}
+static void footOut(void){if(!onFoot)return;onFoot=0;hideBody=-1;toastT=0;target=WD[here].b;auLayers(0,0,300,0);double o[3];parkOffset(target,o);camFrame=target;memcpy(camOff,o,sizeof o);placeCamera();
+  memcpy(CF,REL[target],sizeof CF);norm3(CF);set3(CU,0,0,1);orthoCam();}
+static void footFive(void){five=!five;if(five)camD=maxd(camD,11);else camD=mind(camD,5.5);footLand(here);if(five)toast("FIVE WORLDS AT ONCE: ONE SET OF KEYS");}
+
+/* ---- camera ---- */
+static double lF[3],lR[3],lU[3],cP[3];  /* camera axes and place in local e,n,u */
+static double bendAt(double de,double dn){return (de*de+dn*dn)/(2*siteR);}
+static void footCamera(void){
+  const Man*m=&man[here];double pv[3]={m->p[0],m->p[1],m->ru+1.25};double D=camD;
+  if(five){double lo=1e30,hi=-1e30,mu[3]={0,0,0};for(int i=0;i<NW;i++){for(int k=0;k<3;k++)mu[k]+=(k==2?man[i].ru:man[i].p[k])/NW;lo=mind(lo,man[i].ru);hi=maxd(hi,man[i].ru);}
+    pv[0]=mu[0];pv[1]=mu[1];pv[2]=(lo+hi)/2+1.1;}
+  set3(lF,sin(camYaw)*cos(camPitch),cos(camYaw)*cos(camPitch),sin(camPitch));set3(lR,cos(camYaw),-sin(camYaw),0);cross3(lR,lF,lU);
+  if(five)for(int i=0;i<NW;i++){/* back off until everyone, feet to label, is in the picture */
+    const double q[3]={man[i].p[0]-pv[0],man[i].p[1]-pv[1],man[i].ru+1.0-pv[2]},f=dot3(q,lF);D=maxd(D,maxd((fabs(dot3(q,lR))+1.0)*FOC/(HW*0.86),(fabs(dot3(q,lU))+1.5)*FOC/(HH*0.80))-f);}
+  if(firstPerson&&!five){const double tx=m->tilt[0],ty=m->tilt[1];cP[0]=pv[0]+sin(m->yaw)*0.1+tx*1.5;cP[1]=pv[1]+cos(m->yaw)*0.1+ty*1.5;cP[2]=m->ru+1.66-m->squat-0.75*(tx*tx+ty*ty);}
+  else{for(int k=0;k<3;k++)cP[k]=pv[k]-lF[k]*D;const double h=meshH(cP[0],cP[1])+0.35;if(cP[2]<h)cP[2]=h;}
+  /* hand the engine the same camera in world coordinates, so the sky is the real one */
+  const int b=WD[here].b;double pr[3],w0[3];normalPoint(b,fU,pr);toWorld(b,pr,w0);const double e=cP[0]-m->p[0],n=cP[1]-m->p[1];
+  for(int k=0;k<3;k++){camOff[k]=w0[k]+(wE[k]*e+wN[k]*n+wU[k]*cP[2])*1e-3;CF[k]=wE[k]*lF[0]+wN[k]*lF[1]+wU[k]*lF[2];CR[k]=wE[k]*lR[0]+wN[k]*lR[1]+wU[k]*lR[2];CU[k]=wE[k]*lU[0]+wN[k]*lU[1]+wU[k]*lU[2];}
+  placeCamera();}
+static Ctl footCtl(void){Ctl c;const double fw=K[KW]-K[KS],sd=K[KD]-K[KA],l=maxd(1,hyp2(fw,sd));c.wx=(sin(camYaw)*fw+cos(camYaw)*sd)/l;c.wy=(cos(camYaw)*fw-sin(camYaw)*sd)/l;c.run=K[KSHIFT];c.jump=K[KSPACE];c.crawl=K[KC];c.jz=K[KR]-K[KF];return c;}
+static void footUpdate(double dt){
+  footT+=dt;const int b=WD[here].b;hideBody=b;const double a=dt*1.6;camYaw+=(K[KRIGHT]-K[KLEFT])*a;camPitch=clampd(camPitch+(K[KUP]-K[KDOWN])*a,-1.35,1.45);
+  const Ctl c=footCtl();const Man*me=&man[here];const double p0=me->p[0],p1=me->p[1];
+  int n=(int)ceil(dt*240);if(n<1)n=1;
+  for(int i=0;i<n;i++)for(int w=0;w<NW;w++)if(five||w==here)manStep(&man[w],&c,dt/n,w==here);
+  dustStep(dt);terrainCenter(me->p[0],me->p[1]);
+  {const double de=(me->p[0]-p0)/siteR,dn=(me->p[1]-p1)/siteR;double o[3]={fU[0],fU[1],fU[2]};madd3(fU,fE,de);madd3(fU,fN,dn);madd3(fE,o,-de);madd3(fN,o,-dn);norm3(fU);madd3(fE,fU,-dot3(fE,fU));norm3(fE);cross3(fU,fE,fN);} /* you have walked round the curve a little */
+  man[here].g=gravAt(here,fU);
+  frameUp();footCamera();double s[3]={REL[SUN][0],REL[SUN][1],REL[SUN][2]};sunDist=len3(s)/AU;norm3(s);set3(sunL,dot3(s,wE),dot3(s,wN),dot3(s,wU));sunEl=asin(clampd(sunL[2],-1,1));
+  const double o[3]={0,0,0};sunI=sunVisible(o,b,-2);
+  static double alarm=0;alarm-=dt;if(me->st==ST_AIR&&hyp2(me->tilt[0],me->tilt[1])>0.5&&alarm<0){sndAlarm();alarm=1.2;}
+  const double gust=0.6+0.4*sin(nowT()*0.5)+0.25*sin(nowT()*1.7);const int jet=jetsOn&&me->gas>0&&(c.jz!=0||(me->st==ST_AIR&&hyp2(c.wx,c.wy)>0.1));
+  auLayers(0.020,b==EARTH?0.10*gust:b==MARS?0.022*gust:0,b==EARTH?380:210,jet?0.16:0);
+  if(toastT>0)toastT-=dt;curSpeed=len3(me->v)/1000;nearAlt=0;nearBody=b;
+}
+
+/* =====================================================================
+ *  ON FOOT: drawing. The scanline rasterizer lays down the ground, rocks and
+ *  men with a z-buffer and a triangle id per pixel; a threaded pass then
+ *  lights every pixel (both renderers; RAYTRACE adds per-pixel ground detail
+ *  and softer light). Shadows: one sweep down-sun across the height grids,
+ *  plus rays against the men's limbs.
+ * ===================================================================== */
+typedef struct{float n[3],c[3];uint8_t kind;}TriRec; /* 2 rock, 3 suit, 4 visor, 5 print, 6 glowing */
+enum{TK_ROCK=2,TK_SUIT,TK_VISOR,TK_PRINT,TK_GLOW};
+static TriRec*tr=NULL;static int nTr=0,capTr=0;
+typedef struct{double a[3],b[3],r;}Cap;typedef struct{double c[3],R;int i0,n;}CapG;
+static Cap caps[160];static int nCaps=0;static CapG capg[16];static int nCapg=0;
+static void camV(const double*p,double*o){ /* local point -> camera space, with the world's curve */
+  const double e=p[0]-cP[0],n=p[1]-cP[1],u=p[2]-bendAt(e,n)-cP[2];o[0]=e*lR[0]+n*lR[1]+u*lR[2];o[1]=e*lU[0]+n*lU[1]+u*lU[2];o[2]=e*lF[0]+n*lF[1]+u*lF[2];}
+static int recNew(const double*n,const double*c,int kind){if(nTr>=capTr){capTr=capTr?capTr*2:8192;tr=realloc(tr,sizeof(TriRec)*(size_t)capTr);}TriRec*t=&tr[nTr];for(int k=0;k<3;k++){t->n[k]=(float)n[k];t->c[k]=(float)c[k];}t->kind=(uint8_t)kind;return nTr++;}
+static void triL(const double*a,const double*b,const double*c,const double*col,int kind,int two){
+  double u[3],v[3],n[3],w[3];sub3(b,a,u);sub3(c,a,v);cross3(u,v,n);norm3(n);sub3(a,cP,w);if(dot3(n,w)>0){if(!two)return;for(int k=0;k<3;k++)n[k]=-n[k];}
+  double q[3][3];camV(a,q[0]);camV(b,q[1]);camV(c,q[2]);if(q[0][2]<NEAR&&q[1][2]<NEAR&&q[2][2]<NEAR)return;
+  curTri=recNew(n,col,kind);for(int i=0;i<3;i++){double*o=CV+i*VS;memcpy(o,q[i],sizeof q[i]);o[3]=o[4]=o[5]=0;o[6]=1;}tri3();}
+static void quadL(const double*a,const double*b,const double*c,const double*d,const double*col,int kind,int two){triL(a,b,c,col,kind,two);triL(a,c,d,col,kind,two);}
+static void basis(const double*ax,double*u,double*v){double t[3]={0,0,1};if(fabs(ax[2])>0.9)set3(t,1,0,0);cross3(t,ax,u);norm3(u);cross3(ax,u,v);}
+static void limb(const double*a,const double*b,double ra,double rb,int seg,const double*col,int capsToo){
+  double ax[3],u[3],v[3];sub3(b,a,ax);norm3(ax);basis(ax,u,v);double P[2][9][3];
+  for(int i=0;i<=seg;i++){const double t=TAU*i/seg,c=cos(t),s=sin(t);for(int k=0;k<3;k++){P[0][i][k]=a[k]+(u[k]*c+v[k]*s)*ra;P[1][i][k]=b[k]+(u[k]*c+v[k]*s)*rb;}}
+  for(int i=0;i<seg;i++){quadL(P[0][i],P[0][i+1],P[1][i+1],P[1][i],col,TK_SUIT,0);triL(a,P[0][i+1],P[0][i],col,TK_SUIT,0);triL(b,P[1][i],P[1][i+1],col,TK_SUIT,0);}
+  if(capsToo&&nCaps<160){Cap*q=&caps[nCaps++];memcpy(q->a,a,sizeof q->a);memcpy(q->b,b,sizeof q->b);q->r=(ra+rb)/2;}}
+static void boxL(const double*c,const double*x,const double*y,const double*z,double hx,double hy,double hz,const double*col,int kind){
+  double P[8][3];for(int i=0;i<8;i++)for(int k=0;k<3;k++)P[i][k]=c[k]+x[k]*(i&1?hx:-hx)+y[k]*(i&2?hy:-hy)+z[k]*(i&4?hz:-hz);
+  static const int F[6][4]={{0,2,3,1},{4,5,7,6},{0,1,5,4},{2,6,7,3},{0,4,6,2},{1,3,7,5}};for(int f=0;f<6;f++)quadL(P[F[f][0]],P[F[f][1]],P[F[f][2]],P[F[f][3]],col,kind,0);}
+static void capAdd(const double*a,const double*b,double r){if(nCaps>=160)return;Cap*q=&caps[nCaps++];memcpy(q->a,a,sizeof q->a);memcpy(q->b,b,sizeof q->b);q->r=r;}
+static void groupBegin(void){if(nCapg<16)capg[nCapg].i0=nCaps;}
+static void groupEnd(void){if(nCapg>=16)return;CapG*g=&capg[nCapg];g->n=nCaps-g->i0;if(g->n<=0)return;set3(g->c,0,0,0);for(int i=0;i<g->n;i++)for(int k=0;k<3;k++)g->c[k]+=(caps[g->i0+i].a[k]+caps[g->i0+i].b[k])/(2*g->n);
+  g->R=0;for(int i=0;i<g->n;i++){const Cap*q=&caps[g->i0+i];double d[3];sub3(q->a,g->c,d);g->R=maxd(g->R,len3(d)+q->r);sub3(q->b,g->c,d);g->R=maxd(g->R,len3(d)+q->r);}nCapg++;}
+static void elbow(const double*a,const double*b,double l1,double l2,const double*hint,double*mid,double*end){ /* two-bone joint, bending toward hint */
+  double d[3];sub3(b,a,d);double l=len3(d);const double mx=(l1+l2)*0.999;if(l>mx){for(int k=0;k<3;k++)d[k]*=mx/l;l=mx;}if(l<0.08)l=0.08;for(int k=0;k<3;k++)end[k]=a[k]+d[k];norm3(d);
+  const double x=(l1*l1-l2*l2+l*l)/(2*l),h=sqrt(maxd(0,l1*l1-x*x));double p[3];const double q=dot3(hint,d);for(int k=0;k<3;k++)p[k]=hint[k]-d[k]*q;norm3(p);for(int k=0;k<3;k++)mid[k]=a[k]+d[k]*x+p[k]*h;}
+static void drawMan(const Man*m,int isMe){
+  static const double WHITE[3]={226,226,220},GREY[3]={128,130,134},DARK[3]={62,64,70},GOLD[3]={255,196,84};
+  const uint32_t wc=WCOL[m->w];const double ST[3]={(double)((wc>>16)&255),(double)((wc>>8)&255),(double)(wc&255)};
+  const double f0[3]={sin(m->yaw),cos(m->yaw),0},r0[3]={cos(m->yaw),-sin(m->yaw),0};
+  /* up along the body: the lean turns it */
+  double up[3]={0,0,1},tl=hyp2(m->tilt[0],m->tilt[1]);if(tl>1e-4){const double s=sin(tl)/tl;set3(up,m->tilt[0]*s,m->tilt[1]*s,cos(tl));}
+  double crawlK=0;if(m->crawling)crawlK=clampd(m->squat/0.34,0,1);if(crawlK>0){double t[3]={up[0]+f0[0]*2.6*crawlK,up[1]+f0[1]*2.6*crawlK,up[2]};norm3(t);memcpy(up,t,sizeof up);}
+  double f[3],r[3];{const double q=dot3(f0,up);for(int k=0;k<3;k++)f[k]=f0[k]-up[k]*q;norm3(f);cross3(f,up,r);norm3(r);}
+  /* hips: over the feet on the ground, about the middle in the air */
+  double hip[3];if(m->st==ST_AIR)for(int k=0;k<3;k++)hip[k]=(k==2?m->ru+COMH:m->p[k])-up[k]*(0.10+m->squat*0.3);
+  else{const double h=LEG-0.015-m->squat*(m->st==ST_DOWN?2.0:1.0)*(m->crawling?0.8:1),bob=m->st==ST_STAND?0.03*fabs(sin(M_PI*m->ph))*mind(1,hyp2(m->v[0],m->v[1])*2):0;for(int k=0;k<3;k++)hip[k]=(k==2?m->ru:m->p[k])+up[k]*(m->crawling||m->st==ST_DOWN?0:maxd(h,0.3));
+    if(m->crawling||m->st==ST_DOWN)hip[2]=m->ru+maxd(h,0.28);hip[2]+=bob-0.015;}
+  double ch[3],hd[3],nk[3];for(int k=0;k<3;k++){ch[k]=hip[k]+up[k]*0.34;nk[k]=hip[k]+up[k]*0.56;hd[k]=hip[k]+up[k]*0.73+f[k]*0.03;}
+  groupBegin();const int hideTop=isMe&&firstPerson&&!five;
+  if(!hideTop){
+    boxL(ch,r,f,up,0.23,0.15,0.25,WHITE,TK_SUIT);double pk[3],ba[3];for(int k=0;k<3;k++){pk[k]=ch[k]-f[k]*0.26+up[k]*0.0;ba[k]=ch[k]+f[k]*0.17+up[k]*0.03;}
+    boxL(pk,r,f,up,0.20,0.12,0.28,WHITE,TK_SUIT);boxL(ba,r,f,up,0.11,0.04,0.08,GREY,TK_SUIT);
+    double sb[3];for(int k=0;k<3;k++)sb[k]=pk[k]+up[k]*0.285;boxL(sb,r,f,up,0.203,0.123,0.02,ST,TK_SUIT);double hb[3];for(int k=0;k<3;k++)hb[k]=hip[k]+up[k]*0.03;boxL(hb,r,f,up,0.185,0.125,0.085,WHITE,TK_SUIT);
+    /* helmet: a faceted ball, gold where the visor is */
+    double P[7][11][3];for(int j=0;j<7;j++)for(int i=0;i<=10;i++){const double a=M_PI*j/6,b=TAU*i/10;for(int k=0;k<3;k++)P[j][i][k]=hd[k]+(up[k]*cos(a)+(f[k]*cos(b)+r[k]*sin(b))*sin(a))*0.185;}
+    for(int j=0;j<6;j++)for(int i=0;i<10;i++){const double a=M_PI*(j+0.5)/6,b=TAU*(i+0.5)/10;const int vis=cos(b)*sin(a)>0.52&&cos(a)>-0.62&&cos(a)<0.75;quadL(P[j][i],P[j][i+1],P[j+1][i+1],P[j+1][i],vis?GOLD:WHITE,vis?TK_VISOR:TK_SUIT,0);}}
+  for(int s=-1;s<=1;s+=2){double b1[3],b2[3],c1[3],c2[3];for(int k=0;k<3;k++){b1[k]=ch[k]-f[k]*0.26+r[k]*s*0.09-up[k]*0.16;b2[k]=b1[k]+up[k]*0.32;c1[k]=hip[k]+r[k]*s*0.09;c2[k]=c1[k]+up[k]*0.46;}capAdd(b1,b2,0.11);capAdd(c1,c2,0.125);}capAdd(hd,hd,0.17);
+  /* legs */
+  for(int s=0;s<2;s++){double h[3],kn[3],an[3],ft[3],hint[3];const double sd=s?0.11:-0.11;for(int k=0;k<3;k++){h[k]=hip[k]+r[k]*sd;hint[k]=f[k]+up[k]*0.05;}
+    memcpy(ft,m->foot[s],sizeof ft);ft[2]+=0.10;if(m->st==ST_AIR)for(int k=0;k<3;k++){/* the legs go round with a tumbling body */
+      const double q=smooth(0.15,0.7,tl);double tf=hip[k]+r[k]*sd-up[k]*(LEG-0.16);ft[k]=lerp(ft[k],tf,q);}
+    if(m->st==ST_DOWN||m->crawling)for(int k=0;k<3;k++){double tf=hip[k]+r[k]*sd*1.4-up[k]*0.62;ft[k]=k==2?maxd(m->ru+0.1,tf):tf;}
+    elbow(h,ft,0.415,0.405,hint,kn,an);limb(h,kn,0.105,0.085,6,WHITE,1);limb(kn,an,0.085,0.075,6,WHITE,1);
+    double kb[3]={kn[0],kn[1],kn[2]};boxL(kb,r,f,up,0.075,0.085,0.05,GREY,TK_SUIT);
+    const double lift=m->foot[s][2]-meshH(m->foot[s][0],m->foot[s][1]);double bf[3]={f0[0],f0[1],0},bu[3]={0,0,1};if(m->st==ST_AIR||lift>0.03||m->st==ST_DOWN||m->crawling){for(int k=0;k<3;k++){bf[k]=f[k]*0.95-up[k]*0.25;}norm3(bf);double br[3];cross3(bf,up,br);norm3(br);cross3(br,bf,bu);}
+    double bc[3],br2[3];cross3(bf,bu,br2);for(int k=0;k<3;k++)bc[k]=an[k]+bf[k]*0.055-bu[k]*0.045;boxL(bc,br2,bf,bu,0.062,0.155,0.052,DARK,TK_SUIT);}
+  /* arms: swing against the legs, reach out when landing, windmill against a spin */
+  const double vh=hyp2(m->v[0],m->v[1]),sw=m->st==ST_STAND?sin(M_PI*m->ph)*(m->lead?1:-1)*mind(0.5,vh*0.5):m->st==ST_AIR&&!m->both?(m->lead?0.35:-0.35):0;
+  const double rise=m->st==ST_AIR&&m->both?0.55:m->st==ST_PUSH&&m->both?0.35:0.06,tm=nowT()*7.5;
+  for(int s=0;s<2;s++){double sh[3],el[3],ha[3],hint[3],t[3];const double sg=s?1:-1;for(int k=0;k<3;k++)sh[k]=ch[k]+r[k]*0.275*sg+up[k]*0.17;
+    const double wa=tm*sg+(s?0:M_PI),q=m->mill*smooth(0.15,0.7,m->mill);
+    for(int k=0;k<3;k++){const double rest=f[k]*(0.24+sw*sg*0.6)+r[k]*sg*(0.14+rise*0.45)-up[k]*(0.40-rise*0.75),wind=(f[k]*cos(wa)+up[k]*sin(wa))*0.5+r[k]*sg*0.18;t[k]=sh[k]+lerp(rest,wind,q);hint[k]=-up[k]*0.7-f[k]*0.5+r[k]*sg*0.5;}
+    if(m->crawling||m->st==ST_DOWN){const double ps=m->crawling?0.22*sin(M_PI*(m->ph+(s==m->lead?0:1))):0;for(int k=0;k<2;k++)t[k]=sh[k]+f0[k]*(0.30+ps)+r0[k]*sg*0.06;t[2]=m->ru+0.06;}
+    boxL(sh,r,f,up,0.075,0.10,0.095,WHITE,TK_SUIT);elbow(sh,t,0.30,0.30,hint,el,ha);limb(sh,el,0.085,0.07,6,WHITE,1);limb(el,ha,0.07,0.055,6,WHITE,1);double hc[3];for(int k=0;k<3;k++)hc[k]=ha[k];boxL(hc,r,f,up,0.045,0.055,0.055,GREY,TK_SUIT);
+    double bd[3],bx[3];for(int k=0;k<3;k++){bd[k]=lerp(sh[k],el[k],0.45);bx[k]=lerp(sh[k],el[k],0.62);}limb(bd,bx,0.088,0.086,6,ST,0);}
+  if(m->crawling)for(int s=0;s<2;s++){/* a hand pick in each glove */
+    const double ps=0.22*sin(M_PI*(m->ph+(s==m->lead?0:1)));double a[3],b[3];for(int k=0;k<2;k++){a[k]=ch[k]+r0[k]*0.33*(s?1:-1)+f0[k]*(0.42+ps);b[k]=a[k]+f0[k]*0.1;}a[2]=m->ru+0.26;b[2]=m->ru-0.05;limb(a,b,0.014,0.006,4,DARK,0);}
+  groupEnd();}
+/* icosahedron and octahedron for rocks and crowns */
+static void lumpL(const double*c,double rx,double ry,uint32_t h,double yaw,const double*col,int fine,double rough){
+  static const double t=1.6180339887498949;static const double IV[12][3]={{-1,t,0},{1,t,0},{-1,-t,0},{1,-t,0},{0,-1,t},{0,1,t},{0,-1,-t},{0,1,-t},{t,0,-1},{t,0,1},{-t,0,-1},{-t,0,1}};
+  static const uint8_t IF[20][3]={{0,11,5},{0,5,1},{0,1,7},{0,7,10},{0,10,11},{1,5,9},{5,11,4},{11,10,2},{10,7,6},{7,1,8},{3,9,4},{3,4,2},{3,2,6},{3,6,8},{3,8,9},{4,9,5},{2,4,11},{6,2,10},{8,6,7},{9,8,1}};
+  static const double OV[6][3]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};static const uint8_t OF[8][3]={{0,2,4},{2,1,4},{1,3,4},{3,0,4},{2,0,5},{1,2,5},{3,1,5},{0,3,5}};
+  double P[12][3];const int nv=fine?12:6,nf=fine?20:8;const double cy=cos(yaw),sy=sin(yaw);
+  for(int i=0;i<nv;i++){const double*v=fine?IV[i]:OV[i];const double q=(fine?1/1.902:1)*(1-rough*hash2f(i,(int)(h>>8),h&255)),x=v[0]*q*rx,y=v[1]*q*rx;P[i][0]=c[0]+x*cy-y*sy;P[i][1]=c[1]+x*sy+y*cy;P[i][2]=c[2]+v[2]*q*ry;}
+  for(int i=0;i<nf;i++){const uint8_t*q=fine?IF[i]:OF[i];triL(P[q[0]],P[q[1]],P[q[2]],col,TK_ROCK,0);}}
+static void drawRocks(void){
+  for(int big=0;big<2;big++){const double c=RCELL[big],R=big?520:34;const int ci=(int)floor(cP[0]/c),cj=(int)floor(cP[1]/c),n=(int)(R/c);
+    for(int j=cj-n;j<=cj+n;j++)for(int i=ci-n;i<=ci+n;i++){const double ex=(i+0.5)*c-cP[0],ey=(j+0.5)*c-cP[1],d=hyp2(ex,ey);if(d>R)continue;
+      if(d>c*2&&(ex*lF[0]+ey*lF[1])<-c)continue;Rock r;if(!rockAt(big,i,j,&r)||r.r*FOC/maxd(d,1)<0.7)continue;
+      double fi,fj;const int k=tLevel(r.e,r.n,&fi,&fj);if(k<0)continue;const double h=d<9?meshH(r.e,r.n):bil(tH[k],fi,fj),sh=0.8+0.35*((r.h>>4)&255)/255.0;
+      if(big&&WD[here].b==EARTH){const double H=r.r*26;const double B[3]={96,74,52},L[3]={52*sh,96*sh,40*sh};double a[3]={r.e,r.n,h-0.3},b[3]={r.e,r.n,h+H*0.5};limb(a,b,r.r,r.r*0.5,5,B,0);
+        double q[3]={r.e,r.n,h+H*0.55};lumpL(q,r.r*7.5,H*0.36,r.h,r.h*1e-6,L,d<220,0.22);q[2]=h+H*0.78;lumpL(q,r.r*5,H*0.26,r.h+9,r.h*2e-6,L,d<120,0.22);continue;}
+      double col[3];for(int q=0;q<3;q++)col[q]=WD[here].b==EARTH?118*sh:lerp(WD[here].alb[q],WD[here].alb2[q],0.45)*sh*1.12;
+      const double p[3]={r.e,r.n,h+0.02*r.r};lumpL(p,r.r*1.06,r.r*ROCKH*1.04,r.h,r.h*1e-6,col,d<r.r*70,0.24);}}}
+static void drawProps(void){
+  static const double RED[3]={214,60,44},WHT[3]={232,232,228},FOIL[3]={196,150,70},GR[3]={150,152,158},DK[3]={58,60,66},OR[3]={255,132,40};
+  const double X[3]={1,0,0},Y[3]={0,1,0},Z[3]={0,0,1};
+  if(hyp3(cP[0]-landerE,cP[1]-landerN,cP[2]-padH)<1500){ /* the ride down */
+    groupBegin();const double h=meshH(landerE,landerN);double c[3]={landerE,landerN,h+1.75};boxL(c,X,Y,Z,1.55,1.55,0.55,FOIL,TK_SUIT);c[2]=h+3.15;boxL(c,X,Y,Z,1.05,1.05,0.85,WHT,TK_SUIT);c[2]=h+4.2;boxL(c,X,Y,Z,0.5,0.5,0.2,GR,TK_SUIT);
+    const double w[3]={landerE+sin(spawnYaw+2.4)*0.1,landerN+cos(spawnYaw+2.4)*0.1-1.06,h+3.3};boxL(w,X,Y,Z,0.4,0.02,0.28,DK,TK_SUIT);
+    for(int i=0;i<4;i++){const double a=M_PI/4+i*M_PI/2,x=cos(a),y=sin(a);const double t[3]={landerE+x*1.7,landerN+y*1.7,h+1.7},b[3]={landerE+x*3.0,landerN+y*3.0,h+0.06},k[3]={landerE+x*1.1,landerN+y*1.1,h+1.2};limb(t,b,0.07,0.06,5,GR,1);limb(k,b,0.04,0.04,4,GR,0);const double q[3]={b[0],b[1],h+0.04};boxL(q,X,Y,Z,0.34,0.34,0.04,FOIL,TK_SUIT);}
+    const double a0[3]={landerE,landerN,h+1.8},a1[3]={landerE,landerN,h+3.3};capAdd(a0,a0,1.6);capAdd(a1,a1,1.2);groupEnd();}
+  if(!trackOn)return;
+  /* a 20 m pole banded every metre, and stakes every 10 m straight ahead */
+  const double pe=sin(spawnYaw+0.30)*12,pn=cos(spawnYaw+0.30)*12,ph=meshH(pe,pn);groupBegin();
+  if(hyp2(cP[0]-pe,cP[1]-pn)<900)for(int i=0;i<20;i++){const double a[3]={pe,pn,ph+i},b[3]={pe,pn,ph+i+1};const double r=i%5==4?0.085:0.06;limb(a,b,r,r,5,i%5==4?OR:i&1?RED:WHT,0);}
+  {const double a[3]={pe,pn,ph},b[3]={pe,pn,ph+20};capAdd(a,b,0.07);}groupEnd();
+  groupBegin();for(int i=1;i<=20;i++){const double e=sin(spawnYaw)*i*10+cos(spawnYaw)*4,n=cos(spawnYaw)*i*10-sin(spawnYaw)*4,d=hyp2(cP[0]-e,cP[1]-n);if(d>400)continue;const double h=meshH(e,n);const double a[3]={e,n,h-0.1},b[3]={e,n,h+(i%5?0.8:1.4)},q[3]={e+cos(spawnYaw)*0.17,n-sin(spawnYaw)*0.17,b[2]-0.11};
+    limb(a,b,0.02,0.02,4,WHT,d<40);const double F[3]={sin(spawnYaw),cos(spawnYaw),0},Rr[3]={cos(spawnYaw),-sin(spawnYaw),0};boxL(q,Rr,F,Z,0.16,0.008,0.10,i%5?OR:RED,TK_SUIT);}groupEnd();}
+static void drawPrints(void){const int n=nPrints<MAXPRINT?nPrints:MAXPRINT;const double C[3]={0,0,0};
+  for(int i=0;i<n;i++){const Print*p=&prints[i];const double d=hyp2(p->e-cP[0],p->n-cP[1]);if(d>45)continue;
+    for(int q=0;q<2;q++){const double a0=q?-0.12:-0.02,a1=q?-0.045:0.16,w=q?0.045:0.055;double P[4][3];static const int SG[4][2]={{0,-1},{1,-1},{1,1},{0,1}};
+      for(int k=0;k<4;k++){const double al=SG[k][0]?a1:a0,s=SG[k][1]*w;P[k][0]=p->e+p->s*al+p->c*s;P[k][1]=p->n+p->c*al-p->s*s;P[k][2]=meshH(P[k][0],P[k][1])+0.006+d*0.0012;}
+      quadL(P[0],P[3],P[2],P[1],C,TK_PRINT,1);}}}
+static void drawGround(void){
+  static double V[(TN+1)*(TN+1)][3];curTri=1;
+  for(int k=0;k<TL;k++){const double s=tStep(k);
+    for(int j=0;j<=TN;j++)for(int i=0;i<=TN;i++){double h=tH[k][j][i];const double e=(tcx[k]+i-TN/2)*s,n=(tcy[k]+j-TN/2)*s;
+      if(k<TL-1&&(i==0||j==0||i==TN||j==TN)){const double s2=s*2,x=e/s2-tcx[k+1]+TN/2,y=n/s2-tcy[k+1]+TN/2;if(x>=0&&y>=0&&x<=TN-1e-9&&y<=TN-1e-9)h=bil(tH[k+1],x,y);} /* stitch to the coarser ring */
+      const double de=e-cP[0],dn=n-cP[1],b=h-bendAt(de,dn);tB[k][j][i]=(float)b;const double u=b-cP[2];double*o=V[j*(TN+1)+i];
+      o[0]=de*lR[0]+dn*lR[1]+u*lR[2];o[1]=de*lU[0]+dn*lU[1]+u*lU[2];o[2]=de*lF[0]+dn*lF[1]+u*lF[2];}
+    int hx0=99,hx1=-1,hy0=99,hy1=-1;if(k>0){hx0=(tcx[k-1]-TN/2)/2-tcx[k]+TN/2;hx1=hx0+TN/2;hy0=(tcy[k-1]-TN/2)/2-tcy[k]+TN/2;hy1=hy0+TN/2;}
+    for(int j=0;j<TN;j++)for(int i=0;i<TN;i++){if(i>=hx0&&i<hx1&&j>=hy0&&j<hy1)continue;const double*a=V[j*(TN+1)+i],*b=V[j*(TN+1)+i+1],*c=V[(j+1)*(TN+1)+i+1],*d=V[(j+1)*(TN+1)+i];
+      if(a[2]<NEAR&&b[2]<NEAR&&c[2]<NEAR&&d[2]<NEAR)continue;
+#define PUT(o,q) do{memcpy(CV+(o)*VS,q,sizeof(double)*3);CV[(o)*VS+3]=CV[(o)*VS+4]=CV[(o)*VS+5]=0;CV[(o)*VS+6]=1;}while(0)
+      PUT(0,a);PUT(1,b);PUT(2,c);tri3();PUT(0,a);PUT(1,c);PUT(2,d);tri3();}}}
+/* how high the shadow stands over each grid point: sweep away from the Sun, coarse grids first */
+static void sweepShadows(void){
+  const double h=hyp2(sunL[0],sunL[1]);if(h<1e-6){for(int k=0;k<TL;k++)for(int j=0;j<=TN;j++)for(int i=0;i<=TN;i++)tT[k][j][i]=-1e9f;return;}
+  const double dx=sunL[0]/h,dy=sunL[1]/h,tn=sunL[2]/h;const int xm=fabs(dx)>=fabs(dy);const double mj=xm?dx:dy,mn=xm?dy:dx,fr=mn/fabs(mj);const int sg=mj>0?1:-1;
+  for(int k=TL-1;k>=0;k--){const double s=tStep(k),drop=s/fabs(mj)*tn;
+    for(int q=0;q<=TN;q++){const int a=sg>0?TN-q:q;for(int b=0;b<=TN;b++){const int i=xm?a:b,j=xm?b:a;double t=-1e9;const double nb=b+fr;const int na=a+sg;
+        if(na>=0&&na<=TN&&nb>=0&&nb<=TN){const int b0=mind(nb,TN-1),b1=b0+1;const double w=nb-b0;
+          const float T0=xm?tT[k][b0][na]:tT[k][na][b0],T1=xm?tT[k][b1][na]:tT[k][na][b1],O0=xm?tO[k][b0][na]:tO[k][na][b0],O1=xm?tO[k][b1][na]:tO[k][na][b1],H0=xm?tB[k][b0][na]-tH[k][b0][na]:tB[k][na][b0]-tH[k][na][b0],H1=xm?tB[k][b1][na]-tH[k][b1][na]:tB[k][na][b1]-tH[k][na][b1];
+          t=lerp(maxd(T0,O0+H0),maxd(T1,O1+H1),w)-drop;}
+        else if(k<TL-1){const double e=(tcx[k]+i-TN/2)*s,n=(tcy[k]+j-TN/2)*s,x=e/(2*s)-tcx[k+1]+TN/2,y=n/(2*s)-tcy[k+1]+TN/2;if(x>=0&&y>=0&&x<TN&&y<TN)t=bil(tT[k+1],x,y);}
+        tT[k][j][i]=(float)maxd(t,-1e9);}}}}
+/* soft shadow of the men and the props: how close the ray to the Sun passes to each limb */
+static double limbShadow(const double*P){double lit=1;
+  for(int g=0;g<nCapg;g++){const CapG*G=&capg[g];double d[3];sub3(G->c,P,d);const double t=dot3(d,sunL);if(t<-G->R)continue;const double q2=dot3(d,d)-t*t;if(q2>(G->R+0.3)*(G->R+0.3))continue;
+    for(int i=G->i0;i<G->i0+G->n;i++){const Cap*c=&caps[i];double u[3],w[3];sub3(c->b,c->a,u);sub3(P,c->a,w);const double a=dot3(u,u),b=dot3(u,sunL),dd=dot3(u,w),ee=dot3(sunL,w),den=a-b*b;
+      double sc=a>1e-9?(den>1e-9?clampd((dd-b*ee)/den,0,1):0.5):0;double tc=b*sc-ee;if(tc<0.02){if(tc<-0.3)continue;tc=0.02;}
+      double q[3];for(int k=0;k<3;k++)q[k]=w[k]+sunL[k]*tc-u[k]*sc;const double m=len3(q),pen=0.012+tc*0.0093/maxd(sunDist,0.3);lit=mind(lit,smooth(-pen,pen,m-c->r));if(lit<=0)return 0;}}
+  return lit;}
+static double lampP[3],lampD[3],lampK=0;
+static void skyColor(const double*d,double*o){ /* what the air adds to the stars, Sun and Moon behind it */
+  set3(o,0,0,0);const int b=WD[here].b;if(WD[here].air<=0)return;const double day=smooth(-0.18,0.08,sunEl)*(0.35+0.65*sunI),c=dot3(d,sunL),u=maxd(d[2],0),hz=exp(-u*(b==EARTH?4.5:3.2)),low=smooth(0.35,0.0,sunEl);
+  static const double EZ[3]={52,104,196},EH[3]={172,204,232},MZ[3]={146,104,72},MH[3]={214,170,122};
+  for(int k=0;k<3;k++){double v=b==EARTH?lerp(EZ[k],EH[k],hz):lerp(MZ[k],MH[k],hz);const double g=pow(maxd(0,c),b==EARTH?24:14)*0.5+pow(maxd(0,c),200)*0.6;
+    const double ec[3]={255,238,200},el[3]={255,150,70},mc[3]={214,204,196},ml[3]={150,176,214};v+=(b==EARTH?lerp(ec[k],el[k],low):lerp(mc[k],ml[k],low))*g*0.6;
+    if(b==EARTH)v=lerp(v,(double[]){255,138,64}[k],low*hz*smooth(-0.4,1,c)*0.75);o[k]=v*day;}
+  if(b==EARTH&&d[2]>0.02){const double q=1.0/(d[2]+0.06),x=d[0]*q*1.4+3.1,y=d[1]*q*1.4;const double n=0.5*vn2(x,y,seed+60)+0.27*vn2(x*2.1,y*2.1,seed+61)+0.15*vn2(x*4.3,y*4.3,seed+62)+0.08*vn2(x*9,y*9,seed+63),a=smooth(0.54,0.74,n)*smooth(0.02,0.12,d[2])*0.85;for(int k=0;k<3;k++)o[k]=lerp(o[k],(244-60*low*k*0.5)*day,a);}}
+static void groundAlbedo(double e,double n,double*c){const WDef*q=&WD[here];double fi,fj;const int k=tLevel(e,n,&fi,&fj);const double t=k<0?0.5:bil(tA[k],fi,fj);for(int k=0;k<3;k++)c[k]=lerp(q->alb[k],q->alb2[k],t);}
+static int fsNT=1;
+static void*footShade(void*arg){const int k0=*(int*)arg;const int b=WD[here].b,rt=MODE==1;const double air=WD[here].air,day=smooth(-0.16,0.1,sunEl)*(0.3+0.7*sunI);
+  double amb[3]={0.020,0.021,0.025},sc[3]={1.30,1.28,1.24},bnc=0.14*maxd(0,sunL[2])*sunI;
+  if(b==EARTH){const double w=smooth(0,0.3,sunEl);set3(amb,0.26*day+0.01,0.31*day+0.012,0.40*day+0.018);set3(sc,1.06,lerp(0.62,1.0,w),lerp(0.35,0.90,w));bnc=0.10*day;}
+  else if(b==MARS){set3(amb,0.30*day+0.01,0.23*day+0.01,0.17*day+0.01);set3(sc,0.96,0.88,0.78);bnc=0.10*day;}
+  for(int k=0;k<3;k++)sc[k]*=sunI*(air>0?smooth(-0.02,0.12,sunEl):smooth(-0.006,0.006,sunEl));
+  double gA[3];groundAlbedo(cP[0],cP[1],gA);const double fogD=b==EARTH?16000:b==MARS?11000:1e30,iF=1/FOC;
+  for(int y=k0;y<H;y+=fsNT)for(int x=0;x<W;x++){const size_t i=(size_t)y*W+x;double d[3];const double sx=(x+0.5-HW)*iF,sy=(HH-y-0.5)*iF;for(int k=0;k<3;k++)d[k]=lF[k]+lR[k]*sx+lU[k]*sy;
+    const double dl=len3(d);const int id=gid[i];
+    if(id==0){if(air<=0)continue;for(int k=0;k<3;k++)d[k]/=dl;double s[3];skyColor(d,s);const uint32_t q=pix[i];pix[i]=PACK(clampd(((q>>16)&255)+s[0],0,255),clampd(((q>>8)&255)+s[1],0,255),clampd((q&255)+s[2],0,255));continue;}
+    const double z=1/(double)zb[i],t=z*dl;double P[3],v[3],n[3],c[3],o[3];for(int k=0;k<3;k++){P[k]=cP[k]+d[k]*z;v[k]=-d[k]/dl;}
+    int kind=id==1?1:tr[id].kind;double sh=1,fi=0,fj=0;const int lv=tLevel(P[0],P[1],&fi,&fj);
+    if(kind==1||kind==TK_PRINT){const int kk=lv<0?TL-1:lv;if(lv<0){fi=clampd(P[0]/tStep(kk)-tcx[kk]+TN/2,0,TN-0.01);fj=clampd(P[1]/tStep(kk)-tcy[kk]+TN/2,0,TN-0.01);}
+      double gx,gy,T;
+      if(rt){gx=bil(tGx[kk],fi,fj);gy=bil(tGy[kk],fi,fj);T=bil(tT[kk],fi,fj)-bil(tB[kk],fi,fj);const double ed=mind(mind(fi,fj),mind(TN-fi,TN-fj));
+        if(kk<TL-1&&ed<8){const double s2=tStep(kk+1),x2=P[0]/s2-tcx[kk+1]+TN/2,y2=P[1]/s2-tcy[kk+1]+TN/2,w2=smooth(8,0,ed);if(x2>=0&&y2>=0&&x2<TN&&y2<TN){gx=lerp(gx,bil(tGx[kk+1],x2,y2),w2);gy=lerp(gy,bil(tGy[kk+1],x2,y2),w2);}}
+        /* the detail below the grid, down to what a pixel can hold */
+        const double foot=t*iF*1.6;double L=tStep(kk);for(int q=0;q<4&&L>foot*2;q++,L*=0.45){const double am=WD[here].relief*0.09*mind(1,L/(foot*4)),il=1/L;double ax,ay;vn2d(P[0]*il,P[1]*il,seed+80u+(uint32_t)q,&ax,&ay);gx+=ax*am;gy+=ay*am;}}
+      else{const int ii=(int)fi,jj=(int)fj;const double s=tStep(kk);const float h0=tH[kk][jj][ii],h1=tH[kk][jj][ii+1],h2=tH[kk][jj+1][ii],h3=tH[kk][jj+1][ii+1];if(fi-ii>fj-jj){gx=(h1-h0)/s;gy=(h3-h1)/s;}else{gx=(h3-h2)/s;gy=(h2-h0)/s;}T=bil(tT[kk],fi,fj)-bil(tB[kk],fi,fj);}
+      const double nl=1/hyp3(gx,gy,1);set3(n,-gx*nl,-gy*nl,nl);const double soft=0.05+0.25*tStep(kk)*(rt?1:0.6);sh=1-smooth(-soft*0.2,soft,T);
+      {const double tt=bil(tA[kk],fi,fj);for(int k=0;k<3;k++)c[k]=lerp(WD[here].alb[k],WD[here].alb2[k],tt);}if(rt){const double g=0.86+0.28*vn2(P[0]*9,P[1]*9,seed+50);const double w=mind(1,12/(t+1));for(int k=0;k<3;k++)c[k]*=lerp(1,g,w);}
+      if(kind==TK_PRINT)for(int k=0;k<3;k++)c[k]*=0.58;}
+    else{for(int k=0;k<3;k++){n[k]=tr[id].n[k];c[k]=tr[id].c[k];}if(lv>=0)sh=1-smooth(0,0.06+0.2*tStep(lv),bil(tT[lv],fi,fj)-P[2]-(kind==TK_ROCK?0.25*tStep(lv)+0.05:0));}
+    const double nl=dot3(n,sunL),nv=maxd(0.02,dot3(n,v));
+    if(nl>0&&sh>0&&t<260){double Q[3];const double of=kind>=TK_SUIT&&kind<=TK_VISOR?0.05:0.01;for(int k=0;k<3;k++)Q[k]=P[k]+n[k]*of;sh*=limbShadow(Q);}
+    double dif=maxd(0,nl);if((kind<=TK_ROCK||kind==TK_PRINT)&&air<=0){ /* regolith: bright when the Sun is behind you, flat toward the limb */
+      const double cp=dot3(v,sunL),sg=cp>0.6?0.55*exp(-acos(mind(cp,1))/0.12):0;dif=nl>0?(0.35*nl+0.65*2*nl/(nl+nv)*0.62)*(1+sg):0;}
+    const double bb=bnc*clampd(0.5-0.5*n[2],0,1)*2.2,sk=0.6+0.4*n[2];
+    double lm=0;if(lampK>0&&!(kind>=TK_SUIT&&hyp3(P[0]-lampP[0],P[1]-lampP[1],P[2]-lampP[2])<0.8)){double q[3];sub3(P,lampP,q);const double r=len3(q);for(int k=0;k<3;k++)q[k]/=maxd(r,1e-6);const double cn=dot3(q,lampD);lm=lampK*(smooth(0.72,0.97,cn)*maxd(0,-dot3(q,n))*16/(4+r*r*0.16)+0.16/(1+r*r*0.25));}
+    for(int k=0;k<3;k++)o[k]=c[k]*(dif*sh*sc[k]+amb[k]*sk+bb*gA[k]/255+lm);
+    if(kind==TK_VISOR){double r[3];const double q=2*dot3(n,v);for(int k=0;k<3;k++)r[k]=n[k]*q-v[k];const double s=pow(maxd(0,dot3(r,sunL)),60)*sunI;double sk2[3];skyColor(r,sk2);const double gr=smooth(0.04,-0.1,r[2]);for(int k=0;k<3;k++)o[k]=o[k]*0.25+(gA[k]*maxd(0.02,sunL[2])*1.2*gr+sk2[k]*(1-gr))*c[k]/255*0.9+255*s*c[k]/255;}
+    if(fogD<1e29){const double f=1-exp(-t/fogD);double q[3]={-v[0],-v[1],maxd(0.0,-v[2])},s[3];norm3(q);skyColor(q,s);for(int k=0;k<3;k++)o[k]=lerp(o[k],s[k],f);}
+    for(int k=0;k<3;k++)if(o[k]>165)o[k]=165+90*(1-exp(-(o[k]-165)/95)); /* roll the highlights off instead of clipping them */
+    pix[i]=PACK(clampd(o[0],0,255),clampd(o[1],0,255),clampd(o[2],0,255));}
+  return NULL;}
+static void drawDust(void){const double dk=smooth(-0.02,0.1,sunEl)*sunI;for(int i=0;i<nDust;i++){const Dust*d=&dust[i];double q[3];camV(d->p,q);if(q[2]<0.1)continue;const double x=HW+q[0]*FOC/q[2],y=HH-q[1]*FOC/q[2],r=d->sz*FOC/q[2];if(x<-9||y<-9||x>W+9||y>H+9||r>14)continue;
+    double c[3];groundAlbedo(d->p[0],d->p[1],c);const float iz=(float)(1/q[2]);const double a=mind(0.9,maxd(r,0.35))*clampd((d->life-d->t)*3,0,1);const int x0=(int)floor(x-r/2+0.5),x1=(int)maxd(x0,floor(x+r/2-0.5)),y0=(int)floor(y-r/2+0.5),y1=(int)maxd(y0,floor(y+r/2-0.5));
+    for(int yy=y0;yy<=y1;yy++)for(int xx=x0;xx<=x1;xx++){if(xx<0||yy<0||xx>=W||yy>=H||zb[(size_t)yy*W+xx]>iz)continue;uint32_t*p=&pix[(size_t)yy*W+xx];const double k=1.15*dk+0.05;*p=PACK(lerp((*p>>16)&255,mind(255,c[0]*k),a),lerp((*p>>8)&255,mind(255,c[1]*k),a),lerp(*p&255,mind(255,c[2]*k),a));}}}
+static void renderFoot(void){
+  const int b=WD[here].b;starK=WD[here].air>0?1-smooth(-0.22,-0.02,sunEl):lerp(1,0.45,smooth(-0.02,0.05,sunEl)*sunI);
+  drawStars();buildVisList();if(MODE==1)renderRT();else for(int v=0;v<nVis;v++)polyBody(&vis[v]);
+  drawDots();
+  memset(zb,0,sizeof(float)*(size_t)W*H);memset(gid,0,sizeof(int)*(size_t)W*H);nTr=2;if(capTr<2){capTr=8192;tr=realloc(tr,sizeof(TriRec)*(size_t)capTr);}nCaps=nCapg=0;MBL=0;gidOn=1;
+  const Man*me=&man[here];
+  for(int w=0;w<NW;w++)if(five||w==here)drawMan(&man[w],w==here);
+  drawProps();drawRocks();drawGround();if(b!=EARTH)drawPrints();gidOn=0;
+  sweepShadows();
+  lampK=lampOn||sunL[2]<0.01||sunI<0.1?1:0;{double f[3]={sin(me->yaw),cos(me->yaw),-0.28};if(firstPerson)memcpy(f,lF,sizeof f);norm3(f);memcpy(lampD,f,sizeof f);set3(lampP,me->p[0],me->p[1],me->ru+1.75-me->squat);madd3(lampP,f,0.2);}
+  if(fsNT<=1){const long n=sysconf(_SC_NPROCESSORS_ONLN);fsNT=(int)clampd(n>0?(double)n:1,1,32);}
+  pthread_t th[32];int ids[32];for(int k=1;k<fsNT;k++){ids[k]=k;if(pthread_create(&th[k],NULL,footShade,&ids[k]))ids[k]=-1;}
+  ids[0]=0;footShade(&ids[0]);for(int k=1;k<fsNT;k++){if(ids[k]<0){int q=k;footShade(&q);}else pthread_join(th[k],NULL);}
+  drawDust();
+  {double fi,fj;const int k=tLevel(cP[0],cP[1],&fi,&fj);glareK=k<0?1:1-smooth(-0.1,0.2,bil(tT[k],fi,fj)-cP[2]);drawGlare();glareK=1;}
+}
+
+/* ---- on-foot HUD ---- */
+static int onScr(double e,double n,double u,double*X,double*Y){const double p[3]={e,n,u};double q[3];camV(p,q);if(q[2]<0.1)return 0;*X=(HW+q[0]*FOC/q[2])*CW/W;*Y=(HH-q[1]*FOC/q[2])*CH/H;return 1;}
+static int footSkyHid(double X,double Y){const int x=clampi((int)(X*W/CW),0,W-1),y=clampi((int)(Y*H/CH),0,H-1);return gid[(size_t)y*W+x]!=0;} /* something stands in front of that bit of sky */
+static void fmtSec(double s,char*o,size_t n){if(s<90)snprintf(o,n,"%.1f s",s);else if(s<5400)snprintf(o,n,"%.0f min",s/60);else snprintf(o,n,"%.1f h",s/3600);}
+static void arcDots(const Man*m,uint32_t col){ /* the parabola you are on, and where it ends */
+  double g=m->g,p[3]={m->p[0],m->p[1],m->p[2]},v[3]={m->v[0],m->v[1],m->v[2]},t=0;const double h=maxd(0.02,m->v[2]>0?m->v[2]/g/60:sqrt(2*maxd(0.1,m->p[2]-groundH(p[0],p[1]))/g)/60);int n=0;
+  while(n++<1500){for(int k=0;k<3;k++)p[k]+=v[k]*h;v[2]-=g*h;t+=h;if(p[2]<meshH(p[0],p[1])&&v[2]<0)break;double X,Y;if(n%4==0&&onScr(p[0],p[1],p[2],&X,&Y)){const double q=1.5*UI;fillPoly((double[]){X-q,Y-q,X+q,Y-q,X+q,Y+q,X-q,Y+q},4,(col&0xffffff)|0x90000000u);}}
+  if(t>0.8){const double u=meshH(p[0],p[1]);double px=0,py=0;int ok=0;for(int i=0;i<=20;i++){const double a=TAU*i/20;double X,Y;const int o=onScr(p[0]+cos(a)*0.5,p[1]+sin(a)*0.5,u+0.03,&X,&Y);if(o&&ok)thickLine(px,py,X,Y,1.6*UI,(col&0xffffff)|0xc0000000u);px=X;py=Y;ok=o;}
+    double X,Y;if(t>1.5&&onScr(p[0],p[1],u,&X,&Y)){char s[48];snprintf(s,sizeof s,"LAND IN %.1f s",t);txt(s,X,Y+18*UI,col,12*UI,AL_CENTER);}}}
+static void drawFootHUD(void){
+  if(showLabels)drawLabels();
+  char s[256],a[64],a2[64];const double fs=14*UI,lh=18*UI,lx=16*UI,rx=CW-16*UI;double y=26*UI;const uint32_t hi=0xffffe14a,lo=0xffd8e0ea,dim=0xb0c8d0dc;
+  const Man*m=&man[here];const double g=m->g,mt=kgAll(),vh=hyp2(m->v[0],m->v[1]),vj=jumpV(g,1);
+  if(trackOn)for(int i=5;i<=20;i+=5){double X,Y;const double e=sin(spawnYaw)*i*10+cos(spawnYaw)*4,n=cos(spawnYaw)*i*10-sin(spawnYaw)*4;if(hyp2(e-cP[0],n-cP[1])<140&&onScr(e,n,meshH(e,n)+1.75,&X,&Y)){snprintf(s,sizeof s,"%d m",i*10);txt(s,X,Y,0xc0ffb070,11*UI,AL_CENTER);}}
+  if(trackOn){const double pe=sin(spawnYaw+0.30)*12,pn=cos(spawnYaw+0.30)*12;for(int i=5;i<=20;i+=5){double X,Y;if(hyp2(pe-cP[0],pn-cP[1])<90&&onScr(pe,pn,meshH(pe,pn)+i,&X,&Y)){snprintf(s,sizeof s,"%d m",i);txt(s,X+9*UI,Y+4*UI,0xc0ffb070,11*UI,AL_LEFT);}}}
+  for(int w=0;w<NW;w++)if((five||w==here)&&man[w].st==ST_AIR)arcDots(&man[w],five?WCOL[w]:0xffffe14a);
+  if(five)for(int w=0;w<NW;w++){double X,Y;if(onScr(man[w].p[0],man[w].p[1],man[w].ru+2.1,&X,&Y))txt(WD[w].name,X,Y,WCOL[w],13*UI,AL_CENTER);}
+  {const double a0=8*UI,b0=6*UI,w0=392*UI,h0=142*UI;fillPoly((double[]){a0,b0,a0+w0,b0,a0+w0,b0+h0,a0,b0+h0},4,0x58000000u);const double w1=(five?470:450)*UI,h1=(five?178:jetsOn?160:142)*UI,c0=CW-a0-w1;fillPoly((double[]){c0,b0,c0+w1,b0,c0+w1,b0+h1,c0,b0+h1},4,0x58000000u);}
+  snprintf(s,sizeof s,"ON FOOT  %s",WD[here].name);txt(s,lx,y,hi,18*UI,AL_LEFT);y+=lh*1.3;
+  snprintf(s,sizeof s,"gravity %.*f m/s2 = %.3f g",g<1?3:2,g,g/9.80665);txt(s,lx,y,lo,fs,AL_LEFT);y+=lh;
+  snprintf(s,sizeof s,"you + %s: %.0f kg, feels like %.*f kg",suit?"Apollo suit":"nice suit",mt,mt*g/9.80665<10?1:0,mt*g/9.80665);txt(s,lx,y,lo,fs,AL_LEFT);y+=lh;
+  snprintf(s,sizeof s,"walk %.2f m/s, over %.2f you float off",walkV(g),floatV(g));txt(s,lx,y,lo,fs,AL_LEFT);y+=lh;
+  snprintf(s,sizeof s,"lope %.1f m/s, %.0f s to get there or stop",runV(g),maxd(runV(g)/(MU*g),runV(g)/3.2));txt(s,lx,y,lo,fs,AL_LEFT);y+=lh;
+  snprintf(s,sizeof s,"best jump %.*f m up, %.1f s in the air",vj*vj/2/g<1?2:1,vj*vj/2/g,2*vj/g);txt(s,lx,y,lo,fs,AL_LEFT);y+=lh;
+  fmtShortDist(sqrt(2*siteR*1.66)/1000,a,sizeof a);commas(sqrt(2*BD[WD[here].b].GM/meanR(WD[here].b))*1000,a2,sizeof a2);snprintf(s,sizeof s,"horizon %s off, escape speed %s m/s",a,a2);txt(s,lx,y,dim,fs,AL_LEFT);y+=lh;
+  y=26*UI;{time_t u=(time_t)floor(tToUnix(simT));struct tm q;gmtime_r(&u,&q);strftime(a,sizeof a,"%Y-%m-%d %H:%M UTC",&q);txt(a,rx,y,hi,18*UI,AL_RIGHT);y+=lh*1.3;}
+  snprintf(s,sizeof s,"SKY %s%s   Sun %.0f deg up, %.2gx Earth's light",paused?"PAUSED ":rateSign<0?"BACKWARDS ":"",paused?"":RATEN[rateIdx],sunEl/DEG,1/(sunDist*sunDist));txt(s,rx,y,dim,fs,AL_RIGHT);y+=lh;
+  if(!five){
+    const char*st=m->st==ST_AIR?(m->both?"IN THE AIR":"LOPING"):m->st==ST_PUSH?(m->both?"PUSHING OFF":m->running?"LOPING":"LANDING"):m->crawling?"CRAWLING ON HAND PICKS":m->st==ST_STAND?(m->charge>0?"CROUCHING":vh<0.03?"STANDING":"WALKING"):STN[m->st];
+    if(m->st==ST_DOWN)snprintf(s,sizeof s,"DOWN, UP AGAIN IN %.0f s",maxd(0,m->getup-m->stT));else snprintf(s,sizeof s,"%s  %.2f m/s",st,vh);txt(s,rx,y,hi,fs,AL_RIGHT);y+=lh;
+    const double hg=maxd(0,m->p[2]-meshH(m->p[0],m->p[1]));if(m->st==ST_AIR)snprintf(s,sizeof s,"%.1f m up, %.1f s so far",hg,m->airT);else snprintf(s,sizeof s,"last hop %.1f s, %.1f m up, %.1f m long",m->lastAir,m->lastApex,m->lastLen);txt(s,rx,y,lo,fs,AL_RIGHT);y+=lh;
+    if(vh>0.1&&!m->crawling&&m->st!=ST_DOWN){const double br=mind(MU*g,3.2);fmtSec(vh/br,a,sizeof a);snprintf(s,sizeof s,"stopping takes %s and %.1f m",a,vh*vh/(2*br));txt(s,rx,y,lo,fs,AL_RIGHT);}y+=lh;
+    snprintf(s,sizeof s,"%.0f m walked, %d steps, %d falls, %.0f W",m->dist,m->steps,m->falls,m->watts);txt(s,rx,y,lo,fs,AL_RIGHT);y+=lh;
+    if(jetsOn){snprintf(s,sizeof s,"JETS ON, %.1f kg of gas",m->gas);txt(s,rx,y,m->gas>0?hi:0xffff7a5a,fs,AL_RIGHT);y+=lh;}
+  }else{snprintf(s,sizeof s,"%-9s %7s %6s %7s %7s"," ","m/s","up m","hop s","went m");txt(s,rx,y,dim,fs,AL_RIGHT);y+=lh;
+    for(int w=0;w<NW;w++){const Man*q=&man[w];snprintf(s,sizeof s,"%-9s %7.2f %6.1f %7.1f %7.1f",WD[w].name,hyp2(q->v[0],q->v[1]),maxd(0,q->p[2]-meshH(q->p[0],q->p[1])),q->st==ST_AIR?q->airT:q->lastAir,hyp2(q->p[0]-cos(spawnYaw)*(w-2)*2.4,q->p[1]+sin(spawnYaw)*(w-2)*2.4));txt(s,rx,y,WCOL[w],fs,AL_RIGHT);y+=lh;}}
+  snprintf(s,sizeof s,"%s %dx%d  %d fps%s",MODES[MODE],W,H,fps,muted?"  MUTED":"");txt(s,rx,y,dim,fs,AL_RIGHT);
+  if(m->charge>0&&m->st==ST_STAND){const double w=150*UI,x=CW/2-w/2,yy=CH*0.80;fillPoly((double[]){x,yy,x+w,yy,x+w,yy+9*UI,x,yy+9*UI},4,0x80000000u);fillPoly((double[]){x,yy,x+w*m->charge,yy,x+w*m->charge,yy+9*UI,x,yy+9*UI},4,hi);
+    const double v=jumpV(g,m->charge);snprintf(s,sizeof s,"%.*f m, %.1f s",v*v/2/g<1?2:1,v*v/2/g,2*v/g);txt(s,CW/2,yy-6*UI,hi,fs,AL_CENTER);}
+  if(toastT>0)txt(toastS,CW/2,CH*0.22,hi,20*UI,AL_CENTER);
+  if(showHelp){static const char*HL[]={
+      "W/S A/D walk   SHIFT lope   SPACE hold and let go to jump (with W: leap; keep holding: bounce on; into a rock: kick off it)   C crawl on hand picks",
+      "1 Mercury 3 Earth 4 Moon 5 Mars 6 Ceres   K five worlds at once   U suit: nice / Apollo   V first person   WHEEL camera",
+      "X jets   R/F jets up / down (down adds weight), W/S A/D in mid-air   L lamp   Y pole and stakes   M mute   J back to the ship",
+      ", . sky slower/faster   / backwards   N now   B labels   H this help   F1 POLY  F2 RAYTRACE   [ ] resolution   CTRL+Q quit"};
+    double yy=CH-12*UI-4*lh*0.95;for(int i=0;i<4;i++){txt(HL[i],lx,yy,dim,12*UI,AL_LEFT);yy+=lh*0.95;}}
+}
+static int footKey(xcb_keysym_t ks,int rep){ /* 1 = used */
+  switch(ks){
+    case '1':case '3':case '4':case '5':case '6':if(!rep){static const int B[7]={0,MERCURY,0,EARTH,MOON,MARS,CERES};five=0;footLand(worldOf(B[ks-'0']));sndQuindar();}return 1;
+    case '0':case '2':case '7':case '8':case '9':if(!rep)toast("TRY 1 MERCURY, 3 EARTH, 4 MOON, 5 MARS, 6 CERES");return 1;
+    case 'j':if(!rep)footOut();return 1;
+    case 'k':if(!rep)footFive();return 1;
+    case 'u':if(!rep){suit=!suit;toast(suit?"APOLLO SUIT: 80 kg AND STIFF KNEES":"NICE SUIT: 50 kg AND IT BENDS");}return 1;
+    case 'v':if(!rep)firstPerson=!firstPerson;return 1;
+    case 'x':if(!rep){jetsOn=!jetsOn;toast(jetsOn?"JETS ON: R UP, F DOWN":"JETS OFF");}return 1;
+    case 'r':case 'f':if(!rep&&!jetsOn)toast("JETS ARE OFF (X)");return 1;
+    case 'm':if(!rep){muted=!muted;toast(muted?"SOUND OFF":"SOUND ON");}return 1;
+    case 'l':if(!rep)lampOn=!lampOn;return 1;case 'y':if(!rep)trackOn=!trackOn;return 1;
+    case ' ':case 'c':case 'g':case 't':case 'i':case 'z':case 'p':case 'o':case XK_Return:case XK_KP_Enter:case XK_Tab:case XK_ISO_Left_Tab:case '=':case '+':case '-':case XK_KP_Add:case XK_KP_Subtract:return 1;}
+  return 0;}
+
 static void rideStart(void);
 static int ctrlDown=0,shiftDown=0;
 static void keyEvent(xcb_keysym_t ks,int down,int rep){
   int k=-1;
-  switch(ks){case 'w':k=KW;break;case 'a':k=KA;break;case 's':k=KS;break;case 'd':k=KD;break;case 'r':k=KR;break;case 'f':k=KF;break;case 'q':k=KQ;break;case 'e':k=KE;break;
+  switch(ks){case 'w':k=KW;break;case 'a':k=KA;break;case 's':k=KS;break;case 'd':k=KD;break;case 'r':k=KR;break;case 'f':k=KF;break;case 'q':k=KQ;break;case 'e':k=KE;break;case ' ':k=KSPACE;break;case 'c':k=KC;break;
     case XK_Up:k=KUP;break;case XK_Down:k=KDOWN;break;case XK_Left:k=KLEFT;break;case XK_Right:k=KRIGHT;break;case XK_Shift_L:case XK_Shift_R:k=KSHIFT;shiftDown=down;break;}
   if(ks==XK_Control_L||ks==XK_Control_R)ctrlDown=down;
   if(touring&&(k==KLEFT||k==KRIGHT||k==KUP||k==KDOWN))k=-1; /* arrows drive the tour */
   if(k>=0&&!(ctrlDown&&ks=='q'))K[k]=down;
   if(!down)return;
   if(ctrlDown&&ks=='q'){running=0;return;}
+  if(onFoot&&footKey(ks,rep))return;
   if(ks=='p'&&!rep){if(touring)tourStop();else tourStart(0);return;}
   if(touring){switch(ks){
     case XK_Right:tourGoto(tStop+1,0);return;case XK_Left:tourGoto(tStop-1,0);return;
@@ -2062,6 +2844,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case 'g':case XK_Return:case XK_KP_Enter:if(!rep)startGo();break;
     case 'c':if(!rep)faceTarget=1;break;
     case 't':if(!rep){issRide=0;if(camFrame!=SUN)setFrame(SUN);else setFrame(target);}break;
+    case 'j':if(!rep)footIn(target);break;
     case 'i':if(!rep){if(issRide)issRide=0;else rideStart();}break;
     case 'l':if(!rep){lightLock=!lightLock;if(!lightLock)cruising=0;}break;
     case 'z':setZoom(zoom*1.5);break;case 'x':setZoom(zoom/1.5);break;
@@ -2082,6 +2865,7 @@ static void mouseMotion(int x,int y,uint16_t seq){
     if((int16_t)(uint16_t)(seq-warpSeq)>=0){warpPending=0;lastMX=CW/2;lastMY=CH/2;}}
   const int dx=x-lastMX,dy=y-lastMY;lastMX=x;lastMY=y;
   if((dx||dy)&&faceTarget)faceTarget=0;
+  if(onFoot){camYaw=remainder(camYaw+dx*SENS,TAU);camPitch=clampd(camPitch-dy*SENS,-1.35,1.45);}else
   if(!jumping&&!cruising&&!touring){const double s=SENS/sqrt(zoom);double u[3],r[3];memcpy(u,CU,sizeof u);memcpy(r,CR,sizeof r);turnCam(u,-dx*s);turnCam(r,-dy*s);}
   if(!warpPending&&(abs(x-CW/2)>CW/4||abs(y-CH/2)>CH/4))warpCenter();
 }
@@ -2107,7 +2891,8 @@ static void processEvents(void){
         else if(e!=deferredEv){deferredEv=e;evq[0]=e;nev=1;return;} /* last one: wait a frame for an auto-repeat press */
         keyEvent(keysymOf(k->detail),0,0);break;}
       case XCB_BUTTON_PRESS:{xcb_button_press_event_t*b=(void*)e;
-        if(b->detail==4)speedK=mind(speedK*1.25,1e4);else if(b->detail==5)speedK=maxd(speedK/1.25,1e-4);
+        if(onFoot&&(b->detail==4||b->detail==5))camD=clampd(camD*(b->detail==4?0.87:1.15),1.6,90);
+        else if(b->detail==4)speedK=mind(speedK*1.25,1e4);else if(b->detail==5)speedK=maxd(speedK/1.25,1e-4);
         else if(b->detail==1&&!grabbed)grabMouse();
         break;}
       case XCB_MOTION_NOTIFY:{xcb_motion_notify_event_t*m=(void*)e;mouseMotion(m->event_x,m->event_y,m->sequence);break;}
@@ -2178,6 +2963,7 @@ static void rideStart(void){
 static void update(double dt){
   if(issRide){if(jumping||cruising||camFrame!=EARTH||!issOK||touring)issRide=0;else rideSave();}
   advanceTime(dt);worldAt(simT);issAt(simT);if(issRide)rideApply();placeCamera();
+  if(onFoot){footUpdate(dt);return;}
   if(!jumping&&!cruising){const double a=dt*1.3/sqrt(zoom);double u[3],r[3],f[3];memcpy(u,CU,sizeof u);memcpy(r,CR,sizeof r);memcpy(f,CF,sizeof f);
     if(K[KLEFT]||K[KRIGHT])turnCam(u,(K[KLEFT]-K[KRIGHT])*a);
     if(K[KUP]||K[KDOWN])turnCam(r,(K[KUP]-K[KDOWN])*a);
@@ -2188,13 +2974,14 @@ static void update(double dt){
 }
 static void usage(void){
   puts("usage: solarsystem [--fullscreen] [--size WxH] [--res 160|240|320|400|480|640|800|960|1280] [--renderer 1-2]\n"
-       "                   [--date \"YYYY-MM-DD HH:MM\" (UTC)] [--go BODY|ISS] [--tour [STOP[.VIEW]]] [--fps N (0 = uncapped)] [--shot FILE.ppm [--wait SECONDS]]");
+       "                   [--date \"YYYY-MM-DD HH:MM\" (UTC)] [--go BODY|ISS] [--tour [STOP[.VIEW]]] [--fps N (0 = uncapped)] [--shot FILE.ppm [--wait SECONDS]]\n"
+       "                   [--walk MERCURY|EARTH|MOON|MARS|CERES] [--five] [--mute] [--table]");
 }
 static int bodyByName(const char*n){for(int b=0;b<NB;b++)if(shown(b)&&!strcasecmp(n,BD[b].name))return b;return -1;}
 static void savePPM(const char*fn){FILE*f=fopen(fn,"wb");if(!f)return;fprintf(f,"P6\n%d %d\n255\n",CW,CH);
   for(size_t i=0,n=(size_t)CW*CH;i<n;i++){const uint32_t p=fb[i];const unsigned char c[3]={(unsigned char)(p>>16),(unsigned char)(p>>8),(unsigned char)p};fwrite(c,1,3,f);}fclose(f);}
 int main(int argc,char**argv){
-  const char*shot=NULL;int goISS=0,go=-1,tourAt=-1,tourViewAt=0;double startT=1e300,shotWait=0;
+  const char*shot=NULL;int goISS=0,go=-1,walk=-1,tourAt=-1,tourViewAt=0;double startT=1e300,shotWait=0;
   for(int i=1;i<argc;i++){
     if(!strcmp(argv[i],"--fullscreen")||!strcmp(argv[i],"-f"))wantFullscreen=1;
     else if(!strcmp(argv[i],"--size")&&i+1<argc){int w,h;if(sscanf(argv[++i],"%dx%d",&w,&h)==2&&w>=160&&h>=120){CW=w;CH=h;}}
@@ -2203,6 +2990,10 @@ int main(int argc,char**argv){
     else if(!strcmp(argv[i],"--fps")&&i+1<argc){fpsCap=atof(argv[++i]);}
     else if(!strcmp(argv[i],"--go")&&i+1<argc&&!strcasecmp(argv[i+1],"ISS")){i++;goISS=1;go=EARTH;}
     else if(!strcmp(argv[i],"--go")&&i+1<argc){go=bodyByName(argv[++i]);if(go<0){fprintf(stderr,"solarsystem: no body called %s\n",argv[i]);return 2;}}
+    else if(!strcmp(argv[i],"--walk")&&i+1<argc){walk=bodyByName(argv[++i]);if(walk<0||worldOf(walk)<0){fprintf(stderr,"solarsystem: --walk takes mercury, earth, moon, mars or ceres\n");return 2;}}
+    else if(!strcmp(argv[i],"--five"))five=1;
+    else if(!strcmp(argv[i],"--mute"))muted=1;
+    else if(!strcmp(argv[i],"--table")){walkTable();return 0;}
     else if(!strcmp(argv[i],"--shot")&&i+1<argc){shot=argv[++i];}
     else if(!strcmp(argv[i],"--wait")&&i+1<argc){shotWait=atof(argv[++i]);}
     else if(!strcmp(argv[i],"--tour")){tourAt=0;tourViewAt=0;if(i+1<argc&&argv[i+1][0]>='0'&&argv[i+1][0]<='9'){int a=1,b=1;sscanf(argv[++i],"%d.%d",&a,&b);tourAt=a-1;tourViewAt=b-1;}}
@@ -2232,6 +3023,8 @@ int main(int argc,char**argv){
    placeCamera();parkOffset(target,o);memcpy(camOff,o,sizeof o);placeCamera();
    memcpy(CF,REL[target],sizeof CF);norm3(CF);set3(CU,0,0,1);orthoCam();}
   if(goISS)rideStart();
+  if(walk<0&&five)walk=CERES;
+  if(walk>=0)footIn(walk);
   if(tourAt>=0){tourStart(tourAt);tourGoto(tourAt,tourViewAt);if(shot)tHold=1;}
   double last=nowS(),fpsAcc=0,next=last,t0=last;int fpsN=0,frame=0;
   while(running){
@@ -2239,16 +3032,16 @@ int main(int argc,char**argv){
     const double t=nowS();double dt=t-last;last=t;if(!(dt>0))dt=0.016;if(dt>0.1)dt=0.1;
     fpsAcc+=dt;fpsN++;if(fpsAcc>0.5){fps=(int)jsround(fpsN/fpsAcc);fpsAcc=0;fpsN=0;}
     update(dt);
-    renderScene();
+    if(onFoot)renderFoot();else renderScene();
     waitShm();
     for(int y=0;y<CH;y++){const uint32_t*src=pix+(size_t)upY[y]*W;uint32_t*dst=fb+(size_t)y*CW;for(int x=0;x<CW;x++)dst[x]=src[upX[x]];}
-    drawISS();drawHUD();
+    if(onFoot)drawFootHUD();else{drawISS();drawHUD();}
     if(shot&&++frame>=3&&nowS()-t0>=shotWait){savePPM(shot);break;}
     present();
     if(fpsCap>0){next+=1.0/fpsCap;const double now=nowS();if(next<now-0.1)next=now;
       if(next>now){struct timespec ts;double d=next-now;ts.tv_sec=(time_t)d;ts.tv_nsec=(long)((d-ts.tv_sec)*1e9);nanosleep(&ts,NULL);}}
   }
-  releaseMouse();waitShm();shmFree();
+  audioShutdown();releaseMouse();waitShm();shmFree();
   xcb_disconnect(xc);
   return 0;
 }
