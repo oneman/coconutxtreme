@@ -877,8 +877,10 @@ typedef struct{int x,z;}IP;
 static IP trenchMain[400],trenchSouth[400];static int nTrenchMain=0,nTrenchSouth=0;
 static int roadX=0,roadZ=0;static q32 spawnX=QI(96),spawnZ=QI(20);
 static int cellAt(q32 x,q32 z){const int cx=QT(qfloor(x/CELL)),cz=QT(qfloor(z/CELL));if(cx<0||cz<0||cx>=N||cz>=N)return -1;return cz*N+cx;}
+static int afBuilding=0;static q32 afH(q32 x,q32 z);static q32 afXMin(q32 z);static int afHold(void);static int afUse(void);static int afTarget(void);static void afUpdate(q32 dt);static void afDraw(void); /* Raptor Field (PEACE) */
 static q32 terrainH(q32 x,q32 z){
   if(z>=QI(WORLD)&&(peace||bBuild))return beachH(x,z);
+  if(x<0&&z<QI(WORLD)&&(peace||afBuilding))return afH(x,z);
   if(z<0&&(peace||mcBuildF))return mcH(x,z);
   x=clampd(x,0,QI(WORLD)-QL(1,1000));z=clampd(z,0,QI(WORLD)-QL(1,1000));
   const q32 gx=x/CELL,gz=z/CELL;const int ix=QT(qfloor(gx)),iz=QT(qfloor(gz));const q32 fx=gx-QI(ix),fz=gz-QI(iz);const int i=iz*NV+ix;
@@ -1241,12 +1243,14 @@ static void drawTerrain(void){
     }
   }
 }
+static q32 stLod=0;   /* flying: skip statics smaller than a pixel or so (radius * stLod < depth) */
 static void drawStatics(const Static*list,int nList){
   const int lush=LUSHY;
   for(int s=0;s<nList;s++){
     const Static*o=&list[s];if(lush&&o->tree)continue;
     const q32 dx=o->cx-CX,dy=o->cy-CY,dz=o->cz-CZ,x=QM(dx,M00)+QM(dz,M02),y=QM(dx,M10)+QM(dy,M11)+QM(dz,M12),z=QM(dx,M20)+QM(dy,M21)+QM(dz,M22),r=o->r;
     if(z<-r||z-r>FAR)continue;
+    if(stLod&&QM(r,stLod)<z)continue;
     if(x-QM(z,KX)>QM(r,KXN)||-x-QM(z,KX)>QM(r,KXN)||y-QM(z,KY)>QM(r,KYN)||-y-QM(z,KY)>QM(r,KYN))continue;
     const q32*P=o->P,*UV=o->UV,*C=o->C,*Lt=o->Lt,*J=o->J;const uint8_t*T=o->T,*E=o->E,*D=o->D;const int n=o->n;
     for(int t=0;t<n;t++){
@@ -1425,7 +1429,8 @@ static q32 pushOut(q32 x,q32 z,q32 feet,q32*ox,q32*oz){
   *ox=bx;*oz=bz;return top;
 }
 static void moveH(q32 dx,q32 dz){
-  q32 nx=clampd(PL.x+dx,QI(1),QI(WORLD-1)),nzz=clampd(PL.z+dz,QI(peace?-326:1),QI(peace?WORLD+36:WORLD-1));
+  q32 nx=clampd(PL.x+dx,afXMin(PL.z),QI(WORLD-1)),nzz=clampd(PL.z+dz,QI(peace?-326:1),QI(peace?WORLD+36:WORLD-1));
+  if(nx<QI(1))nzz=clampd(nzz,QI(4),QI(WORLD-4));   /* out on Raptor Field */
   if(inCh){nx=PL.x+dx;nzz=PL.z+dz;const q32 r=hyp2(nx,nzz);if(r>QI(300)){nx=QM(nx,QD(QI(300),r));nzz=QM(nzz,QD(QI(300),r));}}
   q32 l=hyp2(dx,dz);if(l==0)l=QI(1);
   const q32 top=pushOut(nx,nzz,PL.y,&nx,&nzz);
@@ -1447,6 +1452,7 @@ static void updateConceal(void){
 static void updatePlayer(q32 dt){
   if(!PL.alive)return;
   if(pRide>=0){rideUpdate(dt);return;}
+  if(afHold())return;   /* flying the Raptor: afUpdate drives you */
   if(trHold())return;   /* on a vine, a zip line or the slide, or at a synth rack */
   if(peace&&bRace&&nSki){PL.vx=PL.vz=PL.vy=0;PL.jumpBuf=0;return;} /* on a jet ski: raceUpdate drives you */
   if(peace&&mcIn){PL.vx=PL.vz=PL.vy=0;PL.jumpBuf=0;return;} /* in the F1 car: mcUpdate drives you */
@@ -3981,6 +3987,7 @@ static void gWant(Gard*g){
   g->want=cand[QT(qfloor(frand()*nc))];const int big=ITM[g->want].sz>QL(2,10)||g->want==IT_HONEY;g->wantN=big?1+QT(qfloor(frand()*2)):g->want==IT_EGG?2+QT(qfloor(frand()*3)):3+QT(qfloor(frand()*5));
 }
 static void peaceUse(void){
+  if(afUse())return;
   if(pRide>=0){critDismount();return;}
   if(pSit){pSit=0;PL.crouch=0;return;}
   if(mcIn||mcTgt>=0){mcUse();return;}
@@ -4032,6 +4039,7 @@ static void peaceEat(void){
 static void peaceTarget(void){
   pTgt=-1;pTgtG=-1;pTgtC=-1;pTgtB=-1;mcTgt=-1;pPrompt[0]=0;if(!PL.alive)return;
   if(pRide>=0){snprintf(pPrompt,sizeof pPrompt,"*F* get off \xc2\xb7 W/S walk \xc2\xb7 A/D turn");return;}
+  if(afTarget())return;
   q32 best=QHUGE;const q32 fx=qsin(PL.yaw),fz=qcos(PL.yaw);
   for(int i=0;i<nPth;i++){const PThing*t=&pth[i];const q32 dx=t->x-PL.x,dz=t->z-PL.z,d=hyp2(dx,dz),e=d-t->r;if(e>QL(17,10)||qabs(t->y-PL.y)>QL(25,10))continue;
     const q32 al=d>QL(1,100)?QD((QM(dx,fx)+QM(dz,fz)),d):QI(1);if(al<QL(2,10)&&e>QL(4,10))continue;const q32 sc=e+QM((QI(1)-al),QL(12,10));if(sc<best){best=sc;pTgt=i;}}
@@ -5031,6 +5039,7 @@ static void updatePeace(q32 dt){
     addPart((Part){.k=1,.x=t->x+t->sp[0][0],.y=t->y+QL(13,10),.z=t->z+t->sp[0][2],.vx=rnd(-QL(5,100),QL(5,100)),.vy=rnd(QL(3,10),QL(5,10)),.vz=rnd(-QL(5,100),QL(5,100)),.life=QI(2),.max=QI(2),.size=rnd(QL(4,100),QL(7,100)),.rot=rnd(0,TAU),.rv=QL(3,10),.grow=QL(6,10)});}
   critUpdate(dt);
   beachUpdate(dt);
+  afUpdate(dt);
   mcUpdate(dt);
   muUpdate(dt);
   peaceTarget();
@@ -5115,7 +5124,7 @@ static void drawPeace(void){
   lushFur(LC_FUR);drawCritters();lushFur(0);
   for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<QI(70)){lShade=lcAt(gard[i].x,gard[i].z);drawGardener(&gard[i]);}lShade=256;
   lushFur(LC_FUR);setWire(QI(255),QI(240),QI(200));for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<QI(50))drawHen(&hens[i]);lushFur(0);
-  drawBeach();
+  drawBeach();afDraw();
   mcDraw();
   muDraw();
   sgDraw();tgDraw();
@@ -8764,12 +8773,471 @@ static void muDraw(void){
      if(!cross){kBoxD(x-QL(12,100),g-QL(68,100),z-QL(12,1000),x+QL(12,100),g-QL(52,100),z+QL(12,1000),PW);}}}
 }
 
+/* =====================================================================
+ *  RAPTOR FIELD (PEACE, C only). Past the west edge of the map (x < 0,
+ *  where the compass reads W) lies an airfield: a 164 m runway (36/18)
+ *  with its markings and edge lights, a taxiway, an apron, an arched
+ *  hangar, a control tower with a turning radar, a fuel truck and a
+ *  windsock. An F-22 Raptor waits on the apron and you can fly it.
+ *  Around everything a patchwork of steppe fields runs to the horizon,
+ *  so there is a country to fly over. All of it goes in the PEACE list,
+ *  so the war frames do not change.
+ *
+ *  Flying: W/S throttle, SHIFT afterburner, the mouse (or the arrows and
+ *  A/D) pitch and roll, Q/E rudder and nosewheel, SPACE brakes on the
+ *  ground and the speed brake in the air, V chase / far chase / cockpit,
+ *  click or F for flares, F to climb out once stopped. Arcade physics:
+ *  above about 60 m/s it goes where the nose points and trades speed for
+ *  height, below that it stalls and the nose drops; bank and pull to turn.
+ *  Touch down gently with the wheels out (they come down by themselves
+ *  when low and slow) or it is a crash, and the ground crew builds another.
+ * ===================================================================== */
+#define AFX0 QI(-128)       /* airfield west edge; it spans z 0..WORLD */
+#define AFY QI(2)           /* airfield level */
+#define AFPL QI(-1)         /* the steppe around everything */
+#define RWX0 QI(-72)        /* runway: x -72..-58, z 14..178 */
+#define RWX1 QI(-58)
+#define RWXC QI(-65)
+#define RWZ0 QI(14)
+#define RWZ1 QI(178)
+#define JPX QI(-26)         /* the Raptor's parking spot on the apron, nose west */
+#define JPZ QI(96)
+#define JGH QL(21,10)       /* jet origin above the bottom of its wheels */
+#define JFAR QI(1200)       /* the airspace: past this from the map centre it turns home */
+static int afBuilt=0,afSeen=0,afNear=0,jetOn=0,jetGnd=1,jetDead=0,jetView=0,jetTP=0,jetGear=1,jetUp=0,jetOut=0;
+static q32 jP[3],jV[3],jF[3],jU[3],jR[3],jThr=0,jAB=0,jBurn=0,jSx=0,jSy=0,jGearA=QI(1),jDeadT=0,jHd=0,jGp=0,jSpd=0,jMy=0,
+  jCyw=0,jCpt=0,jCam[5],jG=QI(1),jAGL=0,jRoarT=0,jFlCd=0,jAirT=0,afT=0,jPV[3];
+static int jVo[2]={-1,-1};
+static Mesh M_F22,M_F22G,M_F22S,M_JFL,M_SOCK;
+typedef struct{q32 x0,z0,x1,z1;}AfBox;
+static const AfBox AFB[]={{QI(-41),QI(130),QI(-40),QI(152)},{QI(-16),QI(130),QI(-15),QI(152)},{QI(-41),QI(152),QI(-15),QI(153)},  /* hangar walls */
+  {QL(-262,10),QL(538,10),QL(-218,10),QL(582,10)},{QL(-232,10),QI(75),QL(-168,10),QL(818,10)}};                                    /* tower, fuel truck */
+#define NAFB ((int)(sizeof AFB/sizeof AFB[0]))
+
+/* ---- ground: the map's own west edge, flat airfield, then down to the steppe ---- */
+static q32 afH(q32 x,q32 z){
+  const q32 e=terrainH(0,clampd(z,0,QI(WORLD)-QL(1,1000)));
+  const q32 base=lerp(e,AFY,bSS(0,QI(12),-x)),w=QM(QM(bSS(AFX0,AFX0+QI(10),x),bSS(0,QI(10),z)),bSS(QI(WORLD),QI(WORLD-10),z));
+  return lerp(AFPL,base,w);
+}
+static q32 afXMin(q32 z){return peace&&!inCh&&z>QI(3)&&z<QI(WORLD-3)?AFX0+QI(12):QI(1);}
+/* what the jet would hit: the map and the airfield, the beach, the sea, or the steppe */
+static q32 jGround(q32 x,q32 z,int*sea){
+  *sea=0;
+  if(z>=QI(WORLD)){const q32 s=(x<0||x>QI(WORLD))?-QL(32,10):terrainH(x,z);if(s<QL(1,10)){*sea=1;return 0;}return s;}
+  if(x>QI(WORLD)||z<0)return AFPL;
+  return terrainH(x,z);
+}
+
+/* ---- small vector helpers on q32[3] ---- */
+static q32 jDot(const q32*a,const q32*b){return QM(a[0],b[0])+QM(a[1],b[1])+QM(a[2],b[2]);}
+static void jNorm(q32*a){const q32 l=hyp3(a[0],a[1],a[2]);if(l<QL(1,1000)){a[0]=a[1]=0;a[2]=QI(1);return;}a[0]=QD(a[0],l);a[1]=QD(a[1],l);a[2]=QD(a[2],l);}
+static void jCross(const q32*a,const q32*b,q32*o){const q32 x=QM(a[1],b[2])-QM(a[2],b[1]),y=QM(a[2],b[0])-QM(a[0],b[2]),z=QM(a[0],b[1])-QM(a[1],b[0]);o[0]=x;o[1]=y;o[2]=z;}
+static void jRot(q32*a,q32*b,q32 an){const q32 c=qcos(an),s=qsin(an);for(int k=0;k<3;k++){const q32 x=a[k],y=b[k];a[k]=QM(x,c)+QM(y,s);b[k]=QM(y,c)-QM(x,s);}}
+static void jTurnW(q32*v,q32 an){const q32 c=qcos(an),s=qsin(an),x=v[0],z=v[2];v[0]=QM(x,c)+QM(z,s);v[2]=QM(z,c)-QM(x,s);}
+static void jOrtho(void){jNorm(jF);jCross(jU,jF,jR);jNorm(jR);jCross(jF,jR,jU);jNorm(jU);}
+static M34 jMat(void){return mRaw(jR[0],jU[0],jF[0],jP[0],jR[1],jU[1],jF[1],jP[1],jR[2],jU[2],jF[2],jP[2]);}
+static q32 jHead(void){const q32 x=jF[0]-jU[0]/2,z=jF[2]-jU[2]/2;return hyp2(x,z)>QL(1,100)?qatan2(x,z):jHd;}
+
+/* ---- the F-22: lofted chined fuselage, gold canopy, diamond wings, canted tails, 2D nozzles ---- */
+static const q32 JST[][4]={ /* z, chine half width, top, bottom */
+  {QL(94,10),0,0,0},{QL(82,10),QL(35,100),QL(30,100),QL(26,100)},{QL(66,10),QL(70,100),QL(52,100),QL(46,100)},{QI(5),QL(95,100),QL(68,100),QL(60,100)},
+  {QL(36,10),QL(145,100),QL(76,100),QL(72,100)},{QI(2),QI(2),QL(76,100),QL(78,100)},{QI(-1),QL(225,100),QL(70,100),QL(78,100)},{QI(-4),QL(215,100),QL(62,100),QL(70,100)},
+  {QL(-65,10),QL(175,100),QL(52,100),QL(58,100)},{QL(-83,10),QL(145,100),QL(45,100),QL(45,100)},{QI(-9),QL(135,100),QL(42,100),QL(40,100)}};
+#define NJST ((int)(sizeof JST/sizeof JST[0]))
+static void jRing(const q32*s,V3*o){const q32 w=s[1],t=s[2],b=s[3],z=s[0];
+  o[0]=V(0,t,z);o[1]=V(QM(w,QL(55,100)),QM(t,QL(82,100)),z);o[2]=V(w,QM(t,QL(4,100)),z);o[3]=V(QM(w,QL(72,100)),-QM(b,QL(62,100)),z);
+  o[4]=V(0,-b,z);o[5]=V(-QM(w,QL(72,100)),-QM(b,QL(62,100)),z);o[6]=V(-w,QM(t,QL(4,100)),z);o[7]=V(-QM(w,QL(55,100)),QM(t,QL(82,100)),z);}
+static q32 jTopAt(q32 z){for(int i=0;i+1<NJST;i++)if(z<=JST[i][0]&&z>=JST[i+1][0]){const q32 u=QD(z-JST[i][0],JST[i+1][0]-JST[i][0]);return lerp(JST[i][2],JST[i+1][2],u);}return 0;}
+static void jQ(MB*b,V3 a,V3 bb,V3 c,V3 d,Col3 col,V3 n,int two){mbQuadN(b,a,bb,c,d,TX_FLAT,col,n,two);}
+static void jMeshes(void){
+  const Col3 TOP=CL(QL(56,100),QL(59,100),QL(62,100)),SIDE=CL(QL(5,10),QL(53,100),QL(56,100)),BEL=CL(QL(43,100),QL(45,100),QL(48,100)),
+    DARK=CL(QL(1,10),QL(1,10),QL(11,100)),NOZ=CL(QL(3,10),QL(3,10),QL(32,100)),GLASS=CL(QL(66,100),QL(54,100),QL(24,100)),RAD=CL(QL(42,100),QL(44,100),QL(47,100));
+  MB b;mbInit(&b,QI(8));
+  /* fuselage */
+  for(int i=0;i+1<NJST;i++){V3 A[8],B[8];jRing(JST[i],A);jRing(JST[i+1],B);
+    for(int k=0;k<8;k++){const int k2=(k+1)&7;const q32 mx=(A[k].v[0]+A[k2].v[0]+B[k].v[0]+B[k2].v[0])/4,my=(A[k].v[1]+A[k2].v[1]+B[k].v[1]+B[k2].v[1])/4;
+      const Col3 c=i<2?RAD:(k==7||k==0)?TOP:(k==3||k==4)?BEL:SIDE;jQ(&b,A[k],B[k],B[k2],A[k2],c,V(mx,my,i==0?QL(5,10):0),0);}}
+  {V3 A[8];jRing(JST[NJST-1],A);const V3 cc=V(0,0,JST[NJST-1][0]);for(int k=0;k<8;k++)mbTri(&b,cc,A[k],A[(k+1)&7],TX_FLAT,DARK,7,0,&(V3){{0,0,QI(-1)}},NULL);}
+  /* canopy: a long bubble on the spine */
+  {static const q32 CS[][3]={{QL(64,10),QL(4,100),QL(2,100)},{QL(56,10),QL(40,100),QL(36,100)},{QL(46,10),QL(52,100),QL(56,100)},{QL(35,10),QL(48,100),QL(48,100)},{QL(26,10),QL(30,100),QL(22,100)},{QI(2),QL(4,100),QL(2,100)}};
+    for(int i=0;i<5;i++){V3 A[5],B[5];for(int k=0;k<5;k++){const q32 a=QM(QI(k),M_PI/4);
+        A[k]=V(QM(qcos(a),CS[i][1]),jTopAt(CS[i][0])-QL(4,100)+QM(qsin(a),CS[i][2]),CS[i][0]);B[k]=V(QM(qcos(a),CS[i+1][1]),jTopAt(CS[i+1][0])-QL(4,100)+QM(qsin(a),CS[i+1][2]),CS[i+1][0]);}
+      for(int k=0;k<4;k++){const q32 am=QM(QI(k)+QL(5,10),M_PI/4);jQ(&b,A[k],A[k+1],B[k+1],B[k],GLASS,V(qcos(am),qsin(am),0),0);}}}
+  for(int s=-1;s<=1;s+=2){const q32 S=QI(s);
+    /* wings: diamond section, 42 degree leading edge */
+    {const V3 rl=V(QM(S,QI(2)),-QL(5,100),QI(2)),rt=V(QM(S,QI(2)),-QL(5,100),QL(-56,10)),ru=V(QM(S,QI(2)),QL(17,100),QL(-18,10)),rd=V(QM(S,QI(2)),-QL(23,100),QL(-18,10)),
+       tl=V(QM(S,QL(68,10)),-QL(5,100),QL(-22,10)),tt=V(QM(S,QL(68,10)),-QL(5,100),QL(-43,10)),tu=V(QM(S,QL(68,10)),0,QL(-325,100)),td=V(QM(S,QL(68,10)),-QL(9,100),QL(-325,100));
+      jQ(&b,rl,tl,tu,ru,TOP,V(0,QI(1),QL(4,10)),0);jQ(&b,ru,tu,tt,rt,TOP,V(0,QI(1),-QL(2,10)),0);
+      jQ(&b,rl,tl,td,rd,BEL,V(0,QI(-1),QL(4,10)),0);jQ(&b,rd,td,tt,rt,BEL,V(0,QI(-1),-QL(2,10)),0);
+      mbTri(&b,tl,tu,td,TX_FLAT,SIDE,7,0,&(V3){{S,0,0}},NULL);mbTri(&b,tt,tu,td,TX_FLAT,SIDE,7,0,&(V3){{S,0,0}},NULL);}
+    /* stabilators */
+    {const V3 rl=V(QM(S,QL(15,10)),-QL(5,100),QL(-62,10)),rt=V(QM(S,QL(15,10)),-QL(5,100),QL(-96,10)),ru=V(QM(S,QL(15,10)),QL(5,100),QL(-79,10)),
+       tl=V(QM(S,QL(44,10)),-QL(5,100),QL(-83,10)),tt=V(QM(S,QL(44,10)),-QL(5,100),QL(-95,10)),tu=V(QM(S,QL(44,10)),-QL(3,100),QL(-89,10));
+      jQ(&b,rl,tl,tu,ru,TOP,V(0,QI(1),QL(3,10)),0);jQ(&b,ru,tu,tt,rt,TOP,V(0,QI(1),-QL(3,10)),0);jQ(&b,rl,tl,tt,rt,BEL,V(0,QI(-1),0),0);}
+    /* canted fins, 27 degrees out */
+    {const V3 rl=V(QM(S,QL(135,100)),QL(45,100),QL(-44,10)),rt=V(QM(S,QL(135,100)),QL(45,100),QL(-79,10)),tl=V(QM(S,QL(267,100)),QL(303,100),QL(-69,10)),tt=V(QM(S,QL(267,100)),QL(303,100),QL(-875,100));
+      jQ(&b,rl,rt,tt,tl,SIDE,V(QM(S,QL(891,1000)),-QL(454,1000),0),1);}
+    /* intake: grey lip, black mouth, under the chine */
+    {const q32 xi=QM(S,QL(105,100)),xo=QM(S,QL(175,100));
+      jQ(&b,V(xo,-QL(5,100),QL(31,10)),V(xo,-QL(8,10),QL(29,10)),V(xo,-QL(8,10),QI(1)),V(xo,-QL(5,100),QI(1)),SIDE,V(S,0,0),0);
+      jQ(&b,V(xi,-QL(8,10),QL(29,10)),V(xo,-QL(8,10),QL(29,10)),V(xo,-QL(8,10),QI(1)),V(xi,-QL(8,10),QI(1)),BEL,V(0,QI(-1),0),0);
+      jQ(&b,V(xi,-QL(5,100),QL(31,10)),V(xo,-QL(5,100),QL(31,10)),V(xo,-QL(8,10),QL(29,10)),V(xi,-QL(8,10),QL(29,10)),DARK,V(QM(S,QL(3,10)),0,QI(1)),0);}
+    /* two-dimensional nozzles */
+    {const q32 a=QM(S,QL(12,100)),c=QM(S,QL(112,100)),x0=a<c?a:c,x1=a<c?c:a;const int st=b.n;mbBox(&b,x0,-QL(38,100),QL(-995,100),x1,QL(36,100),QL(-87,10),TX_FLAT,NOZ,NULL);(void)st;
+      jQ(&b,V(x0+QL(1,10),-QL(28,100),QL(-996,100)),V(x1-QL(1,10),-QL(28,100),QL(-996,100)),V(x1-QL(1,10),QL(26,100),QL(-996,100)),V(x0+QL(1,10),QL(26,100),QL(-996,100)),DARK,V(0,0,QI(-1)),0);}
+  }
+  M_F22=mbMesh(&b);
+  /* landing gear */
+  mbInit(&b,QI(8));
+  {const Col3 ST=CL(QL(78,100),QL(79,100),QL(8,10)),TY=CL(QL(12,100),QL(12,100),QL(13,100));
+    mbBox(&b,-QL(6,100),-QL(177,100),QL(545,100),QL(6,100),-QL(45,100),QL(56,10),TX_FLAT,ST,NULL);
+    int st=b.n;mbCyl(&b,0,0,-QL(1,10),QL(1,10),QL(33,100),QL(33,100),10,TX_FLAT,TY,1);mbXf(&b,st,mC(2,mT(0,-QL(177,100),QL(55,10)),mRZ(M_PI/2)));
+    for(int s=-1;s<=1;s+=2){const q32 x=QM(QI(s),QL(155,100));
+      mbBox(&b,x-QL(7,100),-QL(17,10),QL(-157,100),x+QL(7,100),-QL(6,10),QL(-143,100),TX_FLAT,ST,NULL);
+      mbBox(&b,x+QM(QI(s),QL(15,100))-QL(2,100),-QL(14,10),QL(-24,10),x+QM(QI(s),QL(15,100))+QL(2,100),-QL(5,10),QL(-6,10),TX_FLAT,CL(QL(5,10),QL(53,100),QL(56,100)),NULL);
+      st=b.n;mbCyl(&b,0,0,-QL(13,100),QL(13,100),QL(4,10),QL(4,10),12,TX_FLAT,TY,1);mbXf(&b,st,mC(2,mT(x+QM(QI(s),QL(7,100)),-QL(17,10),QL(-15,10)),mRZ(M_PI/2)));}}
+  M_F22G=mbMesh(&b);
+  /* planform shadow: z bands that never overlap, so the darkening is even */
+  mbInit(&b,QI(8));
+  {static const q32 OL[][2]={{0,QL(94,10)},{QL(7,10),QL(66,10)},{QL(145,100),QL(36,10)},{QI(2),QI(2)},{QL(68,10),QL(-22,10)},{QL(68,10),QL(-43,10)},{QL(21,10),QL(-56,10)},{QL(18,10),QL(-62,10)},{QL(44,10),QL(-83,10)},{QL(44,10),QL(-95,10)},{QL(14,10),QL(-96,10)},{QL(12,10),QL(-995,100)},{0,QL(-995,100)}};
+    for(int s=-1;s<=1;s+=2)for(int i=0;i+1<(int)(sizeof OL/sizeof OL[0]);i++){const q32 S=QI(s);
+      jQ(&b,V(0,0,OL[i][1]),V(QM(S,OL[i][0]),0,OL[i][1]),V(QM(S,OL[i+1][0]),0,OL[i+1][1]),V(0,0,OL[i+1][1]),CL(QI(1),QI(1),QI(1)),V(0,QI(1),0),1);}}
+  M_F22S=mbMesh(&b);
+  /* afterburner plume: a cone from z 0 back to z -1 */
+  mbInit(&b,QI(8));{const int st=b.n;mbCyl(&b,0,0,0,QI(1),QI(1),QL(8,100),8,TX_FLAT,CL(QI(1),QI(1),QI(1)),0);mbXf(&b,st,mRX(-M_PI/2));}M_JFL=mbMesh(&b);
+  /* windsock: orange and white bands, along +z */
+  mbInit(&b,QI(8));
+  for(int i=0;i<5;i++){const int st=b.n;const q32 r0=QL(45,100)-QM(QI(i),QL(5,100)),r1=r0-QL(5,100);
+    mbCyl(&b,0,0,QM(QI(i),QL(6,10)),QM(QI(i+1),QL(6,10)),r0,r1,8,TX_FLAT,i&1?CL(QL(95,100),QL(95,100),QL(92,100)):CL(QI(1),QL(45,100),QL(12,100)),0);mbXf(&b,st,mRX(M_PI/2));
+    for(int t=st;t<b.n;t++)b.d[t]=1;}
+  M_SOCK=mbMesh(&b);
+}
+
+/* ---- building the field ---- */
+static void afRect(MB*mb,q32 x0,q32 z0,q32 x1,q32 z1,q32 y,int tex,Col3 c){mbQuadN(mb,V(x0,y,z0),V(x1,y,z0),V(x1,y,z1),V(x0,y,z1),tex,c,V(0,QI(1),0),0);}
+/* a 7-segment runway number, 3 x 6 m; dir 1 reads facing north, -1 facing south */
+static void afDigit(MB*mb,int d,q32 cx,q32 cz,int dir,q32 y,Col3 c){
+  static const uint8_t SEG[10]={0x3f,0x06,0x5b,0x4f,0x66,0x6d,0x7d,0x07,0x7f,0x6f};
+  static const q32 R[7][4]={{0,QL(54,10),QI(3),QI(6)},{QL(24,10),QI(3),QI(3),QI(6)},{QL(24,10),0,QI(3),QI(3)},{0,0,QI(3),QL(6,10)},{0,0,QL(6,10),QI(3)},{0,QI(3),QL(6,10),QI(6)},{0,QL(27,10),QI(3),QL(33,10)}};
+  for(int k=0;k<7;k++){if(!((SEG[d]>>k)&1))continue;const q32 u0=R[k][0]-QL(15,10),v0=R[k][1]-QI(3),u1=R[k][2]-QL(15,10),v1=R[k][3]-QI(3);
+    if(dir>0)afRect(mb,cx+u0,cz+v0,cx+u1,cz+v1,y,TX_FLAT,c);else afRect(mb,cx-u1,cz-v1,cx-u0,cz-v0,y,TX_FLAT,c);}
+}
+static void afLamp(MB*mb,q32 x,q32 z,Col3 c){mbBox(mb,x-QL(5,100),AFY,z-QL(5,100),x+QL(5,100),AFY+QL(25,100),z+QL(5,100),TX_FLAT,CL(QL(3,10),QL(3,10),QL(3,10)),NULL);
+  mbBox(mb,x-QL(12,100),AFY+QL(25,100),z-QL(12,100),x+QL(12,100),AFY+QL(45,100),z+QL(12,100),TX_FLAT,c,NULL);}
+static const Col3 AFSEA={QL(12,100),QL(38,100),QL(58,100)};
+static const Col3 AFC[6]={{QL(86,100),QL(74,100),QL(38,100)},{QL(42,100),QL(6,10),QL(28,100)},{QL(32,100),QL(48,100),QL(24,100)},{QL(5,10),QL(38,100),QL(26,100)},{QL(78,100),QL(7,10),QL(22,100)},{QL(68,100),QL(7,10),QL(45,100)}};
+/* one steppe tile: two or three fields in stripes */
+static void afFieldTile(q32 x0,q32 z0,q32 x1,q32 z1){
+  MB mb;mbInit(&mb,QI(1));const int n=2+(RNG()<QL(4,10)),along=RNG()<QL(5,10);
+  for(int i=0;i<n;i++){const q32 a=QD(QI(i),QI(n)),bq=QD(QI(i+1),QI(n)),j=QI(1)+rr(-QL(6,100),QL(6,100));const Col3 c=AFC[QT(qfloor(RNG()*6))];const Col3 cj=CL(QM(c.r,j),QM(c.g,j),QM(c.b,j));
+    if(along)afRect(&mb,lerp(x0,x1,a),z0,lerp(x0,x1,bq),z1,AFPL,TX_FLAT,cj);else afRect(&mb,x0,lerp(z0,z1,a),x1,lerp(z0,z1,bq),AFPL,TX_FLAT,cj);}
+  bAdd(&mb);
+}
+static int afInside(q32 x0,q32 z0,q32 x1,q32 z1,q32 X0,q32 Z0,q32 X1,q32 Z1){return x0>=X0&&x1<=X1&&z0>=Z0&&z1<=Z1;}
+static void afSeaRect(q32 x0,q32 z0,q32 x1,q32 z1){MB mb;mbInit(&mb,QI(1));afRect(&mb,x0,z0,x1,z1,-QL(6,10),TX_FLAT,AFSEA);bAdd(&mb);}
+/* one 64 m steppe tile; round the south coast circuit (x 0..192, z -330..0) leave its land alone and lay sea round it */
+static void afTile64(q32 x,q32 z){
+  const int south=x>=QI(-64)&&x<QI(320)&&z>=QI(-448)&&z<0,onMc=x>=0&&x<QI(MCX1);
+  if(south&&onMc){if(z<-QI(MCZ1))afSeaRect(x,z,x+QI(64),mind(z+QI(64),-QI(MCZ1)));}
+  else if(south&&(x>=0||z<QI(-256)))afSeaRect(x,z,x+QI(64),z+QI(64));
+  else afFieldTile(x,z,x+QI(64),z+QI(64));
+}
+static void afSteppe(void){
+  /* 64 m tiles near the map, 128 m tiles further out, up to the sea at z 200 */
+  for(q32 z=QI(-576);z<QI(192);z+=QI(64))for(q32 x=QI(-640);x<QI(768);x+=QI(64))if(!afInside(x,z,x+QI(64),z+QI(64),AFX0,0,QI(WORLD),QI(WORLD)))afTile64(x,z);
+  for(q32 z=QI(64);z>QI(-2000);z-=QI(128))for(q32 x=QI(-2176);x<QI(2304);x+=QI(128))if(!afInside(x,z,x+QI(128),z+QI(128),QI(-640),QI(-576),QI(768),QI(192)))afFieldTile(x,z,x+QI(128),z+QI(128));
+  for(q32 x=QI(-2176);x<QI(2304);){const int nr=x>=QI(-640)&&x<QI(768);const q32 w=nr?QI(64):QI(128);
+    if(x+w<=0||x>=QI(WORLD)){MB mb;mbInit(&mb,QI(1));afRect(&mb,x,QI(WORLD),x+w,QI(200),AFPL,TX_FLAT,AFC[2]);afRect(&mb,x,QI(200),x+w,QI(264),-QL(6,10),TX_FLAT,AFSEA);bAdd(&mb);}x+=w;}
+  /* open sea further out than the live sea is drawn: under it (where the water is already opaque) and on to the horizon */
+  for(q32 z=QI(264);z<QI(2300);z+=QI(256))for(q32 x=QI(-2176);x<QI(2304);x+=QI(256)){MB mb;mbInit(&mb,QI(1));afRect(&mb,x,z,x+QI(256),z+QI(256),-QL(6,10),TX_FLAT,AFSEA);bAdd(&mb);}
+  /* the map's east and south sides go down to the steppe */
+  MB mb;mbInit(&mb,QI(4));const Col3 soil=CL(QL(72,100),QL(6,10),QL(48,100));
+  for(int i=0;i<WORLD;i+=2){const q32 a=QI(i),b2=QI(i+2),e=QI(WORLD);
+    mbQuadN(&mb,V(e,terrainH(e,a),a),V(e,terrainH(e,b2),b2),V(e,AFPL,b2),V(e,AFPL,a),TX_DIRT,soil,V(QI(1),0,0),0);
+    if(mb.n>120){bAdd(&mb);mbInit(&mb,QI(4));}}
+  /* the south coast's west side, where it stands above the steppe */
+  for(q32 a=0;a>-QI(MCZ1);a-=QI(2)){const q32 b2=a-QI(2),ha=mcH(0,a),hb=mcH(0,b2);
+    if(maxd(ha,hb)>AFPL)mbQuadN(&mb,V(0,hb,b2),V(0,ha,a),V(0,AFPL,a),V(0,AFPL,b2),TX_DIRT,soil,V(QI(-1),0,0),0);
+    if(mb.n>120){bAdd(&mb);mbInit(&mb,QI(4));}}
+  bAdd(&mb);
+}
+static void afGrass(void){
+  /* 4 m cells out west, 2 m next to the map so its edge matches the map's own vertices */
+  for(q32 cz=0;cz<QI(WORLD);cz+=QI(32))for(q32 cx=AFX0;cx<0;cx+=QI(32)){MB mb;mbInit(&mb,QI(32));
+    for(q32 z=cz;z<cz+QI(32);){const q32 st=cx>=QI(-32)?QI(2):QI(4);
+      for(q32 x=cx;x<cx+QI(32);x+=st){const q32 x1=x+st,z1=z+st;const q32 h00=afH(x,z),h10=afH(x1,z),h01=afH(x,z1),h11=afH(x1,z1);
+        const int band=QT(qfloor(QD(x-AFX0,QI(8))))&1;const q32 j=(band?QL(103,100):QL(95,100))+rr(-QL(3,100),QL(3,100)),k=clampd(QD((h00+h11)/2-AFPL,AFY-AFPL),QL(7,10),QI(1));
+        mbQuadN(&mb,V(x,h00,z),V(x1,h10,z),V(x1,h11,z1),V(x,h01,z1),TX_GRASS,CL(QM(j,k),QM(j,k),QM(QM(j,k),QL(95,100))),V(0,QI(1),0),0);}
+      z+=cx>=QI(-32)?QI(2):QI(4);}
+    bAdd(&mb);}
+}
+static void afPaving(void){
+  const q32 ya=AFY+QL(4,100),ym=AFY+QL(8,100);const Col3 ASP=CL(QL(31,100),QL(32,100),QL(34,100)),CON=CL(QL(84,100),QL(84,100),QL(82,100)),WH=CL(QL(93,100),QL(93,100),QL(9,10)),YE=CL(QL(96,100),QL(78,100),QL(2,10));
+  for(q32 z=RWZ0;z<RWZ1;z+=QI(16)){MB mb;mbInit(&mb,QI(32));const q32 j=QI(1)+rr(-QL(4,100),QL(4,100));afRect(&mb,RWX0,z,RWX1,mind(z+QI(16),RWZ1),ya,TX_CONC,CL(QM(ASP.r,j),QM(ASP.g,j),QM(ASP.b,j)));bAdd(&mb);}
+  MB mb;mbInit(&mb,QI(32));
+  afRect(&mb,QI(-58),QI(92),QI(-38),QI(100),ya,TX_CONC,ASP);                       /* taxiway */
+  afRect(&mb,QI(-38),QI(72),QI(-14),QI(152),ya,TX_CONC,CON);                       /* apron and hangar floor */
+  bAdd(&mb);mbInit(&mb,QI(32));
+  /* runway paint: thresholds, numbers, aiming points, centreline, side stripes */
+  for(int e=0;e<2;e++){const q32 z0=e?RWZ1-QI(10):RWZ0+QI(2);
+    for(int k=0;k<4;k++){const q32 o=QL(12,10)+QM(QI(k),QL(14,10));afRect(&mb,RWXC+o-QL(5,10),z0,RWXC+o+QL(5,10),z0+QI(8),ym,TX_FLAT,WH);afRect(&mb,RWXC-o-QL(5,10),z0,RWXC-o+QL(5,10),z0+QI(8),ym,TX_FLAT,WH);}
+    const q32 za=e?RWZ1-QI(40):RWZ0+QI(30);afRect(&mb,RWXC+QL(22,10),za,RWXC+QL(38,10),za+QI(10),ym,TX_FLAT,WH);afRect(&mb,RWXC-QL(38,10),za,RWXC-QL(22,10),za+QI(10),ym,TX_FLAT,WH);}
+  afDigit(&mb,3,RWXC-QL(22,10),RWZ0+QI(17),1,ym,WH);afDigit(&mb,6,RWXC+QL(22,10),RWZ0+QI(17),1,ym,WH);
+  afDigit(&mb,1,RWXC+QL(22,10),RWZ1-QI(17),-1,ym,WH);afDigit(&mb,8,RWXC-QL(22,10),RWZ1-QI(17),-1,ym,WH);
+  for(q32 z=RWZ0+QI(24);z<RWZ1-QI(28);z+=QI(10))afRect(&mb,RWXC-QL(3,10),z,RWXC+QL(3,10),z+QI(5),ym,TX_FLAT,WH);
+  afRect(&mb,RWX0+QL(3,10),RWZ0,RWX0+QL(7,10),RWZ1,ym,TX_FLAT,WH);afRect(&mb,RWX1-QL(7,10),RWZ0,RWX1-QL(3,10),RWZ1,ym,TX_FLAT,WH);
+  /* taxi line from the runway centre to the parking spot, and the parking box */
+  afRect(&mb,RWXC,QL(958,10),JPX-QI(5),QL(962,10),ym,TX_FLAT,YE);
+  afRect(&mb,QI(-37),QI(85),QI(-15),QL(855,10),ym,TX_FLAT,YE);afRect(&mb,QI(-37),QL(1065,10),QI(-15),QI(107),ym,TX_FLAT,YE);
+  afRect(&mb,QI(-15),QI(85),QL(-145,10),QI(107),ym,TX_FLAT,YE);
+  bAdd(&mb);mbInit(&mb,QI(32));
+  /* edge lights, green thresholds, red ends */
+  for(q32 z=RWZ0+QI(4);z<RWZ1;z+=QI(12)){afLamp(&mb,RWX0-QL(8,10),z,CL(QI(1),QL(95,100),QL(75,100)));afLamp(&mb,RWX1+QL(8,10),z,CL(QI(1),QL(95,100),QL(75,100)));}
+  for(q32 x=RWX0;x<=RWX1;x+=QI(2)){afLamp(&mb,x,RWZ0-QI(1),CL(QL(3,10),QI(1),QL(4,10)));afLamp(&mb,x,RWZ1+QI(1),CL(QI(1),QL(25,100),QL(2,10)));}
+  bAdd(&mb);
+}
+static void afBuildings(void){
+  MB mb;mbInit(&mb,QI(32));
+  /* the hangar: an arched shed open to the south, x -40..-16, z 130..152 */
+  {const Col3 SH=CL(QL(7,10),QL(74,100),QL(72,100));const q32 cx=QI(-28),hw=QI(12),hh=QI(9),z0=QI(130),z1=QI(152);
+    for(int i=0;i<14;i++){const q32 a0=QM(QD(QI(i),QI(14)),M_PI),a1=QM(QD(QI(i+1),QI(14)),M_PI),x0=cx+QM(qcos(a0),hw),y0=AFY+QM(qsin(a0),hh),x1=cx+QM(qcos(a1),hw),y1=AFY+QM(qsin(a1),hh);
+      const Col3 c=i&1?SH:CL(QM(SH.r,QL(92,100)),QM(SH.g,QL(92,100)),QM(SH.b,QL(92,100)));
+      mbQuadN(&mb,V(x0,y0,z0),V(x1,y1,z0),V(x1,y1,z1),V(x0,y0,z1),TX_CONC,c,V(QM(qcos((a0+a1)/2),hh),QM(qsin((a0+a1)/2),hw),0),1);
+      mbTri(&mb,V(cx,AFY,z1),V(x0,y0,z1),V(x1,y1,z1),TX_CONC,SH,7,1,&(V3){{0,0,QI(1)}},NULL);
+      if(y0>AFY+QL(68,10)||y1>AFY+QL(68,10)){const q32 ya=maxd(y0,AFY+QL(68,10)),yb=maxd(y1,AFY+QL(68,10));mbQuadN(&mb,V(x0,AFY+QL(68,10),z0),V(x1,AFY+QL(68,10),z0),V(x1,yb,z0),V(x0,ya,z0),TX_CONC,SH,V(0,0,QI(-1)),1);}}
+    /* inside: tool chests, a ladder, crates */
+    mbBox(&mb,QI(-39),AFY,QI(145),QL(-378,10),AFY+QL(11,10),QI(147),TX_FLAT,CL(QL(82,100),QL(14,100),QL(12,100)),NULL);
+    mbBox(&mb,QI(-39),AFY,QL(1475,10),QL(-378,10),AFY+QL(11,10),QL(1495,10),TX_FLAT,CL(QL(82,100),QL(14,100),QL(12,100)),NULL);
+    mbBox(&mb,QI(-20),AFY,QI(146),QI(-18),AFY+QL(15,10),QI(148),TX_CRATE,CL(QI(1),QI(1),QI(1)),NULL);mbBox(&mb,QL(-195,10),AFY+QL(15,10),QL(1465,10),QL(-185,10),AFY+QL(25,10),QL(1475,10),TX_CRATE,CL(QI(1),QI(1),QI(1)),NULL);
+    for(int k=0;k<2;k++)mbBox(&mb,QI(-24)+QM(QI(k),QL(6,10)),AFY,QI(144),QI(-24)+QM(QI(k),QL(6,10))+QL(6,100),AFY+QL(35,10),QL(14406,100),TX_FLAT,CL(QL(9,10),QL(8,10),QL(2,10)),NULL);
+    for(int k=0;k<6;k++)mbBox(&mb,QI(-24),AFY+QL(3,10)+QM(QI(k),QL(55,100)),QI(144),QL(-234,10),AFY+QL(35,100)+QM(QI(k),QL(55,100)),QL(14406,100),TX_FLAT,CL(QL(9,10),QL(8,10),QL(2,10)),NULL);}
+  bAdd(&mb);mbInit(&mb,QI(32));
+  /* control tower */
+  {const q32 x=QI(-24),z=QI(56);const Col3 W=CL(QL(95,100),QL(94,100),QL(92,100));
+    mbBox(&mb,x-QL(22,10),AFY,z-QL(22,10),x+QL(22,10),AFY+QI(9),z+QL(22,10),TX_PLASTER,W,NULL);
+    mbBox(&mb,x+QL(221,100),AFY,z-QL(6,10),x+QL(225,100),AFY+QL(22,10),z+QL(6,10),TX_FLAT,CL(QL(25,100),QL(3,10),QL(35,100)),NULL);
+    mbBox(&mb,x-QI(3),AFY+QI(9),z-QI(3),x+QI(3),AFY+QI(12),z+QI(3),TX_FLAT,CL(QL(22,100),QL(34,100),QL(4,10)),NULL);
+    for(int i=0;i<4;i++){const q32 px=x+((i&1)?QL(29,10):-QL(29,10)),pz=z+((i&2)?QL(29,10):-QL(29,10));mbBox(&mb,px-QL(12,100),AFY+QI(9),pz-QL(12,100),px+QL(12,100),AFY+QI(12),pz+QL(12,100),TX_FLAT,W,NULL);}
+    mbBox(&mb,x-QL(34,10),AFY+QI(12),z-QL(34,10),x+QL(34,10),AFY+QL(126,10),z+QL(34,10),TX_PLASTER,W,NULL);
+    mbBox(&mb,x-QL(5,100),AFY+QL(126,10),z-QL(5,100),x+QL(5,100),AFY+QI(16),z+QL(5,100),TX_FLAT,CL(QL(6,10),QL(6,10),QL(6,10)),NULL);}
+  /* fuel truck */
+  {const q32 x=QI(-20),z=QI(78);const Col3 OL=CL(QL(42,100),QL(48,100),QL(3,10));
+    mbBox(&mb,x-QL(12,10),AFY+QL(5,10),QI(80),x+QL(12,10),AFY+QL(25,10),QL(818,10),TX_FLAT,OL,NULL);
+    mbBox(&mb,x-QL(12,10),AFY+QL(3,10),z-QL(3,10),x+QL(12,10),AFY+QL(7,10),QI(80),TX_FLAT,CL(QL(25,100),QL(25,100),QL(25,100)),NULL);
+    const int st=mb.n;mbCyl(&mb,0,0,-QL(28,10),QL(1,10),QI(1),QI(1),12,TX_FLAT,CL(QL(9,10),QL(9,10),QL(88,100)),1);mbXf(&mb,st,mC(2,mT(x,AFY+QL(17,10),z),mRX(M_PI/2)));
+    for(int k=0;k<3;k++){const int s2=mb.n;mbCyl(&mb,0,0,-QL(13,10),QL(13,10),QL(45,100),QL(45,100),8,TX_FLAT,CL(QL(1,10),QL(1,10),QL(1,10)),1);mbXf(&mb,s2,mC(2,mT(x,AFY+QL(45,100),z-QL(16,10)+QM(QI(k),QL(17,10))),mRZ(M_PI/2)));}}
+  /* windsock mast and apron floodlights */
+  mbCyl(&mb,QI(-52),QI(36),AFY,AFY+QI(6),QL(7,100),QL(5,100),6,TX_FLAT,CL(QL(85,100),QL(85,100),QL(85,100)),1);
+  for(int i=0;i<3;i++){const q32 x=QI(-13),z=QI(74)+QM(QI(i),QI(26));mbCyl(&mb,x,z,AFY,AFY+QI(10),QL(12,100),QL(8,100),6,TX_FLAT,CL(QL(55,100),QL(55,100),QL(55,100)),1);
+    mbBox(&mb,x-QL(6,10),AFY+QI(10),z-QL(3,10),x+QL(2,10),AFY+QL(105,10),z+QL(3,10),TX_FLAT,CL(QL(95,100),QL(95,100),QL(85,100)),NULL);}
+  bAdd(&mb);
+}
+static void afPark(void){
+  jetDead=0;jetGnd=1;jetGear=1;jGearA=QI(1);jThr=0;jAB=0;jBurn=0;jSpd=0;jGp=0;jHd=-M_PI/2;jAirT=0;jetUp=0;
+  jP[0]=JPX;jP[1]=AFY+JGH;jP[2]=JPZ;jF[0]=QI(-1);jF[1]=jF[2]=0;jU[0]=jU[2]=0;jU[1]=QI(1);jOrtho();jV[0]=jV[1]=jV[2]=0;memcpy(jPV,jV,sizeof jV);
+}
+static void afBuild(void){
+  if(afBuilt)return;afBuilt=1;afBuilding=1;
+  const uint32_t saved=rngState;rngSeed(20261217);
+  jMeshes();afSteppe();afGrass();afPaving();afBuildings();afPark();
+  afBuilding=0;rngState=saved;
+}
+
+/* ---- flying ---- */
+static void jGroundAtt(void){const q32 cp=qcos(jGp),sp=qsin(jGp),sh=qsin(jHd),ch=qcos(jHd);
+  jF[0]=QM(sh,cp);jF[1]=sp;jF[2]=QM(ch,cp);jU[0]=-QM(sh,sp);jU[1]=cp;jU[2]=-QM(ch,sp);jOrtho();}
+static void jStopSound(void){for(int i=0;i<2;i++)if(jVo[i]>=0){stopVoice(jVo[i]);jVo[i]=-1;}}
+static void jSound(q32 dt){
+  if(!auLive()||muted||jetDead){jStopSound();return;}
+  for(int i=0;i<2;i++)if(jVo[i]<0)jVo[i]=makeVoice(i?DT_FPV:DT_HEAVY);
+  const q32 sp=jBurn,ab=jAB,ext=jetView<2?QI(1):QL(6,10);
+  pthread_mutex_lock(&AU.mu);
+  DVoice*v=dvOf(jVo[0]);if(v){v->ft=QI(34)+QM(sp,QI(40))+QM(ab,QI(22));v->lft=QI(240)+QM(sp,QI(900))+QM(ab,QI(1400));v->gt=QM(QL(9,100)+QM(sp,QL(12,100))+QM(ab,QL(1,10)),ext);v->pant=0;}
+  v=dvOf(jVo[1]);if(v){v->ft=QI(480)+QM(sp,QI(1100));v->lft=QI(1600)+QM(sp,QI(2600));v->gt=QM(QL(15,1000)+QM(sp,QL(3,100)),ext);v->pant=0;}
+  pthread_mutex_unlock(&AU.mu);
+  jRoarT-=dt;if(jRoarT<=0){jRoarT=QL(2,10);const q32 wind=clampd(QD(jSpd,QI(250)),0,QI(1));
+    sndNoise(0,QL(45,100),FT_LP,QI(380)+QM(sp,QI(1300))+QM(ab,QI(1700)),QL(7,10),QM(QL(4,100)+QM(sp,QL(9,100))+QM(ab,QL(16,100)),ext),0,0);
+    if(!jetGnd)sndNoise(0,QL(45,100),FT_BP,QI(900)+QM(wind,QI(2400)),QL(5,10),QM(QM(wind,QL(1,10)),ext),0,0);}
+}
+static void jetEnter(void){
+  if(jetOn||jetDead)return;
+  jetOn=1;jetTP=thirdPerson;thirdPerson=0;jetView=0;ruleOut=0;jSx=jSy=0;jMy=PL.yaw;PL.pitch=0;jCyw=jHead();jCpt=0;jRoarT=0;
+  score+=QI(10);sndNoise(0,QL(6,10),FT_HP,QI(2500),QL(7,10),QL(1,10),0,0);sndTone(QL(2,10),QL(14,10),OSC_SAW,QI(90),QI(420),QL(5,100),0,1);
+  toast("YOU CLIMB INTO THE F-22 RAPTOR",0xff9fd8ff,QL(25,10));
+  toast("W/S throttle \xc2\xb7 SHIFT afterburner \xc2\xb7 MOUSE or ARROWS pitch and roll \xc2\xb7 A/D roll \xc2\xb7 Q/E rudder",0xffe8e4d2,QL(6,1));
+  toast("SPACE brakes \xc2\xb7 V camera \xc2\xb7 CLICK flares \xc2\xb7 F climb out once stopped",0xffe8e4d2,QL(6,1));
+}
+static void jetLeave(void){
+  if(!jetOn)return;
+  jetOn=0;thirdPerson=jetTP;setFar(QI(82),QI(26));stLod=0;jStopSound();
+  q32 x=jP[0]-QM(jR[0],QI(4))+QM(jF[0],QI(3)),z=jP[2]-QM(jR[2],QI(4))+QM(jF[2],QI(3));
+  if(jetDead){x=JPX+QI(3);z=JPZ-QI(8);}
+  PL.x=clampd(x,AFX0+QI(13),QI(WORLD-2));PL.z=clampd(z,QI(4),QI(WORLD-4));PL.y=groundAt(PL.x,PL.z,QHUGE);PL.vx=PL.vy=PL.vz=0;PL.grounded=1;PL.crouch=0;
+  PL.yaw=qatan2(jP[0]-PL.x,jP[2]-PL.z);PL.pitch=0;PL.ecam=PL.y+QL(162,100);
+}
+static void jetCrash(int sea){
+  jetDead=1;jDeadT=0;jThr=jAB=jBurn=0;jStopSound();
+  const q32 x=jP[0],y=jP[1],z=jP[2],sp=hyp3(jV[0],jV[1],jV[2]);
+  if(sea){for(int i=0;i<40;i++){const q32 a=rnd(0,TAU),r=rnd(QI(2),QI(9));
+      addPart((Part){.k=0,.x=x+QM(qsin(a),rnd(0,QI(3))),.y=QL(2,10),.z=z+QM(qcos(a),rnd(0,QI(3))),.vx=QM(qsin(a),r)+QM(jV[0],QL(15,100)),.vy=rnd(QI(6),QI(18)),.vz=QM(qcos(a),r)+QM(jV[2],QL(15,100)),.life=rnd(QL(8,10),QL(18,10)),.max=QL(18,10),.size=rnd(QL(15,100),QL(4,10)),.rot=rnd(0,TAU),.rv=rnd(QI(-6),QI(6)),.col={QI(4),QI(4),QI(5)},.hasCol=1});}
+    sndNoise(0,QL(18,10),FT_LP,QI(900),QL(6,10),QL(5,10),0,QI(200));}
+  else{addPart((Part){.k=2,.x=x,.y=y,.z=z,.vy=QI(2),.life=QL(16,10),.max=QL(16,10),.size=QI(7),.rot=rnd(0,TAU),.rv=rnd(QI(-1),QI(1))});
+    for(int i=0;i<36;i++){const q32 a=rnd(0,TAU),r=rnd(QI(3),QI(14));addPart((Part){.k=0,.x=x,.y=y+QL(5,10),.z=z,.vx=QM(qsin(a),r)+QM(jV[0],QL(3,10)),.vy=rnd(QI(4),QI(16)),.vz=QM(qcos(a),r)+QM(jV[2],QL(3,10)),.life=rnd(QL(15,10),QI(3)),.max=QI(3),.size=rnd(QL(2,10),QL(7,10)),.rot=rnd(0,TAU),.rv=rnd(QI(-8),QI(8)),.col={QL(5,10),QL(52,100),QL(55,100)},.hasCol=1});}
+    for(int i=0;i<16;i++)addPart((Part){.k=1,.x=x+rnd(QI(-4),QI(4)),.y=y+rnd(QI(1),QI(4)),.z=z+rnd(QI(-4),QI(4)),.vx=rnd(-QL(6,10),QL(6,10)),.vy=rnd(QI(1),QI(3)),.vz=rnd(-QL(6,10),QL(6,10)),.life=rnd(QI(4),QI(8)),.max=QI(8),.size=rnd(QI(2),QI(4)),.rot=rnd(0,TAU),.rv=rnd(-QL(3,10),QL(3,10)),.grow=rnd(QL(5,10),QL(9,10))});
+    for(int i=0;i<20;i++)addPart((Part){.k=3,.x=x,.y=y+QI(1),.z=z,.vx=rnd(QI(-14),QI(14)),.vy=rnd(QI(3),QI(16)),.vz=rnd(QI(-14),QI(14)),.life=rnd(QL(5,10),QL(12,10)),.max=QL(12,10),.size=QL(15,100)});
+    addPart((Part){.k=5,.x=x,.y=y,.z=z,.life=QL(5,10),.max=QL(5,10),.size=QI(9)});}
+  sndExplosion(hyp3(CX-x,CY-y,CZ-z),0,QI(2));shake=QL(14,10);flashT=QL(5,10);
+  toast(sea?"SPLASHDOWN. THE RAPTOR SINKS.":sp>QI(60)?"THE RAPTOR IS DOWN":"YOU BENT THE RAPTOR",0xffff8a5c,QI(3));
+  toast("THE GROUND CREW WILL BUILD ANOTHER ONE",0xffe8e4d2,QI(3));
+}
+static void jetFlares(void){
+  if(jFlCd>0)return;jFlCd=QL(5,10);
+  for(int i=0;i<8;i++){const q32 sd=(i&1)?QI(1):QI(-1),r=rnd(QI(6),QI(14));
+    addPart((Part){.k=3,.x=jP[0]-QM(jF[0],QI(5))-QM(jU[0],QL(5,10)),.y=jP[1]-QM(jF[1],QI(5))-QM(jU[1],QL(5,10)),.z=jP[2]-QM(jF[2],QI(5))-QM(jU[2],QL(5,10)),
+      .vx=QM(jV[0],QL(55,100))+QM(QM(jR[0],sd),r)+rnd(QI(-2),QI(2)),.vy=QM(jV[1],QL(55,100))+QM(QM(jR[1],sd),r)+rnd(QI(-1),QI(5)),.vz=QM(jV[2],QL(55,100))+QM(QM(jR[2],sd),r)+rnd(QI(-2),QI(2)),
+      .life=rnd(QL(16,10),QL(26,10)),.max=QL(26,10),.size=QL(3,10)});}
+  sndNoise(0,QL(25,100),FT_HP,QI(1800),QL(7,10),QL(14,100),0,0);
+}
+static void jetFly(q32 dt){
+  const q32 g=QL(98,10);
+  /* the mouse moves a stick that springs back; keys add to it */
+  const q32 mdx=wrapA(PL.yaw-jMy),mdy=PL.pitch;PL.pitch=0;
+  if(thirdPerson){thirdPerson=0;jetView=(jetView+1)%3;toast(jetView==0?"CHASE CAMERA":jetView==1?"FAR CHASE CAMERA":"COCKPIT",0xff9fd8ff,QI(1));}
+  jSx=clampd(jSx+QM(mdx,QI(4)),QI(-1),QI(1));jSy=clampd(jSy+QM(mdy,QI(4)),QI(-1),QI(1));
+  const q32 dec=mind(QI(1),dt*3);jSx-=QM(jSx,dec);jSy-=QM(jSy,dec);
+  const q32 kr=QI((K[KC_D]||K[KC_RIGHT])?1:0)-QI((K[KC_A]||K[KC_LEFT])?1:0),kp=QI(K[KC_UP]?1:0)-QI(K[KC_DOWN]?1:0),ky=QI(K[KC_E]?1:0)-QI(K[KC_Q]?1:0);
+  const q32 roll=clampd(jSx+kr,QI(-1),QI(1)),pit=clampd(jSy+kp,QI(-1),QI(1));
+  const int ab=K[KC_LSHIFT]||K[KC_RSHIFT],brake=K[KC_SPACE];
+  if(K[KC_W]||ab)jThr=mind(QI(1),jThr+QM(dt,QL(7,10)));if(K[KC_S])jThr=maxd(0,jThr-QM(dt,QL(7,10)));
+  jAB=clampd(jAB+(ab&&jThr>QL(9,10)?dt*3:-dt*3),0,QI(1));jBurn+=QM(jThr-jBurn,mind(QI(1),QM(dt,QL(9,10))));
+  const q32 alt=jP[1],thin=clampd(QD(QI(1300)-alt,QI(500)),0,QI(1));
+  const q32 thrust=QM(QM(jBurn,QI(12))+QM(jAB,QI(11)),thin);
+  int sea=0;
+  if(jetGnd){
+    const q32 gnd=jGround(jP[0],jP[2],&sea),onRw=jP[0]>RWX0-QI(1)&&jP[0]<RWX1+QI(1)&&jP[2]>RWZ0&&jP[2]<RWZ1,paved=onRw||(jP[0]>QI(-58)&&jP[0]<QI(-14)&&jP[2]>QI(72)&&jP[2]<QI(152));
+    const q32 st=clampd(roll+ky,QI(-1),QI(1)),rate=lerp(QL(8,10),QL(1,10),clampd(QD(jSpd,QI(70)),0,QI(1)));
+    jHd=wrapA(jHd+QM(QM(QM(st,rate),dt),clampd(QD(jSpd,QI(3)),0,QI(1))));
+    const q32 fr=(paved?QL(4,10):QL(18,10))+QM(QM(jSpd,jSpd),QL(3,10000))+(brake?QI(20):0);
+    jSpd=maxd(0,jSpd+QM(thrust-fr,dt));if(jSpd<QL(5,100)&&thrust<QL(5,10))jSpd=0;
+    if(jSpd>QI(42)&&pit>QL(15,100))jGp=mind(QL(24,100),jGp+QM(QM(pit,QL(45,100)),dt));else jGp=maxd(0,jGp-QM(dt,QL(3,10)));
+    jGroundAtt();
+    jP[0]+=QM(QM(qsin(jHd),jSpd),dt);jP[2]+=QM(QM(qcos(jHd),jSpd),dt);
+    const q32 g2=jGround(jP[0],jP[2],&sea);
+    for(int k=0;k<3;k++)jV[k]=QM(jF[k],jSpd);jV[1]=0;
+    if(sea||g2-gnd>QL(6,10)){jetCrash(sea);return;}
+    if(jGp>QL(8,100)&&jSpd>QI(50)){jetGnd=0;for(int k=0;k<3;k++)jV[k]=QM(jF[k],jSpd);jAirT=0;
+      if(!jetUp){jetUp=1;score+=QI(100);toast("WHEELS UP \xc2\xb7 +100",0xff7dff8a,QL(24,10));}}
+    else jP[1]=g2+JGH;
+    jAGL=0;jetGear=1;
+  }else{
+    q32 spd=hyp3(jV[0],jV[1],jV[2]);const q32 L=clampd(QD(spd-QI(26),QI(30)),0,QI(1)),auth=clampd(QD(spd,QI(75)),QL(2,10),QI(1));
+    jRot(jF,jU,QM(QM(pit,QL(15,10)),QM(auth,dt)));
+    jRot(jU,jR,QM(QM(roll,QL(34,10)),QM(auth,dt)));
+    jRot(jF,jR,QM(QM(ky,QL(35,100)),QM(auth,dt)));
+    {const q32 an=QM(QM(-QD(QM(g,jR[1]),maxd(spd,QI(35))),L),dt);jTurnW(jF,an);jTurnW(jU,an);jTurnW(jR,an);}
+    if(spd>QI(1)&&L<QI(1)){const q32 k=QM(QI(1)-L,mind(QI(1),QM(dt,QL(15,10))));for(int i=0;i<3;i++)jF[i]+=QM(QD(jV[i],spd)-jF[i],k);}
+    /* the airspace: past JFAR from the map centre the jet turns for home */
+    {const q32 dx=QI(96)-jP[0],dz=QI(96)-jP[2];if(hyp2(dx,dz)>JFAR){const q32 e=wrapA(qatan2(dx,dz)-jHead()),an=clampd(e,-QM(dt,QL(6,10)),QM(dt,QL(6,10)));jTurnW(jF,an);jTurnW(jU,an);jTurnW(jR,an);
+        if(!jetOut){jetOut=1;toast("EDGE OF THE AIRSPACE \xc2\xb7 TURNING BACK",0xffffd27a,QI(2));}}else if(hyp2(dx,dz)<JFAR-QI(100))jetOut=0;}
+    jOrtho();
+    q32 vh[3];for(int k=0;k<3;k++)vh[k]=spd>QL(1,10)?QD(jV[k],spd):jF[k];
+    const q32 drag=QM(QM(spd,spd),QL(3,10000)+(brake?QL(9,10000):0)+(jGearA>QL(5,10)?QL(15,100000):0));
+    for(int k=0;k<3;k++)jV[k]+=QM(QM(jF[k],thrust)-QM(vh[k],drag)+QM(jU[k],QM(g,L)),dt);
+    jV[1]-=QM(g,dt);
+    spd=hyp3(jV[0],jV[1],jV[2]);{const q32 a=QM(L,mind(QI(1),dt*8));for(int k=0;k<3;k++)jV[k]+=QM(QM(jF[k],spd)-jV[k],a);}
+    for(int k=0;k<3;k++)jP[k]+=QM(jV[k],dt);
+    jSpd=hyp3(jV[0],jV[1],jV[2]);jAirT+=dt;
+    const q32 gy=jGround(jP[0],jP[2],&sea);jAGL=jP[1]-JGH-gy;
+    jetGear=jAGL<QI(35)&&jSpd<QI(120)?1:jAGL>QI(15)?0:jetGear;
+    if(jP[1]-(jGearA>QL(5,10)?JGH:QL(9,10))<gy){
+      const q32 sink=-jV[1],fl=qabs(jGround(jP[0]+QI(3),jP[2],&sea)-jGround(jP[0]-QI(3),jP[2],&sea))+qabs(jGround(jP[0],jP[2]+QI(3),&sea)-jGround(jP[0],jP[2]-QI(3),&sea));
+      if(!sea&&jGearA>QL(9,10)&&sink<QI(8)&&qabs(jR[1])<QL(3,10)&&jF[1]>-QL(12,100)&&jF[1]<QL(4,10)&&fl<QL(12,10)){
+        jetGnd=1;jHd=jHead();jGp=maxd(0,qasin(clampd(jF[1],0,QL(9,10))));jSpd=hyp2(jV[0],jV[2]);jP[1]=gy+JGH;jV[1]=0;
+        sndNoise(0,QL(3,10),FT_LP,QI(260),QL(7,10),QL(3,10),0,0);sndNoise(QL(5,100),QL(4,10),FT_BP,QI(1400),QL(6,10),QL(8,100),0,QI(700));
+        if(jAirT>QI(5)){const int soft=sink<QI(3);score+=QI(soft?60:30);toast(soft?"BUTTER. A GREASER OF A LANDING \xc2\xb7 +60":"FIRM BUT FAIR. YOU ARE DOWN \xc2\xb7 +30",0xff7dff8a,QL(25,10));}}
+      else{jetCrash(sea);return;}}
+  }
+  jGearA=clampd(jGearA+(jetGear?dt:-dt)/2,0,QI(1));
+  /* G meter from the change of velocity */
+  {q32 a[3];for(int k=0;k<3;k++)a[k]=QD(jV[k]-jPV[k],maxd(dt,QL(1,1000)));a[1]+=g;const q32 gl=QD(jDot(a,jU),g);jG+=QM(clampd(gl,QI(-4),QI(10))-jG,mind(QI(1),dt*4));memcpy(jPV,jV,sizeof jV);}
+  /* camera: chase behind, or the cockpit */
+  {const q32 hd=jHead(),hp=qasin(clampd(jF[1],-QL(99,100),QL(99,100)));
+    jCyw+=QM(wrapA(hd-jCyw),mind(QI(1),dt*4));jCpt+=QM(clampd(QM(hp,QL(8,10)),-QI(1),QI(1))-jCpt,mind(QI(1),dt*3));
+    if(jetView==2){for(int k=0;k<3;k++)jCam[k]=jP[k]+QM(jF[k],QL(52,10))+QM(jU[k],QL(95,100));jCam[3]=hd;jCam[4]=hp;}
+    else{const q32 dd=jetView?QI(34):QI(19),up=jetView?QI(7):QL(45,10),cp=qcos(jCpt);
+      jCam[0]=jP[0]-QM(QM(qsin(jCyw),cp),dd);jCam[2]=jP[2]-QM(QM(qcos(jCyw),cp),dd);jCam[1]=jP[1]-QM(qsin(jCpt),dd)+up;
+      int s2;const q32 gc=jGround(jCam[0],jCam[2],&s2)+QI(1);if(jCam[1]<gc)jCam[1]=gc;
+      jCam[3]=jCyw;jCam[4]=jCpt-qatan(QD(up,dd))/2;}}
+  jHd=jHead();PL.yaw=jMy=jHd;
+  {const q32 far=clampd(QI(560)+QM(maxd(0,jAGL),QL(15,10)),QI(560),QI(1400));setFar(far,far/3);stLod=QD(QI(W),QI(2));}
+}
+/* ---- per-frame, from updatePeace ---- */
+static int afHold(void){return jetOn;}
+static void afUpdate(q32 dt){
+  if(!afBuilt)return;
+  afT+=dt;jFlCd=maxd(0,jFlCd-dt);
+  if(!afSeen&&PL.x<-QI(6)){afSeen=1;score+=QI(100);toast("RAPTOR FIELD \xc2\xb7 +100",0xff9fd8ff,QL(24,10));toast("AN F-22 RAPTOR WAITS ON THE APRON",0xffe8e4d2,QI(3));}
+  if(jetOn){
+    if(jetDead){jDeadT+=dt;if(jDeadT>QI(3)){jetLeave();afPark();toast("A NEW RAPTOR IS READY ON THE APRON",0xff9fd8ff,QI(3));}}
+    else{jetFly(dt);if(!jetDead)jSound(dt);}
+    chGateCD=trGateCD=QI(1);ruleOut=0;
+    if(jetOn&&!jetDead){PL.x=jP[0];PL.z=jP[2];PL.y=jP[1]-JGH;}
+    PL.vx=PL.vy=PL.vz=0;PL.grounded=1;PL.hp=QI(100);PL.crouch=0;
+    return;
+  }
+  /* walking: keep out of the hangar walls, the tower, the truck and the parked jet */
+  if(PL.x<QI(1)){for(int i=0;i<=NAFB;i++){q32 x0,z0,x1,z1;
+      if(i<NAFB){x0=AFB[i].x0;z0=AFB[i].z0;x1=AFB[i].x1;z1=AFB[i].z1;}else if(!jetDead){x0=jP[0]-QI(9);x1=jP[0]+QI(9);z0=jP[2]-QL(13,10);z1=jP[2]+QL(13,10);if(PL.y>jP[1]+QI(1))continue;}else continue;
+      x0-=PR;z0-=PR;x1+=PR;z1+=PR;if(PL.x>x0&&PL.x<x1&&PL.z>z0&&PL.z<z1){const q32 a=PL.x-x0,b2=x1-PL.x,c=PL.z-z0,d=z1-PL.z,m=mind(mind(a,b2),mind(c,d));
+        if(m==a)PL.x=x0;else if(m==b2)PL.x=x1;else if(m==c)PL.z=z0;else PL.z=z1;}}}
+}
+static int afTarget(void){
+  afNear=0;
+  if(!afBuilt)return 0;
+  if(jetOn){if(!jetDead&&jetGnd&&jSpd<QI(3))snprintf(pPrompt,sizeof pPrompt,"*F* climb out");else pPrompt[0]=0;return 1;}
+  if(jetDead||PL.x>QI(1))return 0;
+  const q32 dx=jP[0]-PL.x,dz=jP[2]-PL.z;if(hyp2(dx,dz)>QI(10))return 0;
+  afNear=1;snprintf(pPrompt,sizeof pPrompt,"*F* climb into the F-22 Raptor");return 1;
+}
+static int afUse(void){
+  if(jetOn){if(jetDead)return 1;if(jetGnd&&jSpd<QI(3))jetLeave();else jetFlares();return 1;}
+  if(afNear){jetEnter();return 1;}
+  return 0;
+}
+static int afBusy(void){if(jetOn)toast("LAND THE RAPTOR AND CLIMB OUT FIRST",0xffffd27a,QI(2));return jetOn;}
+static void afReset(void){if(jetOn){jStopSound();jetOn=0;thirdPerson=jetTP;setFar(QI(82),QI(26));}stLod=0;if(afBuilt)afPark();afSeen=0;}
+static void afCamera(q32*cx,q32*cy,q32*cz,q32*yaw,q32*pit){if(!jetOn||gstate==GS_MENU)return;*cx=jCam[0];*cy=jCam[1];*cz=jCam[2];*yaw=jCam[3];*pit=jCam[4];}
+/* ---- drawing, from drawPeace ---- */
+static void afDraw(void){
+  if(!afBuilt)return;
+  /* windsock: the wind comes from the west, so it streams east, fluttering */
+  if(hyp2(QI(-52)-CX,QI(36)-CZ)<QI(160)){const q32 fl=QM(qsin(QM(afT,QI(7))),QL(12,100))+QM(qsin(QM(afT,QL(31,10))),QL(8,100));setWire(QI(255),QI(150),QI(60));
+    drawMeshO(&M_SOCK,mC(3,mT(QI(-52),AFY+QL(58,10),QI(36)),mRY(M_PI/2+fl),mRX(QL(18,100)+QM(qsin(QM(afT,QI(5))),QL(6,100)))),DO(.two=1));}
+  /* radar on the tower */
+  if(hyp2(QI(-24)-CX,QI(56)-CZ)<QI(200)){static const q32 RC[3]={QL(85,100),QL(85,100),QL(85,100)};setWire(QI(200),QI(255),QI(200));
+    part3(mC(2,mT(QI(-24),AFY+QL(15,10)+QI(12)+QL(6,10),QI(56)),mRY(QM(afT,QL(15,10)))),0,0,0,QL(24,10),QL(5,10),QL(15,100),TX_FLAT,RC);}
+  if(jetDead||(jetOn&&jetView==2))return;
+  const q32 dc=hyp3(jP[0]-CX,jP[1]-CY,jP[2]-CZ);if(dc>FAR+QI(20))return;
+  const M34 M=jMat();
+  setWire(QI(160),QI(220),QI(255));drawMesh(&M_F22,M);
+  if(jGearA>QL(2,10)){const q32 s=jGearA;drawMesh(&M_F22G,mMul(M,mC(2,mT(0,QM(QI(1)-s,QL(16,10)),0),mS(QI(1),s,QI(1)))));}
+  /* afterburner and engine glow */
+  if(jAB>QL(5,100)){const q32 fl=QI(1)+QM(QL(15,100),qsin(QM(afT,QI(53))));static const q32 C1[3]={QI(1),QL(55,100),QL(25,100)};
+    for(int s=-1;s<=1;s+=2){const q32 len=QM(QM(jAB,QL(62,10)),fl);
+      drawMeshO(&M_JFL,mMul(M,mC(2,mT(QM(QI(s),QL(62,100)),-QL(1,100),QL(-997,100)),mS(QL(4,10),QL(3,10),len))),DO(.lit=1,.blend=2,.tint=C1));}}
+  /* shadow on the ground (the raytracer casts its own) */
+  if(MODE!=RTM){int sea;const q32 gy=jGround(jP[0],jP[2],&sea);if(jP[1]-gy<QI(90)){const q32 y=sea?QL(5,100):gy+QL(12,100);
+      drawMeshO(&M_F22S,mRaw(jR[0],jU[0],jF[0],jP[0],0,0,0,y,jR[2],jU[2],jF[2],jP[2]),DO(.blend=1,.two=1,.lit=1));}}
+}
+
 static void togglePeace(void){
   if(gstate!=GS_PLAY||!PL.alive)return;
+  if(afBusy())return;
   if(inCh){toast("THE SLIPGATE IS THE WAY HOME",0xffc8a0ff,QI(2));return;}
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();pMeadows();}beachBuild();mcBuild();sgSetup();tgSetup();
+    if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();pMeadows();}beachBuild();mcBuild();afBuild();sgSetup();tgSetup();
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=QL(5,10);pSit=0;
     toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));toast("F1 STREET CIRCUIT ON THE SOUTH COAST \xc2\xb7 SOFT TYRES \xc2\xb7 THE MONACO GRAND PRIX",0xffff3b30,QI(4));toast("A MUSEUM OF OLIVER HEAVISIDE AND RICHARD D JAMES STANDS IN THE MIDDLE OF THE STEPPE",0xffffd27a,QI(4));
     if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,QI(4));}
@@ -8781,7 +9249,7 @@ static void togglePeace(void){
   }
 }
 
-static void peaceReset(void){trReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){trReset();afReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   q32 cx,cy,cz,yaw,pit;
@@ -8795,6 +9263,7 @@ static void render3D(void){
       const q32 dd=PL.alive?QL(36,10):QL(36,10)+PL.deathT;cx=PL.x-QM(fx,dd)+QM(rx,QL(6,10));cz=PL.z-QM(fz,dd)+QM(rz,QL(6,10));cy=head+QL(35,100)-QM(fy,dd);const q32 g=inCh?-QHUGE:surfaceH(cx,cz)+QL(4,10);if(cy<g)cy=g;yaw=PL.yaw;pit=PL.pitch;
     }else{cx=PL.x;cz=PL.z;cy=PL.ecam-QM(QM(qabs(qsin(PL.bob)),QL(5,100)),PL.bobAmt)-QM(PL.landDip,QL(3,10));yaw=PL.yaw;pit=PL.pitch;}
   }
+  afCamera(&cx,&cy,&cz,&yaw,&pit);
   if(gstate!=GS_MENU&&peace&&mcIn&&!inCh)mcCam(&cx,&cy,&cz,&yaw,&pit);
   if(shake>0){yaw+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));pit+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));cy+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(5,100));}
   setCamera(cx,cy,cz,yaw,pit);
@@ -9148,6 +9617,57 @@ static void beachHUD(q32 c0,q32 y0,q32 cw,q32 span){
       for(int r=0;r<nSki;r++){const Ski*k=&sk[ord[r]];char tt[16];if(k->fin)fmtRace(tt,sizeof tt,k->finT);else snprintf(tt,sizeof tt,"racing");
         snprintf(b,sizeof b,"%s  %s",ORD[r],ord[r]?DNAME[dnc[k->dn].name]:"YOU");txt(b,bx+20*s,by+(52+r*22)*s,ord[r]?HEX(0xf2efe4):HEX(0xffd400),14*s,AL_LEFT);txt(tt,bx+bw-20*s,by+(52+r*22)*s,HEX(0xcfc8a8),14*s,AL_RIGHT);}}}
 }
+/* RAPTOR FIELD HUD: labels and a compass marker on foot; in the jet a fighter HUD (returns 1 then) */
+static void afCircle(q32 x,q32 y,q32 r,q32 lw,uint32_t c){q32 px=x+r,py=y;for(int i=1;i<=12;i++){const q32 a=QM(QD(QI(i),QI(12)),TAU),nx=x+QM(qcos(a),r),ny=y+QM(qsin(a),r);thickLine(px,py,nx,ny,lw,c);px=nx;py=ny;}}
+static int afHUD(q32 c0,q32 y0,q32 cw,q32 span){
+  if(!afBuilt)return 0;
+  const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
+  if(!jetOn){
+    if(PL.x<QI(70)){beachLabel("RAPTOR FIELD",QI(-28),AFY+QL(115,10),QI(141),QI(160),HEX(0x9fd8ff),QI(20));
+      if(!jetDead&&hyp2(jP[0]-PL.x,jP[2]-PL.z)<QI(50))beachLabel("F-22 RAPTOR",jP[0],jP[1]+QL(42,10),jP[2],QI(50),HEX(0xe8e4d2),QI(14));}
+    if(!afSeen&&!bRace&&PL.x>-QI(4)){const q32 bx=QI(-30),bz=clampd(PL.z,QI(20),QI(172)),an=wrapA(qatan2(bx-PL.x,bz-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;
+      tri2(x,y0-18*s,6*s,M_PI,HEX(0x9fd8ff));snprintf(b,sizeof b,"\xe2\x96\xb6 RAPTOR FIELD  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+80*s,HEX(0x9fd8ff),13*s,AL_CENTER);}
+    return 0;
+  }
+  const uint32_t G=RGBA(120,255,150,QL(92,100)),GD=RGBA(120,255,150,QL(5,10)),RD=HEX(0xff5a3c);const q32 lw=maxd(QL(15,10),QM(QL(15,10),s));
+  /* boresight and flight path marker */
+  if(!jetDead){q32 pp[3];
+    if(projectPt(jP[0]+QM(jF[0],QI(400)),jP[1]+QM(jF[1],QI(400)),jP[2]+QM(jF[2],QI(400)),pp)){const q32 X=QM(pp[0]/W,w),Y=QM(pp[1]/H,h);
+      thickLine(X-12*s,Y,X-5*s,Y+6*s,lw,G);thickLine(X-5*s,Y+6*s,X,Y,lw,G);thickLine(X,Y,X+5*s,Y+6*s,lw,G);thickLine(X+5*s,Y+6*s,X+12*s,Y,lw,G);}
+    const q32 sp=hyp3(jV[0],jV[1],jV[2]);
+    if(sp>QI(5)&&projectPt(jP[0]+QM(QD(jV[0],sp),QI(400)),jP[1]+QM(QD(jV[1],sp),QI(400)),jP[2]+QM(QD(jV[2],sp),QI(400)),pp)){const q32 X=QM(pp[0]/W,w),Y=QM(pp[1]/H,h);
+      afCircle(X,Y,6*s,lw,G);thickLine(X-18*s,Y,X-6*s,Y,lw,G);thickLine(X+6*s,Y,X+18*s,Y,lw,G);thickLine(X,Y-6*s,X,Y-13*s,lw,G);}}
+  /* speed and altitude boxes */
+  {const q32 by=QM(h,QL(5,10)),bw=96*s,bh=30*s,lx=QM(w,QL(27,100))-bw/2,rx=QM(w,QL(73,100))-bw/2;
+    fillRect(lx,by-bh/2,bw,bh,RGBA(0,20,8,QL(35,100)));strokeRect(lx,by-bh/2,bw,bh,lw,G);snprintf(b,sizeof b,"%d",(int)QT(jsround(QM(jSpd,QL(1944,1000)))));txt(b,lx+bw/2,by+8*s,G,20*s,AL_CENTER);
+    txt("KT",lx+bw/2,by+bh/2+16*s,GD,12*s,AL_CENTER);snprintf(b,sizeof b,"M %s",qstr(QD(jSpd,QI(340)),2));txt(b,lx+bw/2,by+bh/2+32*s,G,13*s,AL_CENTER);
+    fillRect(rx,by-bh/2,bw,bh,RGBA(0,20,8,QL(35,100)));strokeRect(rx,by-bh/2,bw,bh,lw,G);snprintf(b,sizeof b,"%d",(int)QT(jsround(QM(jP[1]-JGH,QL(328,100)))));txt(b,rx+bw/2,by+8*s,G,20*s,AL_CENTER);
+    txt("FT",rx+bw/2,by+bh/2+16*s,GD,12*s,AL_CENTER);snprintf(b,sizeof b,"R %d",(int)QT(jsround(QM(maxd(0,jAGL),QL(328,100)))));txt(b,rx+bw/2,by+bh/2+32*s,G,13*s,AL_CENTER);
+    snprintf(b,sizeof b,"G %s",qstr(jG,1));txt(b,lx+bw/2,by-bh/2-12*s,G,13*s,AL_CENTER);
+    snprintf(b,sizeof b,"VS %d",(int)QT(jsround(QM(jV[1],QI(197)))));txt(b,rx+bw/2,by-bh/2-12*s,G,13*s,AL_CENTER);}
+  /* attitude ball */
+  {const q32 ax=w/2,ay=h-86*s,R=40*s,bank=qatan2(-jR[1],jU[1]),pa=qasin(clampd(jF[1],-QL(99,100),QL(99,100))),c=qcos(bank),sn=qsin(bank),off=clampd(QM(pa,QM(R,QL(9,10))),-R,R);
+    afCircle(ax,ay,R,lw,G);const q32 hx=ax+QM(sn,off),hy=ay+QM(c,off),hl=qsqrt(maxd(QM(R,R)-QM(off,off),QI(4)));
+    thickLine(hx-QM(c,hl),hy+QM(sn,hl),hx+QM(c,hl),hy-QM(sn,hl),lw*2,G);
+    thickLine(ax-22*s,ay,ax-8*s,ay,lw,HEX(0xffd400));thickLine(ax+8*s,ay,ax+22*s,ay,lw,HEX(0xffd400));thickLine(ax-8*s,ay,ax,ay+5*s,lw,HEX(0xffd400));thickLine(ax,ay+5*s,ax+8*s,ay,lw,HEX(0xffd400));}
+  /* throttle, gear, brakes */
+  {const q32 x=16*s,y=h-96*s;txt("F-22 RAPTOR",x,30*s,HEX(0x9fd8ff),20*s,AL_LEFT);snprintf(b,sizeof b,"SCORE %d",(int)QT(qfloor(score)));txt(b,x,52*s,HEX(0xffd400),14*s,AL_LEFT);
+    txt(jetView==2?"V chase camera":"V next camera",x,70*s,HEX(0xb9b39a),12*s,AL_LEFT);
+    snprintf(b,sizeof b,"THR %d%%",(int)QT(jsround(jThr*100)));txt(b,x,y,G,15*s,AL_LEFT);bar(x+86*s,y-10*s,150*s,10*s,jThr,jAB>QL(2,10)?HEX(0xff9a1f):HEX(0x6dff8a));
+    if(jAB>QL(2,10))txt("AFTERBURNER",x+86*s,y+16*s,HEX(0xff9a1f),12*s,AL_LEFT);
+    txt(jGearA>QL(95,100)?"GEAR DOWN":jGearA<QL(5,100)?"GEAR UP":"GEAR \xe2\x80\xa6",x,y+36*s,jGearA>QL(95,100)?G:GD,14*s,AL_LEFT);
+    if(K[KC_SPACE])txt(jetGnd?"BRAKES":"SPEED BRAKE",x,y+56*s,HEX(0xffd400),14*s,AL_LEFT);}
+  /* warnings */
+  if(!jetDead&&!jetGnd){const int blink=QT(qfloor(afT*4))&1;const q32 L=clampd(QD(jSpd-QI(26),QI(30)),0,QI(1));
+    if(L<QL(7,10)&&blink)txt("STALL",w/2,QM(h,QL(3,10)),RD,26*s,AL_CENTER);
+    else if(jV[1]<QI(-6)&&jAGL<QM(-jV[1],QL(45,10))&&blink)txt("PULL UP",w/2,QM(h,QL(3,10)),RD,26*s,AL_CENTER);
+    if(jetOut)txt("EDGE OF THE AIRSPACE",w/2,QM(h,QL(3,10))+28*s,HEX(0xffd27a),14*s,AL_CENTER);}
+  else if(jetGnd&&!jetDead&&jSpd<QI(3)&&jThr<QL(1,10))txt("W throttle up \xc2\xb7 SHIFT afterburner \xc2\xb7 pull back at 80 knots",w/2,QM(h,QL(3,10)),G,14*s,AL_CENTER);
+  /* prompt */
+  if(pPrompt[0]){const q32 fs=17*s,y=QM(h,QL(74,100));const char*p=pPrompt+4;const q32 tw=textW(p,fs,0),kw=QM(fs,QL(14,10))+8*s,x0=w/2-(tw+kw)/2;
+    fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,QL(45,100)));fillRect(x0,y-fs-1*s,QM(fs,QL(14,10)),fs+6*s,HEX(0xffd400));txt("F",x0+QM(fs,QL(7,10)),y,HEX(0x1a1a12),fs,AL_CENTER);txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
+  return 1;
+}
 /* the south coast's HUD: the way there, labels, and the dashboard when you drive */
 static void mcHUD(q32 c0,q32 y0,q32 cw,q32 span){
   if(!mcBuilt)return;
@@ -9203,6 +9723,7 @@ static void muHUD(q32 c0,q32 y0,q32 cw,q32 span){
 }
 static void drawPeaceHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
+  if(afHUD(c0,y0,cw,span))return;
   beachHUD(c0,y0,cw,span);mcHUD(c0,y0,cw,span);
   muHUD(c0,y0,cw,span);
   /* nearest dacha you haven't visited (or the nearest one once you've seen them all) */
