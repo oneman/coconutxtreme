@@ -855,6 +855,7 @@ typedef struct{q32*P,*UV,*C,*Lt,*J;uint8_t*T,*E,*D,*M;int n,tree;q32 cx,cy,cz,r;
 static Static*statics=NULL;static int nStatics=0,capStatics=0;
 static Static*PSTv=NULL;static int nPST=0,capPST=0;   /* PEACE mode: dachas and gardens */
 static int peace=0,pSit=0,pRide=-1;   /* pRide: the mammoth you're on */
+static int muOn=0;static q32 MUX0,MUX1,MUZ0,MUZ1,MUYT;   /* inside the Heaviside and James museum (PEACE): RT fill light */
 static int inCh=0;   /* in the Chambord world (through the slipgate, PEACE only) */
 static int chWorld=0; /* which slipgate world inCh means: 0 Chambord, 1 the Tallwood */
 static q32 trTerr(q32 x,q32 z);static void trUpdate(q32 dt);static void trRender(void);static void trHUD(q32 c0,q32 y0,q32 cw,q32 span);static void trUse(void);static int trHold(void);
@@ -2290,6 +2291,7 @@ static void drawScenery(void){
     const int c=cz*N+cx,ty=ctype[c],i00=cz*NV+cx;const q32 wl=wcl[c],dry=wl+QL(2,10);
     if(wl<-QI(100000000)&&ty!=T_GRASS&&ty!=T_WHEAT&&ty!=T_SUN&&ty!=T_FOREST)continue;
     if(ty==T_TRENCH)continue;
+    if(peace&&muOn&&X0+QI(CELL)>MUX0-QL(6,10)&&X0<MUX1+QL(6,10)&&Z0+QI(CELL)>MUZ0-QL(6,10)&&Z0<MUZ1+QL(6,10))continue;   /* under the museum floor */
     /* cull against the view frustum */
     const q32 cyy=hgt[i00]+QL(8,10)-CY,vx=QM(ddx,M00)+QM(ddz,M02),vy=QM(ddx,M10)+QM(cyy,M11)+QM(ddz,M12),vz=QM(ddx,M20)+QM(cyy,M21)+QM(ddz,M22),rad=QL(26,10);
     if(vz<-rad||vx-QM(vz,KX)>QM(rad,KXN)||-vx-QM(vz,KX)>QM(rad,KXN)||vy-QM(vz,KY)>QM(rad,KYN)||-vy-QM(vz,KY)>QM(rad,KYN))continue;
@@ -2808,6 +2810,7 @@ static const q32 SUNC[3]={QL(116,100),QL(102,100),QL(84,100)};  /* warm late-mor
 static q32 rtSkyAmb[3]={QL(6,10),QL(75,100),QL(95,100)};static int rtSkyAmbOK=0;
 static const q32 RT_SKYC[3]={QL(86,100),QL(96,100),QL(114,100)};  /* blue-ish skylight tint for the ambient term */
 static const q32 CH_GLOW[3]={QL(3,10),QL(22,100),QL(12,100)};   /* Chambord: candle and hearth light filling the halls, beyond the first bounce */
+static const q32 MU_GLOW[3]={QL(34,100),QL(28,100),QL(2,10)};   /* the museum's lamps */
 /* per-pixel buffers */
 static q32*rtL=NULL,*rtLp=NULL,*rtZ=NULL,*rtZp=NULL,*rtNp=NULL,*rtOut=NULL,*rtW=NULL;static uint8_t*rtCnt=NULL,*rtCntp=NULL,*rtFp=NULL;
 static int rtHistOK=0;static uint32_t rtFrame=0;
@@ -2868,7 +2871,7 @@ static void rtTracePixel(int x,int y){
     if(!closest(o,d,QI(30),&r)){for(int k=0;k<3;k++)L[k]+=QM(rtSkyAmb[k],RT_SKYK);} /* open sky: its average, so misses add no noise */
     else{const RTri*h=&r.hb->t[r.hit];q32 hn[3]={h->n[0],h->n[1],h->n[2]};if(QM(hn[0],d[0])+QM(hn[1],d[1])+QM(hn[2],d[2])>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
       const q32 vis=QM(hn[0],LX)+QM(hn[1],LY)+QM(hn[2],LZ)>0?rtSunVis((RTri*)h):0;
-      for(int k=0;k<3;k++)L[k]+=QM(h->c[k],(QM(SUNC[k],vis)+QM(RT_AMBQ,RT_SKYC[k])+(inCh?CH_GLOW[k]:0)));}
+      for(int k=0;k<3;k++)L[k]+=QM(h->c[k],(QM(SUNC[k],vis)+QM(RT_AMBQ,RT_SKYC[k])+(inCh?CH_GLOW[k]:peace&&muOn&&px>MUX0&&px<MUX1&&pz>MUZ0&&pz<MUZ1&&py<MUYT?MU_GLOW[k]:0)));}
   }
   }
   /* temporal accumulation with the reprojected history */
@@ -3589,6 +3592,7 @@ static int plotOK(q32 x,q32 z,q32 hx,q32 hz){
   return hi-lo<QL(18,10);
 }
 static void critterSpawn(void);
+static int muTgt;static int muTarget(q32 best);static void muUse(int i);static void muUpdate(q32 dt);static void muDraw(void);
 static void peaceBuild(void){
   if(peaceBuilt){return;}peaceBuilt=1;
   const uint32_t saved=rngState;rngSeed(19910824);
@@ -3981,6 +3985,7 @@ static void peaceUse(void){
   if(pSit){pSit=0;PL.crouch=0;return;}
   if(mcIn||mcTgt>=0){mcUse();return;}
   if(pTgtB>=0){beachUse(pTgtB);return;}
+  if(muTgt>=0){muUse(muTgt);return;}
   if(pTgtC>=0){critUse(pTgtC);return;}
   if(pTgtG>=0){Gard*g=&gard[pTgtG];g->st=3;g->t=0;g->talkYaw=qatan2(PL.x-g->x,PL.z-g->z);char b[160];
     if(!g->met){g->met=1;snprintf(b,sizeof b,"They call me \"%s\". %s",GNAME[g->name],GLINES[(int)QT(qfloor(frand()*NGL))]);pSay(g,b);if(g->want<0)gWant(g);return;}
@@ -4037,6 +4042,7 @@ static void peaceTarget(void){
   if(pSit){snprintf(pPrompt,sizeof pPrompt,"*F* stand up");return;}
   if(mcTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;pTgtB=-1;return;}
   if(beachTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;return;}
+  if(muTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;return;}
   if(pTgtC>=0){critPrompt(&crit[pTgtC]);return;}
   if(pTgtG>=0){const Gard*g=&gard[pTgtG];
     if(g->want>=0&&basket[g->want]>=g->wantN)snprintf(pPrompt,sizeof pPrompt,"*F* give \"%s\" %d %s",GNAME[g->name],g->wantN,g->wantN>1?ITM[g->want].many:ITM[g->want].one);
@@ -5026,6 +5032,7 @@ static void updatePeace(q32 dt){
   critUpdate(dt);
   beachUpdate(dt);
   mcUpdate(dt);
+  muUpdate(dt);
   peaceTarget();
 }
 
@@ -5110,6 +5117,7 @@ static void drawPeace(void){
   lushFur(LC_FUR);setWire(QI(255),QI(240),QI(200));for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<QI(50))drawHen(&hens[i]);lushFur(0);
   drawBeach();
   mcDraw();
+  muDraw();
   sgDraw();tgDraw();
 }
 
@@ -8214,14 +8222,556 @@ static void trRender(void){
 }
 
 /* ---- switching ---- */
+/* =====================================================================
+ *  THE HEAVISIDE AND JAMES MUSEUM (PEACE, C only). In the open field in
+ *  the middle of the steppe, between the trench line and the dugout, a
+ *  Cornish granite hall with a slate roof, roof lights and an engine-house
+ *  chimney, dedicated to Oliver Heaviside (1850-1925) and Richard D James
+ *  (Aphex Twin, who grew up in Lanner, Cornwall). The west hall is
+ *  Heaviside's: his four equations in chalk, a telegraph desk whose key
+ *  sends Morse, a model line you can load with coils (R/L = G/C), the
+ *  coaxial cable cut open, a globe under the Heaviside layer, the gilt
+ *  step function, the first Faraday Medal, granite furniture and a tea
+ *  pot, his bicycle. Through an open bank-vault door is the east hall: a
+ *  self-playing piano, two giant teddy bears that dance to it, a wall
+ *  screen that plays a picture hidden in a spectrogram, a tin-mine cart, a
+ *  pasty counter, and outside a Ferret scout car and St Piran's flag.
+ *  Built once the dachas are, in the PEACE lists with PEACE colliders, so
+ *  the war, Chambord and Tallwood frames do not change.
+ * ===================================================================== */
+#define MU_WT QL(6,10)      /* wall thickness */
+#define MU_WH QL(62,10)     /* wall height above the floor */
+#define MU_RH QI(9)         /* ridge height above the floor */
+static const q32 MX0=QI(85),MX1=QI(111),MZ0=QI(100),MZ1=QI(113),MXP=QI(98),MZC=QL(1065,10);
+static q32 muLo=0,muT=0,muNow=0;static int muBuilt=0,muVisited=0,muTgt=-1,muIn=0;
+static char muSay[260];static q32 muSayT=0;
+static const uint8_t*pfGlyph(uint32_t cp);
+static void muAddCol(q32 x0,q32 z0,q32 x1,q32 z1,q32 top){addCol((Coll){.k=1,.pc=1,.x=(x0+x1)/2,.z=(z0+z1)/2,.hx=qabs(x1-x0)/2,.hz=qabs(z1-z0)/2,.c=QI(1),.s=0,.top=top});}
+static void muBox(MB*mb,q32 x0,q32 y0,q32 z0,q32 x1,q32 y1,q32 z1,int tex,Col3 col,int mat,int coll){
+  mbMat=mat;mbBox(mb,qmin(x0,x1),qmin(y0,y1),qmin(z0,z1),qmax(x0,x1),qmax(y0,y1),qmax(z0,z1),tex,col,NULL);mbMat=0;if(coll)muAddCol(x0,z0,x1,z1,qmax(y0,y1));}
+static void muAdd(MB*mb){addStaticTo(mb,I3,&PSTv,&nPST,&capPST);}
+/* a square beam from a to b, w half wide */
+static void muBeam(MB*mb,V3 a,V3 b,q32 w,Col3 col){
+  V3 u=v3sub(b,a);const q32 l=hyp3(u.v[0],u.v[1],u.v[2]);if(l<QL(1,1000))return;for(int k=0;k<3;k++)u.v[k]=QD(u.v[k],l);
+  V3 s1=v3cross(u,qabs(u.v[1])<QL(9,10)?V(0,QI(1),0):V(QI(1),0,0));{const q32 m=hyp3(s1.v[0],s1.v[1],s1.v[2]);for(int k=0;k<3;k++)s1.v[k]=QD(s1.v[k],m);}
+  const V3 s2=v3cross(u,s1);V3 P[8];
+  for(int k=0;k<8;k++){const V3 o=(k&4)?b:a;const q32 f1=(k&1)?w:-w,f2=(k&2)?w:-w;P[k]=V(o.v[0]+QM(s1.v[0],f1)+QM(s2.v[0],f2),o.v[1]+QM(s1.v[1],f1)+QM(s2.v[1],f2),o.v[2]+QM(s1.v[2],f1)+QM(s2.v[2],f2));}
+  mbMat=KM_PARQ;
+  mbQuadN(mb,P[1],P[3],P[7],P[5],TX_PLANK,col,s1,0);mbQuadN(mb,P[0],P[2],P[6],P[4],TX_PLANK,col,V(-s1.v[0],-s1.v[1],-s1.v[2]),0);
+  mbQuadN(mb,P[2],P[3],P[7],P[6],TX_PLANK,col,s2,0);mbQuadN(mb,P[0],P[1],P[5],P[4],TX_PLANK,col,V(-s2.v[0],-s2.v[1],-s2.v[2]),0);
+  mbQuadN(mb,P[0],P[1],P[3],P[2],TX_PLANK,col,V(-u.v[0],-u.v[1],-u.v[2]),0);mbQuadN(mb,P[4],P[5],P[7],P[6],TX_PLANK,col,u,0);mbMat=0;}
+/* a wall along x (axis 0, z0..z1 thick) or along z (axis 1, x0..x1 thick) from a to b, with openings; a window keeps its collider */
+typedef struct{q32 a,b,y0,y1;}MuOp;
+static void muWall(MB*mb,int axis,q32 t0,q32 t1,q32 a,q32 b,q32 yb,q32 yt,const MuOp*op,int n,Col3 c,Col3 trim){
+  q32 s=a;
+  #define MWB(s0,s1,y0,y1,tx,cl,mt,co) do{if(axis==0)muBox(mb,s0,y0,t0,s1,y1,t1,tx,cl,mt,co);else muBox(mb,t0,y0,s0,t1,y1,s1,tx,cl,mt,co);}while(0)
+  for(int i=0;i<=n;i++){const q32 e=i<n?op[i].a:b;
+    if(e>s+QL(1,100))MWB(s,e,yb,yt,TX_CONC,c,KM_WSTONE,1);
+    if(i==n)break;
+    const MuOp*o=&op[i];const int win=o->y0>muT+QL(1,10);
+    if(win){MWB(o->a,o->b,yb,o->y0,TX_CONC,c,KM_WSTONE,0);if(axis==0)muAddCol(o->a,t0,o->b,t1,yt);else muAddCol(t0,o->a,t1,o->b,yt);
+      /* a granite sill that sticks out a little */
+      if(axis==0)muBox(mb,o->a-QL(8,100),o->y0-QL(12,100),t0-QL(1,10),o->b+QL(8,100),o->y0,t1+QL(1,10),TX_CONC,trim,KM_WSTONE,0);
+      else muBox(mb,t0-QL(1,10),o->y0-QL(12,100),o->a-QL(8,100),t1+QL(1,10),o->y0,o->b+QL(8,100),TX_CONC,trim,KM_WSTONE,0);}
+    MWB(o->a,o->b,o->y1,yt,TX_CONC,c,KM_WSTONE,0);
+    /* the lintel: a dressed granite block over the opening */
+    if(axis==0)muBox(mb,o->a-QL(2,10),o->y1,t0-QL(4,100),o->b+QL(2,10),o->y1+QL(32,100),t1+QL(4,100),TX_CONC,trim,KM_WSTONE,0);
+    else muBox(mb,t0-QL(4,100),o->y1,o->a-QL(2,10),t1+QL(4,100),o->y1+QL(32,100),o->b+QL(2,10),TX_CONC,trim,KM_WSTONE,0);
+    s=o->b;}
+  #undef MWB
+}
+/* extra glyphs for the blackboard: @ nabla, # partial, * cross, ` dot, % epsilon, ~ mu, $ rho */
+static const uint8_t*muGlyph(char ch){
+  static const uint8_t G[7][12]={
+    {0,0,0xfe,0xc6,0xc6,0x6c,0x6c,0x38,0x38,0x10,0,0},{0,0,0x3c,0x06,0x06,0x3e,0x66,0xc6,0xc6,0x7c,0,0},{0,0,0,0,0xc6,0x6c,0x38,0x6c,0xc6,0,0,0},
+    {0,0,0,0,0,0x18,0x18,0,0,0,0,0},{0,0,0,0,0x7c,0xc0,0x78,0xc0,0xc0,0x7c,0,0},{0,0,0,0,0x66,0x66,0x66,0x66,0x7e,0x60,0x60,0},{0,0,0,0,0x3c,0x66,0x66,0x66,0x7c,0x60,0x60,0}};
+  static const char*K="@#*`%~$";const char*p=ch?strchr(K,ch):NULL;if(p)return G[p-K];return pfGlyph((uint8_t)ch);}
+/* a line of pixel-font text on a wall facing (nx,nz), centred on (cx,cy,cz), p metres a font pixel */
+static void muText(MB*mb,const char*s,q32 cx,q32 cy,q32 cz,q32 nx,q32 nz,q32 p,Col3 col,int mat,int glyphs){
+  const int n=(int)strlen(s);const q32 rx=-nz,rz=nx,w=n*8*p,ox=cx+QM(nx,QL(12,1000))-QM(rx,w/2),oz=cz+QM(nz,QL(12,1000))-QM(rz,w/2),top=cy+6*p;
+  mbMat=mat;
+  for(int i=0;i<n;i++){if(s[i]==' ')continue;const uint8_t*g=glyphs?muGlyph(s[i]):pfGlyph((uint8_t)s[i]);
+    for(int r=0;r<12;r++){int b=0;while(b<8){if(!(g[r]&(0x80>>b))){b++;continue;}int e=b;while(e<8&&(g[r]&(0x80>>e)))e++;
+      const q32 u0=(i*8+b)*p,u1=(i*8+e)*p,y1=top-r*p,y0=y1-p;
+      mbQuadN(mb,V(ox+QM(rx,u0),y0,oz+QM(rz,u0)),V(ox+QM(rx,u1),y0,oz+QM(rz,u1)),V(ox+QM(rx,u1),y1,oz+QM(rz,u1)),V(ox+QM(rx,u0),y1,oz+QM(rz,u0)),TX_FLAT,col,V(nx,0,nz),0);b=e;}}}
+  mbMat=0;
+}
+/* the spectrogram picture: their initials, read off the pixel font */
+#define MU_SC 48
+#define MU_SR 12
+static uint8_t muImg[MU_SR][MU_SC];
+static void muImgInit(void){const char*s="OH+RDJ";for(int c=0;c<6;c++){const uint8_t*g=pfGlyph((uint8_t)s[c]);for(int r=0;r<MU_SR;r++)for(int b=0;b<8;b++)muImg[r][c*8+b]=(g[r]>>(7-b))&1;}}
+
+/* ---- the building ---- */
+static void muBuilding(void){
+  const q32 F=muT,WT=MU_WT,E=F+MU_WH,R=F+MU_RH;
+  const Col3 GR=kc(TX_CONC,QI(150),QI(148),QI(140)),GRL=kc(TX_CONC,QI(196),QI(192),QI(182)),SL=kc(TX_ROOF,QI(70),QI(76),QI(88)),PLS=kc(TX_CONC,QI(226),QI(220),QI(204)),
+    DK=kc(TX_PLANK,QI(84),QI(56),QI(36)),BRK=kc(TX_BRICK,QI(150),QI(76),QI(54));
+  MB mb;mbInit(&mb,QI(32));
+  /* the granite plinth the floor sits on, with steps up to both doors */
+  muBox(&mb,MX0,muLo,MZ0,MX1,F-QL(2,100),MZ1,TX_CONC,GR,KM_WSTONE,0);muAddCol(MX0,MZ0,MX1,MZ1,F);
+  static const q32 DX[2]={QL(915,10),QL(1045,10)};
+  for(int d=0;d<2;d++){const q32 g=terrainH(DX[d],MZ0-QI(1)),h=F-g;const int n=clampi(QT(qceil(QD(h,QL(28,100)))),0,9);
+    for(int k=0;k<n;k++){const q32 top=F-QD(QM(h,QI(k+1)),QI(n+1)),z1=MZ0-QM(QI(k),QL(34,100)),z0=z1-QL(34,100);
+      muBox(&mb,DX[d]-QL(17,10)-k*QL(5,100),muLo,z0,DX[d]+QL(17,10)+k*QL(5,100),top,z1,TX_CONC,GRL,KM_WSTONE,1);}}
+  muAdd(&mb);mbInit(&mb,QI(32));
+  /* floors: oak parquet in Heaviside's hall, black and white tiles in the other */
+  mbMat=KM_PARQ;mbBox(&mb,MX0+WT,F-QL(2,100),MZ0+WT,MXP,F,MZ1-WT,TX_PLANK,kc(TX_PLANK,QI(176),QI(126),QI(78)),NULL);mbMat=0;
+  mbMat=KM_TILE;for(int i=0;i<24;i++)for(int j=0;j<23;j++){const q32 x0=MXP+i*QL(5,10),z0=MZ0+WT+j*QL(5,10);if(x0>=MX1-WT||z0>=MZ1-WT)continue;
+    const Col3 c=((i+j)&1)?kc(TX_FLAT,QI(28),QI(28),QI(32)):kc(TX_FLAT,QI(232),QI(228),QI(220));
+    mbQuadN(&mb,V(x0,F,z0),V(qmin(x0+QL(5,10),MX1-WT),F,z0),V(qmin(x0+QL(5,10),MX1-WT),F,qmin(z0+QL(5,10),MZ1-WT)),V(x0,F,qmin(z0+QL(5,10),MZ1-WT)),TX_FLAT,c,V(0,QI(1),0),0);}mbMat=0;
+  muAdd(&mb);mbInit(&mb,QI(32));
+  /* walls: two doors and four windows on the south front, high windows on the north, blank ends for the board and the screen */
+  {const MuOp OS[6]={{QI(87),QI(89),F+QI(2),F+QL(42,10)},{QL(905,10),QL(925,10),F,F+QL(32,10)},{QL(945,10),QI(96),F+QI(2),F+QL(42,10)},
+                    {QI(100),QL(1015,10),F+QI(2),F+QL(42,10)},{QL(1035,10),QL(1055,10),F,F+QL(32,10)},{QI(107),QI(109),F+QI(2),F+QL(42,10)}};
+   muWall(&mb,0,MZ0,MZ0+WT,MX0,MX1,muLo,E,OS,6,GR,GRL);
+   const MuOp ON[4]={{QI(87),QI(89),F+QI(2),F+QL(42,10)},{QI(93),QI(95),F+QI(2),F+QL(42,10)},{QI(101),QI(103),F+QI(2),F+QL(42,10)},{QI(105),QI(107),F+QI(2),F+QL(42,10)}};
+   muWall(&mb,0,MZ1-WT,MZ1,MX0,MX1,muLo,E,ON,4,GR,GRL);
+   muWall(&mb,1,MX0,MX0+WT,MZ0+WT,MZ1-WT,muLo,E,NULL,0,GR,GRL);muWall(&mb,1,MX1-WT,MX1,MZ0+WT,MZ1-WT,muLo,E,NULL,0,GR,GRL);
+   /* the partition, opened in the middle for the vault door */
+   const MuOp OP[1]={{QL(1055,10),QL(1075,10),F,F+QL(23,10)}};muWall(&mb,1,MXP-QL(3,10),MXP+QL(3,10),MZ0+WT,MZ1-WT,F,E,OP,1,PLS,GRL);}
+  /* lime-washed plaster on the inside faces */
+  muBox(&mb,MX0+WT,F,MZ0+WT,MX0+WT+QL(2,100),E,MZ1-WT,TX_CONC,PLS,0,0);muBox(&mb,MX1-WT-QL(2,100),F,MZ0+WT,MX1-WT,E,MZ1-WT,TX_CONC,PLS,0,0);
+  /* a cornice and quoins */
+  muBox(&mb,MX0-QL(15,100),E-QL(3,10),MZ0-QL(15,100),MX1+QL(15,100),E,MZ0+QL(1,10),TX_CONC,GRL,KM_WSTONE,0);muBox(&mb,MX0-QL(15,100),E-QL(3,10),MZ1-QL(1,10),MX1+QL(15,100),E,MZ1+QL(15,100),TX_CONC,GRL,KM_WSTONE,0);
+  for(int c=0;c<4;c++){const q32 x=(c&1)?MX1:MX0,z=(c&2)?MZ1:MZ0;for(int k=0;k<7;k++){const q32 y=F+QM(QI(k),QL(9,10)),l=(k&1)?QL(55,100):QL(35,100);
+    muBox(&mb,x-((c&1)?l:QL(6,100)),y,z-((c&2)?l:QL(6,100)),x+((c&1)?QL(6,100):l),y+QL(45,100),z+((c&2)?QL(6,100):l),TX_CONC,GRL,KM_WSTONE,0);}}
+  /* gables */
+  for(int e=0;e<2;e++){const q32 xo=e?MX1:MX0,xi=e?MX1-WT:MX0+WT;const V3 no=V(e?QI(1):QI(-1),0,0),ni=V(e?QI(-1):QI(1),0,0);mbMat=KM_WSTONE;
+    mbTri(&mb,V(xo,E,MZ0),V(xo,E,MZ1),V(xo,R,MZC),TX_CONC,GR,7,0,&no,NULL);mbTri(&mb,V(xi,E,MZ0),V(xi,E,MZ1),V(xi,R,MZC),TX_CONC,PLS,7,0,&ni,NULL);mbMat=0;}
+  muAdd(&mb);mbInit(&mb,QI(32));
+  /* the slate roof, with four roof lights a side, and the timber trusses under it */
+  {const q32 xa=MX0-QL(4,10),xb=MX1+QL(4,10),ye=E-QL(25,100);static const q32 HX[8]={QI(87),QI(91),QI(93),QI(97),QI(99),QI(103),QI(105),QI(109)};
+   for(int side=0;side<2;side++){const q32 ze=side?MZ1+QL(4,10):MZ0-QL(4,10);const V3 nr=V(0,QI(1),side?QL(55,100):-QL(55,100));
+     #define RP(x,f) V((x),lerp(ye,R,(f)),lerp(ze,MZC,(f)))
+     q32 x=xa;mbMat=KM_SLATE;
+     for(int h=0;h<=4;h++){const q32 e=h<4?HX[h*2]:xb;mbQuadN(&mb,RP(x,0),RP(e,0),RP(e,QI(1)),RP(x,QI(1)),TX_ROOF,SL,nr,1);if(h==4)break;
+       const q32 a=HX[h*2],b=HX[h*2+1];mbQuadN(&mb,RP(a,0),RP(b,0),RP(b,QL(3,10)),RP(a,QL(3,10)),TX_ROOF,SL,nr,1);mbQuadN(&mb,RP(a,QL(75,100)),RP(b,QL(75,100)),RP(b,QI(1)),RP(a,QI(1)),TX_ROOF,SL,nr,1);x=b;}
+     mbMat=KM_STEEL;
+     for(int h=0;h<4;h++)for(int k=0;k<=4;k++){const q32 bx=HX[h*2]+QM(QI(k),QD(HX[h*2+1]-HX[h*2],QI(4)));const V3 a=RP(bx-QL(4,100),QL(3,10)),b=RP(bx+QL(4,100),QL(3,10)),c=RP(bx+QL(4,100),QL(75,100)),d=RP(bx-QL(4,100),QL(75,100));
+       mbQuadN(&mb,V(a.v[0],a.v[1]+QL(5,100),a.v[2]),V(b.v[0],b.v[1]+QL(5,100),b.v[2]),V(c.v[0],c.v[1]+QL(5,100),c.v[2]),V(d.v[0],d.v[1]+QL(5,100),d.v[2]),TX_FLAT,kc(TX_FLAT,QI(40),QI(44),QI(40)),nr,1);}
+     mbMat=0;
+     #undef RP
+   }
+   mbMat=KM_SLATE;mbBox(&mb,xa,R-QL(12,100),MZC-QL(18,100),xb,R+QL(12,100),MZC+QL(18,100),TX_CONC,kc(TX_CONC,QI(96),QI(90),QI(86)),NULL);mbMat=0;
+   for(int k=0;k<6;k++){const q32 x=QI(88)+QM(QI(k),QL(38,10));
+     muBox(&mb,x-QL(12,100),E-QL(35,100),MZ0+WT,x+QL(12,100),E-QL(5,100),MZ1-WT,TX_PLANK,DK,KM_PARQ,0);muBox(&mb,x-QL(1,10),E-QL(5,100),MZC-QL(1,10),x+QL(1,10),R-QL(15,100),MZC+QL(1,10),TX_PLANK,DK,KM_PARQ,0);
+     for(int s=0;s<2;s++){const q32 z0=s?MZ1-WT:MZ0+WT;muBeam(&mb,V(x,E-QL(1,10),z0),V(x,R-QL(25,100),MZC),QL(7,100),DK);}}}
+  /* the engine-house chimney on the north-east corner: a granite base and a tapering brick stack */
+  {const q32 cx=QL(1103,10),cz=QL(1123,10);muBox(&mb,cx-QL(12,10),muLo,cz-QL(12,10),cx+QL(12,10),F+QI(8),cz+QL(12,10),TX_CONC,GR,KM_WSTONE,1);
+   muBox(&mb,cx-QL(13,10),F+QI(8),cz-QL(13,10),cx+QL(13,10),F+QL(83,10),cz+QL(13,10),TX_CONC,GRL,KM_WSTONE,0);
+   mbCyl(&mb,cx,cz,F+QL(83,10),F+QI(17),QL(95,100),QL(7,10),14,TX_BRICK,BRK,0);mbCyl(&mb,cx,cz,F+QI(17),F+QL(176,10),QL(82,100),QL(82,100),14,TX_CONC,GRL,0);
+   mbCyl(&mb,cx,cz,F+QL(1755,100),F+QL(176,10),QL(6,10),QL(6,10),14,TX_FLAT,kc(TX_FLAT,QI(20),QI(18),QI(18)),1);}
+  muAdd(&mb);mbInit(&mb,QI(32));
+  /* lettering: over the front, and the two names inside */
+  {const Col3 GILT=kc(TX_FLAT,QI(232),QI(186),QI(84));
+   muText(&mb,"HEAVISIDE & JAMES MUSEUM",MXP,F+QL(505,100),MZ0,0,QI(-1),QL(54,1000),GILT,KM_GILT,0);
+   muText(&mb,"OLIVER HEAVISIDE 1850-1925",MX0+WT+QL(25,1000),F+QL(44,10),MZC,QI(1),0,QL(44,1000),GILT,KM_GILT,0);
+   muText(&mb,"RICHARD D JAMES - APHEX TWIN",MX1-WT-QL(25,1000),F+QL(44,10),MZC,QI(-1),0,QL(44,1000),GILT,KM_GILT,0);
+   muText(&mb,"ELECTROMAGNETISM",QI(918),F+QL(52,10),MZ1-WT-QL(1,100),0,QI(-1),QL(3,100),GILT,KM_GILT,0);
+   muText(&mb,"ELECTRONIC MUSIC",QL(1042,10),F+QL(52,10),MZ1-WT-QL(1,100),0,QI(-1),QL(3,100),GILT,KM_GILT,0);}
+  muAdd(&mb);
+}
+
+/* ---- Heaviside's hall ---- */
+static void muHeaviside(void){
+  const q32 F=muT;
+  const Col3 OAK=kc(TX_PLANK,QI(150),QI(100),QI(58)),DK=kc(TX_PLANK,QI(84),QI(56),QI(36)),BR=kc(TX_FLAT,QI(214),QI(170),QI(82)),CU=kc(TX_FLAT,QI(200),QI(110),QI(64)),
+    CH=kc(TX_FLAT,QI(236),QI(236),QI(226)),BB=kc(TX_FLAT,QI(36),QI(56),QI(44)),GRN=kc(TX_CONC,QI(128),QI(124),QI(120)),BLK=kc(TX_FLAT,QI(24),QI(24),QI(26)),
+    CRM=kc(TX_FLAT,QI(232),QI(222),QI(184)),GILT=kc(TX_FLAT,QI(236),QI(190),QI(78));
+  MB mb;mbInit(&mb,QI(32));
+  /* the blackboard on the west wall, his four equations in chalk */
+  {const q32 x=MX0+MU_WT+QL(2,100);
+   muBox(&mb,x,F+QL(9,10),QL(1024,10),x+QL(1,10),F+QL(37,10),QL(1106,10),TX_PLANK,DK,KM_PARQ,0);
+   muBox(&mb,x+QL(1,10),F+QI(1),QL(1025,10),x+QL(12,100),F+QL(36,10),QL(1105,10),TX_FLAT,BB,0,0);
+   muBox(&mb,x,F+QL(9,10),QL(1025,10),x+QL(22,100),F+QL(97,100),QL(1105,10),TX_PLANK,DK,KM_PARQ,0);
+   const q32 bx=x+QL(12,100);
+   muText(&mb,"MAXWELL'S EQUATIONS, AS HEAVISIDE WROTE THEM (1885)",bx,F+QL(336,100),MZC,QI(1),0,QL(19,1000),CH,0,0);
+   muText(&mb,"@`E = $/%0",bx,F+QL(285,100),MZC,QI(1),0,QL(34,1000),CH,0,1);
+   muText(&mb,"@`B = 0",bx,F+QL(235,100),MZC,QI(1),0,QL(34,1000),CH,0,1);
+   muText(&mb,"@*E = -#B/#t",bx,F+QL(185,100),MZC,QI(1),0,QL(34,1000),CH,0,1);
+   muText(&mb,"@*B = ~0J + ~0%0 #E/#t",bx,F+QL(135,100),MZC,QI(1),0,QL(34,1000),CH,0,1);}
+  /* the telegraph desk: key, sounder, a galvanometer */
+  muBox(&mb,QI(87),F+QL(74,100),QL(1113,10),QI(90),F+QL(8,10),QL(1124,10),TX_PLANK,OAK,KM_PARQ,1);
+  for(int i=0;i<4;i++)muBox(&mb,QI(87)+(i&1)*QL(29,10),F,QL(1113,10)+(i>>1)*QL(103,100),QI(87)+(i&1)*QL(29,10)+QL(8,100),F+QL(74,100),QL(1113,10)+(i>>1)*QL(103,100)+QL(8,100),TX_PLANK,DK,KM_PARQ,0);
+  muBox(&mb,QL(879,10),F+QL(8,10),QL(11162,100),QL(889,10),F+QL(84,100),QL(11178,100),TX_PLANK,DK,KM_PARQ,0);       /* key base */
+  muBox(&mb,QL(890,10),F+QL(8,10),QL(11160,100),QL(896,10),F+QL(86,100),QL(11180,100),TX_FLAT,BLK,0,0);             /* sounder base */
+  for(int k=0;k<2;k++)mbCyl(&mb,QL(8915,100)+k*QL(3,10),QL(1117,10),F+QL(86,100),F+QL(101,100),QL(4,100),QL(4,100),8,TX_FLAT,CU,1);
+  {const int st=mb.n;mbCyl(&mb,0,0,0,QL(6,100),QL(14,100),QL(14,100),14,TX_FLAT,BR,1);mbXf(&mb,st,mC(2,mT(QL(8975,100),F+QL(96,100),QL(11225,100)),mRX(M_PI/2)));}
+  /* a chair */
+  muBox(&mb,QL(882,10),F+QL(45,100),QL(1092,10),QL(892,10),F+QL(5,10),QL(1102,10),TX_PLANK,OAK,KM_PARQ,0);muBox(&mb,QL(882,10),F+QL(5,10),QL(1089,10),QL(892,10),F+QI(1),QL(1092,10),TX_PLANK,OAK,KM_PARQ,0);
+  for(int i=0;i<4;i++)muBox(&mb,QL(882,10)+(i&1)*QL(95,100),F,QL(1092,10)+(i>>1)*QL(95,100),QL(882,10)+(i&1)*QL(95,100)+QL(5,100),F+QL(45,100),QL(1092,10)+(i>>1)*QL(95,100)+QL(5,100),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"TELEGRAPH CLERK, NEWCASTLE 1868-74",QL(885,10),F+QL(165,100),MZ1-MU_WT-QL(1,100),0,QI(-1),QL(17,1000),GILT,KM_GILT,0);
+  /* the model line: a long bench, seven little poles, one wire */
+  muBox(&mb,QI(91),F,QL(1115,10),QI(97),F+QL(8,10),QL(1123,10),TX_PLANK,OAK,KM_PARQ,1);
+  for(int i=0;i<7;i++){const q32 x=QL(914,10)+QM(QI(i),QL(9,10));muBox(&mb,x-QL(2,100),F+QL(8,10),QL(1117,10),x+QL(2,100),F+QL(138,100),QL(1121,10),TX_PLANK,DK,KM_PARQ,0);
+    muBox(&mb,x-QL(2,100),F+QL(13,10),QL(1116,10),x+QL(2,100),F+QL(134,100),QL(1122,10),TX_PLANK,DK,KM_PARQ,0);}
+  muBox(&mb,QL(914,10),F+QL(1355,1000),QL(11188,100),QL(968,10),F+QL(1365,1000),QL(11192,100),TX_FLAT,CU,0,0);
+  muText(&mb,"R/L = G/C",QI(94),F+QL(165,100),MZ1-MU_WT-QL(1,100),0,QI(-1),QL(34,1000),GILT,KM_GILT,0);
+  /* the coaxial cable, cut open in steps */
+  muBox(&mb,QL(897,10),F,QL(1036,10),QL(923,10),F+QL(7,10),QL(1044,10),TX_PLANK,OAK,KM_PARQ,1);
+  kHCyl(&mb,0,QL(899,10),QL(906,10),QI(104),F+QL(115,100),QL(4,10),16,BLK,0);kHCyl(&mb,0,QL(906,10),QL(911,10),QI(104),F+QL(115,100),QL(36,100),16,CU,KM_STEEL);
+  kHCyl(&mb,0,QL(911,10),QL(916,10),QI(104),F+QL(115,100),QL(3,10),16,CRM,0);kHCyl(&mb,0,QL(916,10),QL(921,10),QI(104),F+QL(115,100),QL(9,100),10,CU,KM_STEEL);
+  for(int k=0;k<2;k++)muBox(&mb,QL(902,10)+k*QL(13,10),F+QL(7,10),QL(1038,10),QL(906,10)+k*QL(13,10),F+QL(78,100),QL(1042,10),TX_FLAT,BR,KM_GILT,0);
+  /* the globe's pedestal */
+  {const int st=mb.n;mbMat=KM_MARBLE;mbCyl(&mb,0,0,0,QL(11,10),QL(45,100),QL(3,10),12,TX_CONC,kc(TX_CONC,QI(220),QI(214),QI(204)),1);mbMat=0;mbXf(&mb,st,mT(QI(92),F,QI(108)));pCirc(QI(92),QI(108),QL(5,10),F+QL(11,10)-terrainH(QI(92),QI(108)));}
+  /* the step function in gilt on a plinth */
+  muBox(&mb,QL(942,10),F,QL(1038,10),QL(962,10),F+QL(5,10),QL(1046,10),TX_CONC,GRN,KM_GRANITE,1);
+  muBox(&mb,QL(943,10),F+QL(5,10),QL(1039,10),QL(952,10),F+QL(62,100),QL(1045,10),TX_FLAT,GILT,KM_GILT,0);
+  muBox(&mb,QL(952,10)-QL(6,100),F+QL(5,10),QL(1039,10),QL(952,10)+QL(6,100),F+QL(15,10),QL(1045,10),TX_FLAT,GILT,KM_GILT,0);
+  muBox(&mb,QL(952,10),F+QL(138,100),QL(1039,10),QL(961,10),F+QL(15,10),QL(1045,10),TX_FLAT,GILT,KM_GILT,0);
+  muText(&mb,"H(t)",QI(952)/10,F+QL(25,100),QL(1038,10),0,QI(-1),QL(3,100),GILT,KM_GILT,0);
+  /* Homefield: granite furniture, a tea pot */
+  muBox(&mb,QL(954,10),F,QL(1080,10),QL(962,10),F+QL(74,100),QL(1090,10),TX_CONC,GRN,KM_GRANITE,1);
+  muBox(&mb,QL(941,10),F,QL(1081,10),QL(949,10),F+QL(45,100),QL(1089,10),TX_CONC,GRN,KM_GRANITE,1);
+  muBox(&mb,QL(967,10),F,QL(1081,10),QL(975,10),F+QL(45,100),QL(1089,10),TX_CONC,GRN,KM_GRANITE,1);
+  {const Col3 TP=kc(TX_FLAT,QI(120),QI(62),QI(40));int st=mb.n;mbCyl(&mb,0,0,0,QL(16,100),QL(9,100),QL(11,100),10,TX_FLAT,TP,1);mbCyl(&mb,0,0,QL(16,100),QL(2,10),QL(6,100),QL(2,100),8,TX_FLAT,TP,1);
+   mbBox(&mb,QL(9,100),QL(6,100),-QL(1,100),QL(17,100),QL(8,100),QL(1,100),TX_FLAT,TP,NULL);mbXf(&mb,st,mT(QL(956,10),F+QL(74,100),QL(1085,10)));
+   for(int c=0;c<2;c++){st=mb.n;mbCyl(&mb,0,0,0,QL(7,100),QL(4,100),QL(45,1000),8,TX_FLAT,CRM,1);mbXf(&mb,st,mT(QL(9595,100)+c*QL(15,100),F+QL(74,100),QL(1083,10)));}}
+  /* the Faraday Medal cabinet, with his three volumes */
+  muBox(&mb,QL(869,10),F,QL(1013,10),QL(883,10),F+QI(1),QL(1027,10),TX_PLANK,OAK,KM_PARQ,1);
+  for(int i=0;i<4;i++){const q32 x=(i&1)?QL(882,10):QL(869,10),z=(i&2)?QL(1026,10):QL(1013,10);muBox(&mb,x,F+QI(1),z,x+QL(1,10),F+QL(18,10),z+QL(1,10),TX_FLAT,BR,KM_GILT,0);}
+  muBox(&mb,QL(869,10),F+QL(18,10),QL(1013,10),QL(883,10),F+QL(186,100),QL(1027,10),TX_PLANK,OAK,KM_PARQ,0);
+  for(int v=0;v<3;v++){const q32 x=QL(8715,100)+v*QL(9,100);muBox(&mb,x,F+QI(1),QL(1016,10),x+QL(8,100),F+QL(126,100),QL(10184,100),TX_FLAT,kc(TX_FLAT,QI(110),QI(30),QI(34)),0,0);
+    muBox(&mb,x+QL(1,100),F+QL(12,10),QL(10157,100),x+QL(7,100),F+QL(122,100),QL(10161,100),TX_FLAT,GILT,KM_GILT,0);}
+  muBox(&mb,MXP-QL(32,100),F+QL(13,10),QL(1043,10),MXP-QL(3,10),F+QL(17,10),QL(1049,10),TX_FLAT,GILT,KM_GILT,0);
+  muAdd(&mb);
+}
+/* ---- Richard D James's hall ---- */
+static void muJames(void){
+  const q32 F=muT;
+  const Col3 ST=kc(TX_FLAT,QI(150),QI(154),QI(160)),STD=kc(TX_FLAT,QI(96),QI(100),QI(108)),PB=kc(TX_FLAT,QI(18),QI(18),QI(22)),OAK=kc(TX_PLANK,QI(150),QI(100),QI(58)),
+    RUST=kc(TX_FLAT,QI(120),QI(64),QI(40)),TIN=kc(TX_FLAT,QI(200),QI(204),QI(210)),PAS=kc(TX_FLAT,QI(214),QI(150),QI(72)),OLV=kc(TX_CAMO,QI(92),QI(104),QI(62)),BLK=kc(TX_FLAT,QI(30),QI(30),QI(32));
+  MB mb;mbInit(&mb,QI(32));
+  /* the vault: a steel ring round the opening, the door swung right open on its hinge */
+  {const q32 x=MXP+QL(3,10)+QL(1,100),cy=F+QL(132,100),cz=MZC;const int NS=32;mbMat=KM_STEEL;
+   for(int i=0;i<NS;i++){const q32 a0=i*TAU/NS,a1=(i+1)*TAU/NS;const q32 y00=cy+QM(qcos(a0),QL(145,100)),y01=cy+QM(qcos(a1),QL(145,100)),y10=cy+QM(qcos(a0),QL(18,10)),y11=cy+QM(qcos(a1),QL(18,10));
+     if(qmin(qmin(y00,y01),qmin(y10,y11))<F+QL(2,100))continue;
+     mbQuadN(&mb,V(x,y00,cz+QM(qsin(a0),QL(145,100))),V(x,y01,cz+QM(qsin(a1),QL(145,100))),V(x,y11,cz+QM(qsin(a1),QL(18,10))),V(x,y10,cz+QM(qsin(a0),QL(18,10))),TX_FLAT,ST,V(QI(1),0,0),0);}
+   mbMat=0;
+   kHCyl(&mb,1,QL(1085,10),QI(109),QI(100),cy,QL(13,10),24,ST,KM_STEEL);
+   for(int i=0;i<12;i++){const q32 a=i*TAU/12;muBox(&mb,QI(100)+QM(qsin(a),QL(105,100))-QL(5,100),cy+QM(qcos(a),QL(105,100))-QL(5,100),QL(1083,10),QI(100)+QM(qsin(a),QL(105,100))+QL(5,100),cy+QM(qcos(a),QL(105,100))+QL(5,100),QL(1085,10),TX_FLAT,STD,KM_STEEL,0);}
+   muBox(&mb,MXP+QL(3,10),F+QL(7,10),QL(1082,10),QL(987,10),F+QL(19,10),QL(1093,10),TX_FLAT,STD,KM_STEEL,0);
+   muAddCol(MXP+QL(3,10),QL(1084,10),QL(1013,10),QL(1091,10),F+QL(26,10));}
+  /* the self-playing grand piano: case, lid up on its stick, legs, a bench nobody sits on */
+  {const q32 x0=QL(1027,10),x1=QL(1043,10),z0=QL(1089,10),z1=QL(1116,10);
+   muBox(&mb,x0,F+QL(62,100),z0,x1,F+QL(98,100),z1-QL(6,10),TX_FLAT,PB,KM_PAINT,0);
+   muBox(&mb,x0+QL(3,10),F+QL(62,100),z1-QL(6,10),x1,F+QL(98,100),z1,TX_FLAT,PB,KM_PAINT,0);
+   muBox(&mb,x0,F+QL(62,100),z0-QL(25,100),x1,F+QL(72,100),z0,TX_FLAT,PB,KM_PAINT,0);   /* key bed */
+   muBox(&mb,x0,F+QL(72,100),z0-QL(25,100),x0+QL(5,100),F+QL(88,100),z0,TX_FLAT,PB,KM_PAINT,0);muBox(&mb,x1-QL(5,100),F+QL(72,100),z0-QL(25,100),x1,F+QL(88,100),z0,TX_FLAT,PB,KM_PAINT,0);
+   mbMat=KM_PAINT;mbQuadN(&mb,V(x0,F+QL(98,100),z0+QL(3,10)),V(x0,F+QL(98,100),z1),V(x0+QL(113,100),F+QL(211,100),z1-QL(2,10)),V(x0+QL(113,100),F+QL(211,100),z0+QL(4,10)),TX_FLAT,PB,V(QI(-1),QI(1),0),1);mbMat=0;
+   muBox(&mb,x0+QL(94,100),F+QL(98,100),z0+QL(14,10),x0+QL(97,100),F+QL(192,100),z0+QL(143,100),TX_FLAT,PB,0,0);
+   for(int l=0;l<3;l++){const q32 lx=l==2?(x0+x1)/2:l?x1-QL(15,100):x0+QL(15,100),lz=l==2?z1-QL(3,10):z0+QL(1,10);muBox(&mb,lx-QL(6,100),F,lz-QL(6,100),lx+QL(6,100),F+QL(62,100),lz+QL(6,100),TX_FLAT,PB,KM_PAINT,0);}
+   muAddCol(x0,z0-QL(25,100),x1,z1,F+QI(1));
+   muBox(&mb,QL(1029,10),F+QL(46,100),QL(1076,10),QL(1041,10),F+QL(52,100),QL(1081,10),TX_FLAT,PB,KM_PAINT,0);
+   for(int i=0;i<4;i++)muBox(&mb,QL(1030,10)+(i&1)*QL(1,1),F,QL(1077,10)+(i>>1)*QL(3,10),QL(10306,100)+(i&1)*QL(1,1),F+QL(46,100),QL(1080,10)+(i>>1)*QL(3,10)-QL(26,100),TX_FLAT,PB,0,0);}
+  /* the screen on the east wall */
+  {const q32 x=MX1-MU_WT-QL(2,100);muBox(&mb,x-QL(14,100),F+QL(9,10),QL(1024,10),x,F+QL(37,10),QL(1106,10),TX_FLAT,BLK,KM_PAINT,0);
+   muBox(&mb,x-QL(3,10),F,QL(1050,10),x,F+QL(9,10),QL(1080,10),TX_FLAT,BLK,KM_PAINT,0);}
+  /* the tin-mine cart full of tin, on a stretch of rail */
+  {const q32 cx=QL(1005,10),cz=QI(102);for(int r=0;r<2;r++)muBox(&mb,cx-QL(16,10),F,cz-QL(3,10)+r*QL(6,10)-QL(2,100),cx+QL(16,10),F+QL(6,100),cz-QL(3,10)+r*QL(6,10)+QL(2,100),TX_FLAT,RUST,KM_IRON,0);
+   for(int s=0;s<7;s++)muBox(&mb,cx-QL(15,10)+s*QL(5,10)-QL(6,100),F,cz-QL(5,10),cx-QL(15,10)+s*QL(5,10)+QL(6,100),F+QL(3,100),cz+QL(5,10),TX_PLANK,OAK,KM_PARQ,0);
+   muBox(&mb,cx-QL(7,10),F+QL(25,100),cz-QL(45,100),cx+QL(7,10),F+QL(95,100),cz+QL(45,100),TX_FLAT,RUST,KM_IRON,1);
+   for(int w=0;w<4;w++)kHCyl(&mb,1,cz+((w&1)?QL(36,100):-QL(42,100)),cz+((w&1)?QL(42,100):-QL(36,100)),cx+((w&2)?QL(45,100):-QL(45,100)),F+QL(16,100),QL(16,100),10,RUST,KM_IRON);
+   for(int k=0;k<9;k++){const q32 ix=cx-QL(45,100)+(k%3)*QL(3,10),iz=cz-QL(28,100)+(k/3%3)*QL(26,100);muBox(&mb,ix-QL(12,100),F+QL(95,100),iz-QL(6,100),ix+QL(12,100),F+QL(95,100)+QL(8,100),iz+QL(6,100),TX_FLAT,TIN,KM_STEEL,0);}
+   muBox(&mb,cx-QL(2,10),F+QL(103,100),cz-QL(1,10),cx+QL(15,100),F+QL(124,100),cz+QL(14,100),TX_CONC,kc(TX_CONC,QI(44),QI(36),QI(32)),KM_WSTONE,0);}
+  /* the pasty counter */
+  {muBox(&mb,QL(1084,10),F,QL(1008,10),QL(1102,10),F+QI(1),QL(1021,10),TX_PLANK,OAK,KM_PARQ,1);muBox(&mb,QL(1082,10),F+QI(1),QL(1006,10),QL(1104,10),F+QL(105,100),QL(1023,10),TX_FLAT,kc(TX_FLAT,QI(232),QI(228),QI(220)),KM_MARBLE,0);
+   for(int p=0;p<5;p++){const int st=mb.n;mbCyl(&mb,0,0,0,QL(9,100),QL(14,100),QL(1,10),10,TX_FLAT,PAS,1);for(int k=0;k<5;k++)mbBox(&mb,-QL(13,100)+k*QL(6,100),QL(8,100),-QL(15,1000),-QL(10,100)+k*QL(6,100),QL(12,100),QL(15,1000),TX_FLAT,PAS,NULL);
+     mbXf(&mb,st,mC(3,mT(QL(1088,10)+QM(QI(p%3),QL(36,100)),F+QL(105,100),QL(1011,10)+QM(QI(p/3),QL(4,10))),mRY(p*QL(7,10)),mS(QI(1),QL(8,10),QL(65,100))));}}
+  /* the Ferret scout car on the lawn by the east door */
+  {const q32 fx=QL(1075,10),fz=QL(955,10),g=terrainH(fx,fz);const int st=mb.n;
+   mbMat=KM_PAINT;mbBox(&mb,-QL(9,10),QL(45,100),-QL(18,10),QL(9,10),QL(14,10),QL(18,10),TX_CAMO,OLV,NULL);
+   mbBox(&mb,-QL(8,10),QL(14,10),-QL(7,10),QL(8,10),QL(17,10),QL(9,10),TX_CAMO,OLV,NULL);
+   mbCyl(&mb,0,QL(1,10),QL(17,10),QL(22,10),QL(5,10),QL(45,100),10,TX_CAMO,OLV,1);
+   mbBox(&mb,-QL(85,100),QL(9,10),QL(16,10),QL(85,100),QL(14,10),QL(22,10),TX_CAMO,OLV,NULL);mbMat=0;
+   for(int w=0;w<4;w++){const int s2=mb.n;mbCyl(&mb,0,0,-QL(14,100),QL(14,100),QL(45,100),QL(45,100),12,TX_FLAT,BLK,1);mbXf(&mb,s2,mC(2,mT((w&1)?QL(95,100):-QL(95,100),QL(45,100),(w&2)?QL(115,100):-QL(115,100)),mRZ(M_PI/2)));}
+   mbXf(&mb,st,mC(2,mT(fx,g,fz),mRY(QL(35,100))));
+   addCol((Coll){.k=1,.pc=1,.x=fx,.z=fz,.hx=QI(1),.hz=QL(23,10),.c=qcos(QL(35,100)),.s=qsin(QL(35,100)),.top=g+QL(22,10)});}
+  /* St Piran's flagpole by the east door */
+  {const q32 px=QL(1116,10),pz=QL(984,10),g=terrainH(px,pz);mbCyl(&mb,px,pz,g-QL(2,10),g+QL(75,10),QL(7,100),QL(45,1000),8,TX_FLAT,kc(TX_FLAT,QI(230),QI(230),QI(226)),1);pCirc(px,pz,QL(15,100),QI(7));
+   muBox(&mb,px-QL(4,10),g-QL(2,10),pz-QL(4,10),px+QL(4,10),g+QL(25,100),pz+QL(4,10),TX_CONC,kc(TX_CONC,QI(150),QI(148),QI(140)),KM_WSTONE,0);}
+  muAdd(&mb);
+}
+
+/* ---- the exhibits you can use ---- */
+enum{MI_BOARD,MI_KEY,MI_LINE,MI_COAX,MI_GLOBE,MI_STEP,MI_TEA,MI_SEAT1,MI_SEAT2,MI_BIKE,MI_MEDAL,MI_PLAQUE,MI_VAULT,MI_PIANO,MI_BEAR1,MI_BEAR2,MI_SCREEN,MI_CART,MI_PASTY,MI_FERRET,MI_FLAG,MI_N};
+static const struct{q32 x,z,r;int in;const char*p;}MIT[MI_N]={
+  {QL(870,10),QL(1065,10),QL(28,10),1,"*F* read the blackboard"},{QL(885,10),QL(1103,10),QL(14,10),1,"*F* tap the Morse key"},{QI(94),QL(1109,10),QL(12,10),1,""},
+  {QI(91),QL(1028,10),QL(17,10),1,"*F* look at the coaxial cable"},{QI(92),QL(1077,10),QL(17,10),1,"*F* send a radio signal round the globe"},{QL(952,10),QL(1030,10),QL(15,10),1,"*F* read about the step function"},
+  {QL(958,10),QL(1085,10),QL(9,10),1,"*F* pour a cup of tea"},{QL(945,10),QL(1085,10),QL(8,10),1,"*F* sit on the granite block"},{QL(971,10),QL(1085,10),QL(8,10),1,"*F* sit on the granite block"},
+  {QL(970,10),QL(1020,10),QL(13,10),1,"*F* spin the bicycle's wheels"},{QL(876,10),QL(1033,10),QL(14,10),1,"*F* look at the Faraday Medal"},{QL(972,10),QL(1045,10),QL(12,10),1,"*F* read the plaque by the vault"},
+  {QI(100),QL(1075,10),QL(15,10),1,"*F* spin the vault door's wheel"},{QL(1035,10),QL(1078,10),QL(15,10),1,""},{QL(1006,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},
+  {QL(1066,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},{QL(1085,10),MZC,QL(25,10),1,""},{QL(1005,10),QL(1028,10),QL(14,10),1,"*F* look in the tin cart"},
+  {QL(1093,10),QL(1028,10),QL(13,10),1,""},{QL(1075,10),QL(955,10),QL(28,10),0,"*F* knock on the Ferret's hatch"},{QL(1116,10),QL(984,10),QL(14,10),0,"*F* look up at the flag"}};
+/* the state of things */
+static q32 muKeyOn[64];static int muKeyN=0;static q32 muKeyT=-1,muKeyEnd=0;static int muMsg=0;static char muMorse[48];
+static int muCoils=0;static q32 muPulse=0;static int muPulseN=0;
+static q32 muRadio=-1,muBikeW=0,muBikeA=0,muWheel=0,muWheelW=0,muHug[2]={0,0},muTeaCd=0,muPastyCd=0,muFlagT=0;
+static int muBearLine=0;
+/* the piano: generative, on the audio clock (like the acid in the Chambord studio) */
+#define MU_BPM QI(92)
+static int muPiano=0;static int64_t muPT0=-1;static long muPStep=0;static int64_t muPKey[61];static uint32_t muPSeed=0x5eed1971u;static int muPHand=0;
+/* the hidden picture: runs of lit pixels per row, each a held sine */
+static int muSpec=0;static int64_t muST0=-1;static int muSRun=0;static q32 muSCol=-1;
+typedef struct{int row,c0,c1;}MuRun;static MuRun muRuns[MU_SR*MU_SC];static int muNRun=0;
+#define MU_COLT QL(11,100)
+
+static Mesh M_MUSPH;   /* a smoother sphere than the icosahedron, for the globe */
+static void muSayf(const char*s,q32 t){snprintf(muSay,sizeof muSay,"%s",s);muSayT=t;}
+static void muBuild(void){
+  if(muBuilt)return;muBuilt=1;
+  q32 lo=QHUGE,hi=-QHUGE;for(q32 z=MZ0-QI(3);z<=MZ1;z+=QI(1))for(q32 x=MX0;x<=MX1;x+=QI(1)){const q32 h=terrainH(x,z);lo=mind(lo,h);hi=maxd(hi,h);}
+  muLo=lo-QL(4,10);muT=hi+QL(45,100);
+  kWorkMeshes();muImgInit();
+  {MB b;mbInit(&b,QI(32));for(int i=0;i<8;i++)for(int j=0;j<14;j++){const q32 a0=QD(QM(QI(i),M_PI),QI(8)),a1=QD(QM(QI(i+1),M_PI),QI(8)),b0=QD(QM(QI(j),TAU),QI(14)),b1=QD(QM(QI(j+1),TAU),QI(14));
+     #define SP(a,c) V(QM(qsin(a),qsin(c)),qcos(a),QM(qsin(a),qcos(c)))
+     const V3 p0=SP(a0,b0),p1=SP(a0,b1),p2=SP(a1,b1),p3=SP(a1,b0);const q32 am=(a0+a1)/2,bm=(b0+b1)/2;mbQuadN(&b,p0,p1,p2,p3,TX_FLAT,W1,SP(am,bm),0);
+     #undef SP
+   }M_MUSPH=mbMesh(&b);}
+  muBuilding();muHeaviside();muJames();
+  /* bears stand where they dance */
+  for(int b=0;b<2;b++)pCirc(MIT[MI_BEAR1+b].x,MIT[MI_BEAR1+b].z+QL(3,10),QL(7,10),muT+QL(24,10)-terrainH(MIT[MI_BEAR1+b].x,MIT[MI_BEAR1+b].z+QL(3,10)));
+  /* the RT bounce light inside */
+  muOn=1;MUX0=MX0+MU_WT;MUX1=MX1-MU_WT;MUZ0=MZ0+MU_WT;MUZ1=MZ1-MU_WT;MUYT=muT+MU_WH;
+  /* animals that happened to be grazing on the spot step out of the way */
+  for(int i=0;i<nCrit;i++){Critter*c=&crit[i];
+    if(c->x>MX0-QI(2)&&c->x<MX1+QI(2)&&c->z>MZ0-QI(5)&&c->z<MZ1+QI(2)){c->x=c->tx=c->x<MXP?MX0-QI(4):MX1+QI(4);c->tz=c->z;c->y=terrainH(c->x,c->z);}
+    if(c->hx>MX0-QI(2)&&c->hx<MX1+QI(2)&&c->hz>MZ0-QI(5)&&c->hz<MZ1+QI(2))c->hx=c->hx<MXP?MX0-QI(6):MX1+QI(6);}
+  rtStaticsBuilt=-1;
+}
+static int muInside(q32 x,q32 z){return x>MX0&&x<MX1&&z>MZ0&&z<MZ1;}
+static q32 muHz(int midi){return QM(QI(440),qpow(QI(2),QD(QI(midi-69),QI(12))));}
+static void muNote(int midi,q32 v,q32 pan){
+  const q32 f=muHz(midi);
+  sndTone(0,QL(11,10),OSC_SINE,f,f,QM(QL(7,100),v),pan,0);
+  sndTone(0,QL(35,100),OSC_SINE,f*2,f*2,QM(QL(22,1000),v),pan,0);
+  sndTone(0,QL(14,100),OSC_SQUARE,QM(f,QL(276,100)),QM(f,QL(276,100)),QM(QL(1,100),v),pan,0);   /* the screw between the strings */
+  const int k=midi-36;if(k>=0&&k<61)muPKey[k]=sndAt>=0?sndAt:AU.t;}
+static uint32_t muR(void){muPSeed=muPSeed*1664525u+1013904223u;return muPSeed>>8;}
+static void muPianoStep(long k,q32 g,q32 pan){
+  static const int CH[4][4]={{50,57,62,65},{46,53,58,62},{53,60,65,69},{48,55,60,64}};   /* Dm Bb F C */
+  static const int SC[10]={62,64,65,67,69,72,74,76,77,79};
+  const int st=(int)(k%16),bar=(int)((k/16)%4);
+  if(st%2==0){const int n=CH[bar][(st/2)%4];muNote(n-12+(st==0?0:12*((st/2)%2)),QM(g,st==0?QL(9,10):QL(55,100)),QM(pan,QL(5,10))-QL(2,10));}
+  if(st==0)muNote(CH[bar][0]-24,QM(g,QL(7,10)),pan);
+  /* the right hand wanders the scale, sometimes a quick run */
+  if((muR()&255)<(st%4==0?190u:90u)){muPHand=clampi(muPHand+(int)(muR()%5)-2,0,9);muNote(SC[muPHand],QM(g,QL(6,10)+QM(QL(4,10),QI(muR()&255)/256)),QM(pan,QL(5,10))+QL(2,10));}
+  if(st==12&&(muR()&3)==0){const int up=(muR()&1)?1:-1;const q32 sd=QD(QI(60),MU_BPM)/4;
+    for(int q=1;q<6;q++){const int h=clampi(muPHand+up*q,0,9);const int64_t at=(sndAt>=0?sndAt:AU.t)+QT(QM(QD(sd,QI(3)),QI(q))*SR);const int64_t s=sndAt;sndAt=at;muNote(SC[h],QM(g,QL(45,100)),QM(pan,QL(5,10))+QL(2,10));sndAt=s;}}
+}
+static void muPianoUpdate(q32 g,q32 pan){
+  const q32 sd=QD(QI(60),MU_BPM)/4;
+  if(!auLive()||muted||!muPiano||g<QL(4,1000)){muPT0=-1;return;}
+  pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);
+  if(muPT0<0){muPT0=now+QT(QL(1,10)*SR);muPStep=0;}
+  #define MPAT(k) (muPT0+QT(qfloor(QM((k),sd)*SR+QL(5,10))))
+  while(MPAT(QI(muPStep))<now)muPStep++;
+  while(MPAT(QI(muPStep))<now+QT(QL(2,10)*SR)){sndAt=MPAT(QI(muPStep));muPianoStep(muPStep,g,pan);sndAt=-1;muPStep++;}
+  #undef MPAT
+}
+static void muSpecStart(void){
+  muNRun=0;for(int r=0;r<MU_SR;r++){int c=0;while(c<MU_SC){if(!muImg[r][c]){c++;continue;}int e=c;while(e<MU_SC&&muImg[r][e])e++;muRuns[muNRun++]=(MuRun){r,c,e};c=e;}}
+  /* by start time */
+  for(int i=1;i<muNRun;i++){MuRun t=muRuns[i];int j=i-1;while(j>=0&&muRuns[j].c0>t.c0){muRuns[j+1]=muRuns[j];j--;}muRuns[j+1]=t;}
+  muSpec=1;muST0=-1;muSRun=0;muSCol=0;}
+static void muSpecUpdate(q32 g,q32 pan){
+  if(!muSpec)return;
+  if(!auLive()||muted){muSCol+=QD(lastDt,MU_COLT);if(muSCol>QI(MU_SC+8))muSpec=0;return;}
+  pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);
+  if(muST0<0)muST0=now+QT(QL(1,10)*SR);
+  muSCol=QD(QI((int)(now-muST0))/SR,MU_COLT);
+  while(muSRun<muNRun){const MuRun*u=&muRuns[muSRun];const int64_t at=muST0+QT(QM(QI(u->c0),MU_COLT)*SR);if(at>now+QT(QL(25,100)*SR))break;
+    const q32 f=QM(QI(9000),qpow(QL(14,100),QD(QI(u->row),QI(MU_SR-1))));
+    sndAt=at;sndTone(0,QM(QI(u->c1-u->c0),MU_COLT),OSC_SINE,f,f,QM(QL(4,100),g),pan,0);sndAt=-1;muSRun++;}
+  if(muSCol>QI(MU_SC+8))muSpec=0;
+}
+static const char*MU_MORSE[36]={".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--..",
+  "-----",".----","..---","...--","....-",".....","-....","--...","---..","----."};
+static void muSend(const char*msg){
+  const q32 u=QL(8,100);q32 t=0;muKeyN=0;muMorse[0]=0;
+  for(const char*p=msg;*p;p++){if(*p==' '){t+=u*4;strncat(muMorse,"   ",sizeof muMorse-strlen(muMorse)-1);continue;}
+    const int i=*p>='A'&&*p<='Z'?*p-'A':*p>='0'&&*p<='9'?26+*p-'0':-1;if(i<0)continue;
+    for(const char*m=MU_MORSE[i];*m;m++){const q32 d=*m=='-'?u*3:u;if(muKeyN<62){muKeyOn[muKeyN++]=t;muKeyOn[muKeyN++]=t+d;}
+      sndTone(t,d,OSC_SINE,QI(700),QI(700),QL(7,100),-QL(3,10),0);sndNoise(t,QL(2,100),FT_BP,QI(2400),QI(3),QL(6,100),-QL(3,10),0);sndNoise(t+d,QL(2,100),FT_BP,QI(1500),QI(3),QL(4,100),-QL(3,10),0);t+=d+u;}
+    t+=u*2;strncat(muMorse,MU_MORSE[i],sizeof muMorse-strlen(muMorse)-1);strncat(muMorse," ",sizeof muMorse-strlen(muMorse)-1);}
+  muKeyT=0;muKeyEnd=t;}
+static void muUse(int i){
+  char b[260];
+  switch(i){
+  case MI_BOARD:muSayf("In 1884-85 Oliver Heaviside, who left school at 16 and taught himself, cut Maxwell's twenty equations down to these four, written in vectors. Physics has written them his way since.",QI(9));break;
+  case MI_KEY:{static const char*M[4]={"WORM","OH","AFX","CQ"};const char*m=M[muMsg++%4];muSend(m);
+    snprintf(b,sizeof b,"You tap out %s. Heaviside worked the Anglo-Danish cable at Newcastle for the Great Northern Telegraph Company, 1868-74.%s",m,!strcmp(m,"WORM")?" Late in life he signed his letters W.O.R.M.":"");muSayf(b,QI(8));}break;
+  case MI_LINE:muCoils=!muCoils;muPulse=0;
+    muSayf(muCoils?"Loading coils fitted. With R/L = G/C the line is distortionless and the pulse arrives as sharp as it left. Heaviside worked it out in 1887 and never patented it.":
+                   "Coils off. Every frequency runs at its own speed, and by the far end the dot has smeared into mush.",QI(8));
+    sndNoise(0,QL(15,100),FT_BP,QI(1800),QI(4),QL(8,100),0,0);break;
+  case MI_COAX:muSayf("Heaviside patented the coaxial cable in 1880: a wire inside a conducting tube, the field trapped between them. Aerial leads and cable internet still work this way.",QI(8));break;
+  case MI_GLOBE:muRadio=0;sndTone(0,QL(9,10),OSC_SINE,QI(2200),QI(600),QL(5,100),0,0);sndNoise(0,QL(9,10),FT_BP,QI(1400),QI(2),QL(3,100),0,QI(500));
+    muSayf("In 1902, a year after Marconi's signal crossed the Atlantic, Heaviside guessed that a conducting layer high up bends radio waves round the curve of the Earth. The ionosphere's E layer is still called the Heaviside layer.",QI(9));break;
+  case MI_STEP:muSayf("H(t): nothing before now, everything after. His step function drove his operational calculus. Mathematicians called it unrigorous. He asked: \"Shall I refuse my dinner because I do not fully understand the process of digestion?\"",QI(10));break;
+  case MI_TEA:if(muTeaCd<=0){muTeaCd=QI(20);PL.hp=mind(QI(100),PL.hp+QI(20));PL.stam=QI(100);sndPour();}
+    muSayf("At Homefield, his house in Torquay, Heaviside used granite blocks for furniture. There is tea in the pot, and it is still hot.",QI(7));break;
+  case MI_SEAT1:case MI_SEAT2:pSit=1;PL.crouch=1;PL.vx=PL.vz=0;PL.x=MIT[i].x;PL.z=MIT[i].z;PL.yaw=i==MI_SEAT1?M_PI/2:-M_PI/2;swingT=0;
+    muSayf("You sit on a granite block. It is cold, and it is not going anywhere.",QI(5));break;
+  case MI_BIKE:muBikeW=QI(14);sndNoise(0,QL(6,10),FT_HP,QI(5000),QL(7,10),QL(4,100),0,0);muSayf("Heaviside was a keen cyclist on the hills round Paignton and Torquay. The freewheel ticks.",QI(6));break;
+  case MI_MEDAL:muSayf("The first Faraday Medal, 1922, went to Oliver Heaviside. Beside it are the three volumes of his Electromagnetic Theory.",QI(7));break;
+  case MI_PLAQUE:muSayf("Two self-taught people. One left school at 16 and rewrote electromagnetism. The other was rewiring his own synths as a teenager in Cornwall. Both like an equation.",QI(8));break;
+  case MI_VAULT:muWheelW=QI(5);sndNoise(0,QL(4,10),FT_BP,QI(500),QI(2),QL(1,10),0,0);sndTone(QL(35,100),QL(3,10),OSC_SAW,QI(90),QI(60),QL(5,100),0,0);
+    muSayf("Richard D James is said to have lived in a former bank in Elephant and Castle, south London. This vault door stays open.",QI(7));break;
+  case MI_PIANO:muPiano=!muPiano;muPT0=-1;
+    muSayf(muPiano?"The piano plays itself, a computer at the keys, the way the piano pieces on drukqs (2001) were played on a Yamaha Disklavier.":"The keys come to rest.",QI(7));break;
+  case MI_BEAR1:case MI_BEAR2:{muHug[i-MI_BEAR1]=QL(12,10);sndTone(0,QL(3,10),OSC_SINE,QI(110),QI(70),QL(1,10),0,1);
+    static const char*L[4]={"Giant teddy bears, like the ones in the Donkey Rhubarb video (1995). It hugs you back.","The bear smells faintly of a seaside arcade.",
+      "It nods along to the piano.","You hug the bear. The bear has no opinion about drum programming. It is a bear."};muSayf(L[muBearLine++%4],QI(6));}break;
+  case MI_SCREEN:if(!muSpec)muSpecStart();
+    muSayf("Watch the screen and listen. A spectrogram turns sound into a picture. On a 1999 B-side Richard D James hid his face in a track this way. This one hides their initials.",QI(9));break;
+  case MI_CART:muSayf("Tin from Cornwall. Richard D James grew up in Lanner, near Redruth, in old tin-mining country. Engine houses like the one on this museum's chimney pumped the mines dry.",QI(8));break;
+  case MI_PASTY:if(muPastyCd<=0){muPastyCd=QI(15);PL.hp=QI(100);PL.stam=QI(100);score+=QI(5);sndNoise(0,QL(12,100),FT_BP,QI(1300),QL(15,10),QL(12,100),0,0);
+      muSayf("A Cornish pasty, crimped down the side, still warm. Beef, potato, swede, onion.",QI(6));}
+    else muSayf("The next tray is in the oven.",QI(3));break;
+  case MI_FERRET:for(int k=0;k<3;k++)sndNoise(k*QL(22,100),QL(1,10),FT_BP,QI(700),QI(6),QL(12,100),0,0);
+    muSayf("A Daimler Ferret scout car. Richard D James bought one, and the papers called it his tank. Nobody answers.",QI(7));break;
+  case MI_FLAG:muSayf("St Piran's flag, the flag of Cornwall: a white cross on black, said to be white tin running out of the black ore.",QI(7));break;
+  }
+}
+static int muTarget(q32 best){
+  muTgt=-1;if(!muBuilt||pSit)return 0;
+  if(qabs(PL.x-MXP)>QI(26)||qabs(PL.z-MZC)>QI(22))return 0;
+  const int in=muInside(PL.x,PL.z);if(in&&PL.y<muT-QL(3,10))return 0;
+  const q32 fx=qsin(PL.yaw),fz=qcos(PL.yaw);q32 bs=best;int bk=-1;
+  for(int i=0;i<MI_N;i++){if(MIT[i].in!=in)continue;const q32 dx=MIT[i].x-PL.x,dz=MIT[i].z-PL.z,d=hyp2(dx,dz),e=d-MIT[i].r;if(e>QL(4,10))continue;
+    const q32 al=d>QL(1,100)?QD((QM(dx,fx)+QM(dz,fz)),d):QI(1);if(al<QL(1,10)&&e>-QL(6,10))continue;const q32 sc=e-QL(5,10)+(QI(1)-al);if(sc<bs){bs=sc;bk=i;}}
+  if(bk<0)return 0;
+  muTgt=bk;const char*p=MIT[bk].p;
+  if(bk==MI_LINE)p=muCoils?"*F* take the loading coils off":"*F* fit the loading coils";
+  else if(bk==MI_PIANO)p=muPiano?"*F* stop the piano":"*F* let the piano play itself";
+  else if(bk==MI_SCREEN)p=muSpec?"listen...":"*F* play the hidden picture";
+  else if(bk==MI_PASTY)p=muPastyCd>0?"the next tray is in the oven":"*F* eat a Cornish pasty";
+  else if(bk==MI_TEA&&muTeaCd>0)p="*F* look at the tea set";
+  else if(bk==MI_KEY&&muKeyT>=0)p="dit dah...";
+  snprintf(pPrompt,sizeof pPrompt,"%s",p);
+  return 1;
+}
+static void muUpdate(q32 dt){
+  muTgt=-1;if(!muBuilt)return;
+  muNow+=dt;muFlagT+=dt;
+  muSayT=maxd(0,muSayT-dt);muTeaCd=maxd(0,muTeaCd-dt);muPastyCd=maxd(0,muPastyCd-dt);muHug[0]=maxd(0,muHug[0]-dt);muHug[1]=maxd(0,muHug[1]-dt);
+  if(muKeyT>=0){muKeyT+=dt;if(muKeyT>muKeyEnd+QL(5,10))muKeyT=-1;}
+  muBikeA+=QM(muBikeW,dt);muBikeW=maxd(0,muBikeW-QM(dt,QI(2)));muWheel+=QM(muWheelW,dt);muWheelW=maxd(0,muWheelW-dt*2);
+  if(muRadio>=0){muRadio+=dt;if(muRadio>QI(6))muRadio=-1;}
+  const int was=muIn;muIn=muInside(PL.x,PL.z)&&PL.y>muT-QL(5,10);
+  if(muIn&&!was&&!muVisited){muVisited=1;score+=QI(50);toast("THE HEAVISIDE AND JAMES MUSEUM \xc2\xb7 +50",0xffffd27a,QL(26,10));toast("Oliver Heaviside to the west \xc2\xb7 Richard D James through the vault \xc2\xb7 F to use things",0xffe8e4d2,QL(36,10));}
+  /* the model line: a pulse every 2.5 s, heard where it lands */
+  const q32 dm=hyp2(PL.x-QI(94),PL.z-QI(111));
+  muPulse+=dt;if(muPulse>QL(25,10)){muPulse=0;muPulseN++;}
+  {static int last=-1;if(muPulse>QL(16,10)&&last!=muPulseN&&dm<QI(12)){last=muPulseN;const q32 g=clampd(QI(1)-dm/12,0,QI(1));
+    if(muCoils)sndTone(0,QL(4,100),OSC_SINE,QI(1400),QI(1400),QM(QL(6,100),g),panOf(QL(968,10),QI(112)),0);else sndNoise(0,QL(45,100),FT_LP,QI(500),QI(1),QM(QL(6,100),g),panOf(QL(968,10),QI(112)),0);}}
+  /* the piano and the picture are heard through the whole east hall, faintly outside */
+  const q32 dp=hyp2(PL.x-QL(1035,10),PL.z-QI(110)),dsc=hyp2(PL.x-QL(1098,10),PL.z-MZC);
+  q32 gp=clampd(QI(1)-(dp-QI(4))/30,0,QI(1)),gs=clampd(QI(1)-(dsc-QI(4))/26,0,QI(1));if(!muIn){gp=QM(gp,QL(4,10));gs=QM(gs,QL(4,10));}
+  muPianoUpdate(gp,panOf(QL(1035,10),QI(110)));muSpecUpdate(gs,panOf(QL(1098,10),MZC));
+  if(auLive()){pthread_mutex_lock(&AU.mu);muNow=QD(QI((int)(AU.t%(int64_t)(SR*600))),QI(SR));pthread_mutex_unlock(&AU.mu);}
+}
+/* ---- drawing the moving parts ---- */
+static void muBear(int b){
+  const q32 x=MIT[MI_BEAR1+b].x,z=MIT[MI_BEAR1+b].z+QL(3,10),F=muT,beat=QD(MU_BPM,QI(60));
+  const q32 ph=muPiano?QM(muFlagT,QM(beat,TAU))/2+b*M_PI:QM(muFlagT,QL(8,10))+b;const q32 sway=QM(qsin(ph),muPiano?QL(12,100):QL(3,100)),bob=muPiano?QM(qabs(qsin(ph)),QL(12,100)):0,hug=muHug[b];
+  const q32 sq=QI(1)-QM(QL(1,10),qsin(QM(clampd(hug,0,QL(12,10)),QL(26,10))));
+  const M34 B=mC(4,mT(x,F+bob,z),mRY(M_PI+(b?-QL(25,100):QL(25,100))),mRZ(sway),mS(sq,QI(1),QI(1)));
+  static const q32 FUR[2][3]={{QL(72,100),QL(5,10),QL(3,10)},{QL(86,100),QL(78,100),QL(64,100)}},MUZ[3]={QL(92,100),QL(84,100),QL(7,10)},EYE[3]={QL(6,100),QL(5,100),QL(5,100)},BOW[2][3]={{QL(85,100),QL(15,100),QL(2,10)},{QL(2,10),QL(4,10),QL(8,10)}};
+  const q32*fu=FUR[b];
+  #define SPH(px,py,pz,rx,ry,rz,c) drawMeshO(&M_ICO,mMul(B,mC(2,mT(px,py,pz),mS(rx,ry,rz))),DO(.tint=(c)))
+  SPH(0,QL(105,100),0,QL(55,100),QL(65,100),QL(48,100),fu);                 /* body */
+  SPH(0,QL(1,1),QL(3,10),QL(34,100),QL(4,10),QL(15,100),MUZ);                  /* tummy */
+  SPH(0,QL(196,100),0,QL(42,100),QL(4,10),QL(38,100),fu);                     /* head */
+  for(int s=-1;s<=1;s+=2){SPH(s*QL(32,100),QL(232,100),0,QL(14,100),QL(14,100),QL(8,100),fu);SPH(s*QL(32,100),QL(232,100),QL(3,100),QL(8,100),QL(8,100),QL(6,100),MUZ);
+    SPH(s*QL(13,100),QL(204,100),QL(33,100),QL(45,1000),QL(5,100),QL(3,100),EYE);
+    const q32 arm=muPiano?QM(qsin(ph*2+s),QL(4,10)):QM(qsin(QM(muFlagT,QL(7,10))+s),QL(1,10));const q32 up=hug>0?QL(4,10):0;
+    SPH(s*QL(6,10),QL(13,10)+QM(arm,QL(3,10))+up,QL(12,100)+up/2,QL(17,100),QL(42,100),QL(17,100),fu);
+    SPH(s*QL(3,10),QL(4,10),QL(1,10),QL(22,100),QL(4,10),QL(24,100),fu);SPH(s*QL(3,10),QL(12,100),QL(22,100),QL(18,100),QL(12,100),QL(2,10),MUZ);}
+  SPH(0,QL(188,100),QL(34,100),QL(16,100),QL(12,100),QL(12,100),MUZ);SPH(0,QL(194,100),QL(46,100),QL(6,100),QL(45,1000),QL(4,100),EYE);
+  SPH(0,QL(158,100),QL(28,100),QL(16,100),QL(8,100),QL(6,100),BOW[b]);
+  #undef SPH
+}
+static void muDraw(void){
+  if(!muBuilt)return;const q32 dc=hyp2(MXP-CX,MZC-CZ);if(dc>QI(75))return;lushFur(0);
+  const q32 F=muT;static const q32 BR[3]={QL(9,10),QL(72,100),QL(32,100)},STL[3]={QL(55,100),QL(58,100),QL(62,100)},LAMP[3]={QI(1),QL(88,100),QL(6,10)},
+    BLK[3]={QL(1,10),QL(1,10),QL(11,100)},WH[3]={QL(95,100),QL(94,100),QL(9,10)},CU[3]={QL(85,100),QL(48,100),QL(28,100)};
+  setWire(QI(255),QI(210),QI(120));
+  /* lamps hanging from the tie beams */
+  static const q32 LX6[6]={QL(885,10),QL(918,10),QL(952,10),QL(1008,10),QL(1042,10),QL(1076,10)};
+  for(int k=0;k<6;k++){const q32 x=LX6[k],z=MZC;kCylP(x,F+QL(5,10)+QI(4),z,x,F+MU_WH-QL(35,100),z,QL(1,100),0,BLK,0);
+    glowBox(x,F+QL(445,100),z,QL(3,10),QL(22,100),QL(3,10),I3,LAMP);}
+  if(dc<QI(40)){
+  /* the Morse key and the sounder's armature */
+  {int down=0;if(muKeyT>=0)for(int i=0;i+1<muKeyN;i+=2)if(muKeyT>=muKeyOn[i]&&muKeyT<muKeyOn[i+1])down=1;
+   const M34 L=mC(2,mT(QL(884,10),F+QL(87,100),QL(1117,10)),mRX(down?QL(8,100):0));part3(L,0,0,-QL(3,100),QL(3,100),QL(2,100),QL(14,100),TX_FLAT,BR);
+   drawMeshO(&M_ICO,mMul(L,mC(2,mT(0,QL(3,100),-QL(1,10)),mS(QL(25,1000),QL(15,1000),QL(25,1000)))),DO(.tint=BLK));
+   kBoxD(QL(8910,100),F+QL(102,100)-(down?QL(15,1000):0),QL(11164,100),QL(8950,100),F+QL(104,100)-(down?QL(15,1000):0),QL(11176,100),BR);
+   /* the galvanometer needle */
+   const q32 a=down?QL(6,10):QM(qsin(QM(muNow,QL(9,10))),QL(5,100));kCylP(QL(8975,100),F+QL(96,100),QL(11217,100),QL(8975,100)+QM(qsin(a),QL(11,100)),F+QL(96,100)+QM(qcos(a),QL(11,100)),QL(11217,100),QL(5,1000),0,BLK,1);}
+  /* the line: a travelling pulse, smeared unless the coils are on */
+  {const q32 x0=QL(914,10),x1=QL(968,10),t=clampd(QD(muPulse,QL(16,10)),0,QI(1)),pc=lerp(x0,x1,t),sig=muCoils?QL(1,10):QL(1,10)+QM(t,QL(14,10)),amp=muCoils?QI(1):QD(QL(1,10),sig);
+   if(muPulse<QL(19,10))for(int k=0;k<40;k++){const q32 x=lerp(x0,x1,QD(QI(k),QI(39))),d=QD(x-pc,sig),e=QM(amp,qexp(-QM(d,d)/2));if(e<QL(4,100))continue;
+     const q32 c[3]={QM(QL(4,10),e)+QL(1,10),QM(QL(9,10),e)+QL(1,10),QM(QI(1),e)};glowBox(x,F+QL(136,100),QL(1119,10),QL(14,100),QM(QL(5,100),qmin(QI(1),e*2))+QL(1,100),QL(5,100),I3,c);}
+   if(muCoils)for(int k=0;k<6;k++){const q32 x=QL(9185,100)+QM(QI(k),QL(9,10));kCylP(x-QL(12,100),F+QL(136,100),QL(1119,10),x+QL(12,100),F+QL(136,100),QL(1119,10),QL(45,1000),0,CU,0);}}
+  /* the globe, the layer above it, and a radio signal skipping between them */
+  {const q32 gx=QI(92),gy=F+QL(175,100),gz=QI(108),rg=QL(55,100),rl=QL(78,100),spin=QM(muNow,QL(2,10));static const q32 SEA[3]={QL(2,10),QL(42,100),QL(8,10)},LND[3]={QL(3,10),QL(62,100),QL(28,100)},LAY[3]={QL(55,100),QL(4,10),QI(1)};
+   lushFur(LC_VIVID);drawMeshO(&M_MUSPH,mC(2,mT(gx,gy,gz),mS(rg,rg,rg)),DO(.tint=SEA));
+   for(int k=0;k<7;k++){const q32 a=spin+k*QL(9,10),la=QM(qsin(k*QL(23,10)),QL(7,10));drawMeshO(&M_ICO,mC(3,mT(gx,gy,gz),mRY(a),mC(2,mT(0,QM(qsin(la),rg),QM(qcos(la),rg)-QL(5,100)),mS(QL(18,100),QL(12,100),QL(1,10)))),DO(.tint=LND));}lushFur(0);
+   for(int k=0;k<36;k++){const q32 a=k*TAU/36+spin/3;glowBox(gx+QM(qsin(a),rl),gy+QM(qsin(QM(a,QI(3))),QL(4,100)),gz+QM(qcos(a),rl),QL(3,100),QL(3,100),QL(3,100),I3,LAY);}
+   kBoxD(gx-QL(4,100),F+QL(11,10),gz-QL(4,100),gx+QL(4,100),gy-rg+QL(5,100),gz+QL(4,100),BR);
+   if(muRadio>=0){const q32 s=QM(muRadio,QL(9,10));for(int tr=0;tr<6;tr++){const q32 u=s-tr*QL(4,100);if(u<0)continue;const q32 hop=QL(45,100),ph2=QD(qmod(u,hop),hop)*2,h=ph2<QI(1)?ph2:QI(2)-ph2,r=lerp(rg+QL(2,100),rl-QL(2,100),h),a=u-QI(1);
+       const q32 c[3]={QI(1),QM(QL(8,10),QI(1)-tr*QL(15,100)),QL(3,10)};glowBox(gx+QM(qsin(a),r),gy+QM(qcos(QM(a,QL(3,10))),QL(1,10)),gz+QM(qcos(a),r),QL(5,100),QL(5,100),QL(5,100),I3,c);}}}
+  /* the Faraday Medal, turning */
+  {const q32 a=QM(muNow,QL(6,10));kCylP(QL(876,10)-QM(qsin(a),QL(1,100)),F+QL(14,10),QI(102)-QM(qcos(a),QL(1,100)),QL(876,10)+QM(qsin(a),QL(1,100)),F+QL(14,10),QI(102)+QM(qcos(a),QL(1,100)),QL(16,100),0,BR,0);
+   kBoxD(QL(8745,100),F+QI(1),QL(10195,100),QL(8775,100),F+QL(124,100),QL(10205,100),BR);}
+  /* the bicycle by the partition: two wheels, a diamond frame, a saddle */
+  {const q32 bx=QL(972,10),by=F,z0=QL(1012,10),z1=QL(1030,10),wr=QL(35,100);static const q32 FRM[3]={QL(2,10),QL(22,100),QL(25,100)};
+   for(int w=0;w<2;w++){const q32 wz=w?z1:z0;for(int k=0;k<12;k++){const q32 a=k*TAU/12+muBikeA,a2=(k+1)*TAU/12+muBikeA;kCylP(bx,by+wr+QM(qcos(a),wr),wz+QM(qsin(a),wr),bx,by+wr+QM(qcos(a2),wr),wz+QM(qsin(a2),wr),QL(2,100),0,BLK,0);
+       if(k%3==0)kCylP(bx,by+wr,wz,bx,by+wr+QM(qcos(a),wr),wz+QM(qsin(a),wr),QL(5,1000),0,STL,0);}}
+   const q32 bb[3]={bx,by+wr,QL(1022,10)},st[3]={bx,by+QL(85,100),QL(1018,10)},hd[3]={bx,by+QL(9,10),QL(1027,10)};
+   kCylP(bx,by+wr,z0,st[0],st[1],st[2],QL(15,1000),0,FRM,0);kCylP(bb[0],bb[1],bb[2],st[0],st[1],st[2],QL(15,1000),0,FRM,0);kCylP(bb[0],bb[1],bb[2],hd[0],hd[1]-QL(1,10),hd[2],QL(15,1000),0,FRM,0);
+   kCylP(st[0],st[1],st[2],hd[0],hd[1],hd[2],QL(15,1000),0,FRM,0);kCylP(hd[0],hd[1]+QL(1,10),hd[2],bx,by+wr,z1,QL(15,1000),0,FRM,0);kCylP(bx,by+wr,z0,bb[0],bb[1],bb[2],QL(15,1000),0,FRM,0);
+   kBoxD(bx-QL(5,100),st[1],st[2]-QL(12,100),bx+QL(5,100),st[1]+QL(5,100),st[2]+QL(8,100),BLK);kBoxD(bx-QL(25,100),hd[1]+QL(1,10),hd[2]-QL(2,100),bx+QL(25,100),hd[1]+QL(13,100),hd[2]+QL(2,100),STL);}
+  /* the vault door's handwheel */
+  {const q32 cx=QI(100),cy=F+QL(132,100),cz=QL(10825,100),r=QL(45,100);
+   for(int k=0;k<4;k++){const q32 a=muWheel+k*M_PI/2;kCylP(cx,cy,cz,cx+QM(qsin(a),r),cy+QM(qcos(a),r),cz,QL(25,1000),0,STL,0);}
+   for(int k=0;k<16;k++){const q32 a=muWheel+k*TAU/16,a2=a+TAU/16;kCylP(cx+QM(qsin(a),r),cy+QM(qcos(a),r),cz,cx+QM(qsin(a2),r),cy+QM(qcos(a2),r),cz,QL(3,100),0,STL,0);}
+   kCylP(cx,cy,cz-QL(1,10),cx,cy,cz+QL(25,100),QL(7,100),0,STL,0);}
+  /* the piano's keys, going down by themselves */
+  {pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);const q32 x0=QL(1028,10),z0=QL(10866,100),z1=QL(10888,100),kw=QD(QL(14,10),QI(36));
+   static const int WH7[7]={0,2,4,5,7,9,11};
+   for(int w=0;w<36;w++){const int midi=36+(w/7)*12+WH7[w%7],k=midi-36;const int dn=muPiano&&muPKey[k]>0&&now>=muPKey[k]&&now<muPKey[k]+(int64_t)(SR/7);const q32 x=x0+QM(QI(w),kw);
+     kBoxD(x+QL(3,1000),F+QL(72,100)-(dn?QL(12,1000):0),z0,x+kw-QL(3,1000),F+QL(745,1000)-(dn?QL(12,1000):0),z1,WH);
+     const int bl=w%7;if(bl!=2&&bl!=6&&w<35){const int bk=midi+1-36;const int bd=muPiano&&muPKey[bk]>0&&now>=muPKey[bk]&&now<muPKey[bk]+(int64_t)(SR/7);
+       kBoxD(x+kw-QL(9,1000),F+QL(745,1000)-(bd?QL(12,1000):0),z0+QL(9,100),x+kw+QL(9,1000),F+QL(77,100)-(bd?QL(12,1000):0),z1,BLK);}}}
+  /* two giant teddy bears */
+  setWire(QI(255),QI(180),QI(150));muBear(0);muBear(1);
+  /* the spectrogram screen: what has played so far, faint noise everywhere else */
+  {const q32 x=MX1-MU_WT-QL(18,100),cw=QD(QI(8),QI(MU_SC)),rh=QD(QL(26,10),QI(MU_SR));const int upto=muSpec?QT(qfloor(muSCol)):-1;
+   for(int c=0;c<MU_SC;c++)for(int r=0;r<MU_SR;r++){const int lit=c<=upto&&muImg[r][c];q32 e;
+     if(lit)e=QL(75,100)+QM(QL(25,100),qsin(QM(muNow,QI(3))+c));else{e=QM(hash2(c,r,(int)QT(qfloor(QM(muNow,QI(8))))),QL(16,100));if(c==upto)e+=QL(35,100);if(e<QL(12,100))continue;}
+     const q32 col[3]={qmin(QI(1),QM(e,QL(13,10))),QM(QM(QM(e,e),e),QI(1)),QM(QM(QI(1)-e,QL(9,10)),e)+QM(QL(15,100),e)};
+     glowBox(x,F+QL(36,10)-QM(QI(r)+QL(5,10),rh),QL(1105,10)-QM(QI(c)+QL(5,10),cw),QL(2,100),QM(rh,QL(9,10)),QM(cw,QL(9,10)),I3,col);}}
+  }
+  /* St Piran's flag, flying */
+  {static const q32 PB[3]={QL(6,100),QL(6,100),QL(7,100)},PW[3]={QL(96,100),QL(96,100),QL(94,100)};const q32 px=QL(1116,10),pz=QL(984,10),g=terrainH(px,pz)+QL(74,10);
+   for(int k=0;k<8;k++){const q32 u0=QD(QI(k),QI(8)),u1=QD(QI(k+1),QI(8)),w0=QM(qsin(QM(muFlagT,QI(5))-k*QL(6,10)),QM(u0,QL(16,100))),um=(u0+u1)/2;
+     const q32 x=px+QM(um,QL(18,10)),z=pz+w0;const int cross=(k==3||k==4);
+     kBoxD(x-QL(12,100),g-QL(12,10),z-QL(1,100),x+QL(12,100),g,z+QL(1,100),cross?PW:PB);
+     if(!cross){kBoxD(x-QL(12,100),g-QL(68,100),z-QL(12,1000),x+QL(12,100),g-QL(52,100),z+QL(12,1000),PW);}}}
+}
+
 static void togglePeace(void){
   if(gstate!=GS_PLAY||!PL.alive)return;
   if(inCh){toast("THE SLIPGATE IS THE WAY HOME",0xffc8a0ff,QI(2));return;}
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();pMeadows();}beachBuild();mcBuild();sgSetup();tgSetup();
+    if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();pMeadows();}beachBuild();mcBuild();sgSetup();tgSetup();
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=QL(5,10);pSit=0;
-    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));toast("F1 STREET CIRCUIT ON THE SOUTH COAST \xc2\xb7 SOFT TYRES \xc2\xb7 THE MONACO GRAND PRIX",0xffff3b30,QI(4));
+    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));toast("F1 STREET CIRCUIT ON THE SOUTH COAST \xc2\xb7 SOFT TYRES \xc2\xb7 THE MONACO GRAND PRIX",0xffff3b30,QI(4));toast("A MUSEUM OF OLIVER HEAVISIDE AND RICHARD D JAMES STANDS IN THE MIDDLE OF THE STEPPE",0xffffd27a,QI(4));
     if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,QI(4));}
     if(tgPlot>=0){char b[96];snprintf(b,sizeof b,"A GREEN SLIPGATE BEHIND %s: THE TALLWOOD",plots[tgPlot].n);toast(b,0xffa8f0b0,QI(4));}
     sndTone(0,QL(5,10),OSC_SINE,QI(523),QI(523),QL(6,100),0,1);sndTone(QL(25,100),QL(5,10),OSC_SINE,QI(659),QI(659),QL(6,100),0,1);sndTone(QL(5,10),QL(9,10),OSC_SINE,QI(784),QI(784),QL(6,100),0,1);
@@ -8632,9 +9182,29 @@ static void mcHUD(q32 c0,q32 y0,q32 cw,q32 span){
     for(int r=0;r<MCNC;r++){const F1*c=&mcc[ord[r]];if(c->fin)fmtRace(t2,sizeof t2,c->finT);else snprintf(t2,sizeof t2,"RUNNING");
       snprintf(b,sizeof b,"%s  %s",ORD[r],MCDN[ord[r]]);txt(b,bx+20*s,by+(52+r*22)*s,ord[r]?HEX(0xf2efe4):HEX(0xffd400),14*s,AL_LEFT);txt(t2,bx+bw-20*s,by+(52+r*22)*s,HEX(0xcfc8a8),14*s,AL_RIGHT);}}
 }
+/* the museum on the compass, which hall you are in, and what the exhibit says */
+static void muHUD(q32 c0,q32 y0,q32 cw,q32 span){
+  if(!muBuilt||bRace)return;
+  const q32 s=UI,w=QI(CW),h=QI(CH);char b[128];
+  if(!muIn){const q32 an=wrapA(qatan2(MXP-PL.x,MZC-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,6*s,M_PI,HEX(0xffd27a));
+    const q32 d=hyp2(MXP-PL.x,MZC-PL.z);if(d<QI(90)){snprintf(b,sizeof b,"MUSEUM %dm",(int)QT(jsround(d)));txt(b,x,y0-28*s,HEX(0xffd27a),11*s,AL_CENTER);}}
+  else{txt("THE HEAVISIDE AND JAMES MUSEUM",16*s,90*s,HEX(0xffd27a),14*s,AL_LEFT);txt(PL.x<MXP?"Oliver Heaviside's hall":"Richard D James's hall",16*s,108*s,HEX(0xe8e4d2),12*s,AL_LEFT);}
+  if(muKeyT>=0&&muMorse[0]){txt(muMorse,w/2,QM(h,QL(5,10)),HEX(0xffd27a),20*s,AL_CENTER);}
+  if(muSayT>0){
+    /* wrap at about 64 characters a line */
+    char ln[6][80];int n=0;const char*p=muSay;
+    while(*p&&n<6){while(*p==' ')p++;int l=(int)strlen(p),cut=l;if(l>64){cut=64;while(cut>0&&p[cut]!=' ')cut--;if(cut==0)cut=64;}
+      snprintf(ln[n],sizeof ln[n],"%.*s",cut,p);n++;p+=cut;}
+    const q32 fs=14*s,lh=18*s;q32 tw=0;for(int i=0;i<n;i++)tw=qmax(tw,textW(ln[i],fs,0));tw+=24*s;
+    const q32 ph=n*lh+14*s,Y=QM(h,QL(83,100))-ph;gAlpha=mind(QI(1),QD(muSayT,QL(5,10)));
+    fillRect(w/2-tw/2,Y,tw,ph,RGBA(26,20,12,QL(82,100)));strokeRect(w/2-tw/2,Y,tw,ph,QI(1),RGBA(255,210,122,QL(6,10)));
+    for(int i=0;i<n;i++)txt(ln[i],w/2,Y+8*s+(i+1)*lh-4*s,HEX(0xf2efe4),fs,AL_CENTER);
+    gAlpha=QI(1);}
+}
 static void drawPeaceHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
   beachHUD(c0,y0,cw,span);mcHUD(c0,y0,cw,span);
+  muHUD(c0,y0,cw,span);
   /* nearest dacha you haven't visited (or the nearest one once you've seen them all) */
   if(!bRace&&!mcIn){int bi=-1;q32 bd=QHUGE;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const q32 d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>QI(9)){bd=d;bi=i;}}
     if(bi>=0){const Plot*p=&plots[bi];const q32 an=wrapA(qatan2(p->x-PL.x,p->z-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
