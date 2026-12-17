@@ -437,14 +437,121 @@ static q32 WR=QI(60),WG=QI(240),WB=QI(90),FR=QI(196),FG=QI(204),FB=QI(207);stati
 static const q32 LUSHC[TX_COUNT][3]={{QI(92),QI(172),QI(60)},{QI(232),QI(192),QI(84)},{QI(104),QI(152),QI(50)},{QI(140),QI(96),QI(60)},{QI(198),QI(172),QI(126)},{QI(78),QI(66),QI(58)},{QI(156),QI(114),QI(70)},{QI(166),QI(122),QI(76)},{QI(216),QI(192),QI(134)},{QI(124),QI(86),QI(58)},
   {QI(64),QI(152),QI(62)},{QI(104),QI(124),QI(66)},{QI(128),QI(84),QI(60)},{QI(240),QI(232),QI(214)},{QI(204),QI(92),QI(62)},{QI(196),QI(192),QI(182)},{QI(76),QI(80),QI(90)},{QI(104),QI(128),QI(66)},{QI(146),QI(108),QI(72)},{QI(236),QI(204),QI(112)},
   {QI(255),QI(255),QI(255)},{QI(66),QI(126),QI(50)},{QI(108),QI(126),QI(74)},{QI(232),QI(184),QI(150)},{QI(204),QI(100),QI(72)}};
+/* ---------------- LUSH surface detail: painterly 128x128 maps, mipmapped down to 1x1 ----------------
+ * Each texel is a per-channel multiplier on the flat LUSH colour (128 = 1.0) and the top byte is a
+ * stable strand / leaf id that the splat pass uses, so fur and leaves keep their place as things move.
+ * Every map is normalised to a mean of exactly 1.0, so far away (deep mips) LUSH keeps its old colours. */
+enum{LD_GRASS,LD_WHEAT,LD_SOIL,LD_SAND,LD_LEAF,LD_BARK,LD_FUR,LD_WOOL,LD_WOOD,LD_PLASTER,LD_ROOF,LD_BRICK,LD_STONE,LD_HAY,LD_COUNT};
+/* surface classes: what the splat pass does with a pixel */
+enum{LC_NONE,LC_GROUND,LC_GRASS,LC_PLANT,LC_VIVID,LC_FRUIT,LC_BARK,LC_FUR,LC_WOOL};
+#define LDS 128
+#define LDL 8
+static uint32_t*LDM[LD_COUNT][LDL];static int ldReady=0;
+static const signed char TXLD[TX_COUNT]={LD_GRASS,LD_WHEAT,LD_LEAF,LD_SOIL,LD_SOIL,LD_SOIL,LD_WOOD,LD_WOOD,LD_SAND,LD_BARK,LD_LEAF,-1,LD_SOIL,LD_PLASTER,LD_ROOF,LD_STONE,-1,LD_WOOD,LD_SOIL,LD_HAY,-1,LD_LEAF,-1,-1,LD_BRICK};
+/* rough log2 / 2^x (piecewise linear between powers of two, within 6%): plenty for picking mip levels, and no divides */
+static inline q32 qlog2F(q32 v){if(v<=0)return -QI(64);const int hb=63-__builtin_clzll((uint64_t)v);const q32 m=hb>=32?v>>(hb-32):v<<(32-hb);return QI(hb-32)+(m-QI(1));}
+static inline q32 qpow2F(q32 L){const int ip=(int)(L>>32);const q32 m=QI(1)+(L-QI(ip));return ip>=30?QSAT:ip>=0?m<<ip:ip>-32?m>>(-ip):0;}
+static q32 ldz(int x,int y,int sc,int s){return vnoise(QI(x)/sc,QI(y)/sc,s,LDS/sc);}
+static int ldw(int v,int n){return ((v%n)+n)%n;}
+/* nearest jittered point of a periodic cell grid: returns F1 distance in texels, the cell's hash and the offset to its point */
+static q32 ldCell(int x,int y,int cs,int s,q32*hq,q32*ox,q32*oy){
+  const int n=LDS/cs,cx=x/cs,cy=y/cs;q32 best=QI(999);
+  for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){const int gx=cx+dx,gy=cy+dy,wx=ldw(gx,n),wy=ldw(gy,n);
+    const q32 px=QI(gx*cs)+QM(QI(cs),QL(15,100)+QM(QL(7,10),hash2(wx,wy,s))),py=QI(gy*cs)+QM(QI(cs),QL(15,100)+QM(QL(7,10),hash2(wx,wy,s+1)));
+    const q32 ddx=QI(x)+QL(5,10)-px,ddy=QI(y)+QL(5,10)-py,d=hyp2(ddx,ddy);if(d<best){best=d;*hq=hash2(wx,wy,s+2);*ox=ddx;*oy=ddy;}}
+  return best;
+}
+static void ldTexel(int id,int x,int y,q32*o,int*hv){
+  q32 m=QI(1),t0=QI(1),t1=QI(1),t2=QI(1),h,ox,oy;*hv=0;
+  switch(id){
+  case LD_GRASS:{ /* seen from above: soft clumps, dashes of lit blades, dark gaps between them */
+    m=QL(86,100)+QM(QL(22,100),ldz(x,y,32,401))+QM(QL(1,10),ldz(x,y,8,402));
+    const int o=QT(hash2(x,0,403)*4);h=hash2(x,((y+o)>>2)&31,404);
+    if(h>QL(78,100)){m=QM(m,QL(111,100));t0=QL(105,100);t1=QL(106,100);t2=QL(84,100);}else if(h<QL(14,100)){m=QM(m,QL(84,100));t0=QL(9,10);t1=QL(97,100);t2=QL(106,100);}
+    *hv=QT(hash2(x,(y+o)>>2,405)*255);break;}
+  case LD_WHEAT:{m=QL(9,10)+QM(QL(2,10),ldz(x,y,16,411))+QM(QL(18,100),hash2(x>>1,0,412)-QL(5,10));if((x&7)==0)m=QM(m,QL(8,10));h=hash2(x>>1,y>>2,413);if(h>QL(9,10)){m=QM(m,QL(118,100));t2=QL(8,10);}*hv=QT(h*255);break;}
+  case LD_SOIL:{const q32 d=ldCell(x,y,8,421,&h,&ox,&oy);m=QL(8,10)+QM(QL(3,10),clampd(QI(1)-QD(d,QI(5)),0,QI(1)))-QM(QL(4,100),ox+oy)/4+QM(QL(12,100),ldz(x,y,32,424));if(d>QI(5))m=QM(m,QL(85,100));*hv=QT(h*255);break;}
+  case LD_SAND:{m=QL(94,100)+QM(QL(12,100),hash2(x,y,431)-QL(5,10))+QM(QL(7,100),qsin(QM(QI(x)+QM(QI(6),ldz(x,y,32,432)),TAU/16)));break;}
+  case LD_LEAF:{ /* overlapping leaves, each lit from above with a lighter midrib, dark depth between them */
+    const int cs=16,n=LDS/cs,cx=x/cs,cy=y/cs;q32 bestP=-QI(1),sh=QL(52,100);int lid=0;
+    for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++)for(int k=0;k<2;k++){const int gx=cx+dx,gy=cy+dy,wx=ldw(gx,n),wy=ldw(gy,n),s=441+k*7;
+      const q32 px=QI(gx*cs)+QM(QI(cs),hash2(wx,wy,s)),py=QI(gy*cs)+QM(QI(cs),hash2(wx,wy,s+1)),a=QM(TAU,hash2(wx,wy,s+2)),r=QI(6)+QM(QI(4),hash2(wx,wy,s+3)),pr=hash2(wx,wy,s+4);
+      const q32 ddx=QI(x)+QL(5,10)-px,ddy=QI(y)+QL(5,10)-py,ca=qcos(a),sa=qsin(a),lx=QM(ddx,ca)+QM(ddy,sa),ly=QM(-ddx,sa)+QM(ddy,ca);
+      const q32 u=QD(lx,r),v=QD(ly,QM(r,QL(45,100))),d=QM(u,u)+QM(v,v);
+      if(d<QI(1)&&pr>bestP){bestP=pr;lid=(wx*31+wy*7+k*101)&255;
+        sh=QL(8,10)+QM(QL(36,100),QI(1)-d)-QM(QL(2,10),QD(ddy,r))/2+(qabs(ly)<QL(6,10)&&qabs(u)<QL(8,10)?QL(1,10):0)+QM(QL(16,100),hash2(lid,1,448)-QL(5,10));}}
+    m=QM(sh,QL(84,100)+QM(QL(32,100),ldz(x,y,64,449)));
+    if(bestP>=0){const q32 w=hash2(lid,2,447);t0=QL(96,100)+QM(QL(12,100),w);t1=QL(1,1)+QM(QL(5,100),w);t2=QL(1,1)-QM(QL(14,100),w);}else{t0=QL(9,10);t1=QL(96,100);t2=QL(108,100);}
+    *hv=lid;break;}
+  case LD_BARK:{const q32 w=QD(QI(x*7),QI(LDS))+QM(QL(9,10),ldz(x,y,32,451)-QL(5,10)),rg=qabs(qsin(QM(w,M_PI)));
+    m=QL(68,100)+QM(QL(42,100),qsqrt(rg))+QM(QL(1,10),ldz(x,y,8,452)-QL(5,10));if(rg<QL(25,100)){t0=QL(9,10);t1=QL(92,100);t2=QL(1,1);}break;}
+  case LD_FUR:{ /* strands hanging down v, in loose clumps, light tips */
+    const int seg=y>>4;const q32 f=QD(QI(y&15),QI(16)),sm=QM(QM(f,f),QI(3)-2*f);
+    q32 s=0;for(int k=-1;k<=1;k++){const int xx=ldw(x+k,LDS),wk=k?1:2;s+=wk*lerp(hash2(xx,seg&7,461),hash2(xx,(seg+1)&7,461),sm);}s/=4;
+    m=QM(QL(74,100)+QM(QL(48,100),s),QL(9,10)+QM(QL(2,10),ldz(x,y,32,462)));if(s>QL(68,100)){t0=QL(104,100);t1=QL(102,100);t2=QL(96,100);}
+    *hv=QT(hash2(x,seg&7,463)*255);break;}
+  case LD_WOOL:{const q32 d=ldCell(x,y,8,471,&h,&ox,&oy);const q32 b=clampd(QI(1)-QD(d,QL(55,10)),0,QI(1));
+    m=QL(74,100)+QM(QL(4,10),qsqrt(b))-QM(QL(5,100),oy)/2+QM(QL(1,10),ldz(x,y,32,472));*hv=QT(h*255);break;}
+  case LD_WOOD:{if((y&15)==0){m=QL(6,10);break;}const q32 g=qsin(QM(QI(y)+QM(QI(5),ldz(x,y,32,481)),TAU/5));m=QL(92,100)+QM(QL(7,100),g)+QM(QL(14,100),hash2(0,y>>4,482)-QL(5,10))+QM(QL(5,100),ldz(x,y,8,483)-QL(5,10));break;}
+  case LD_PLASTER:m=QL(93,100)+QM(QL(1,10),ldz(x,y,32,491))+QM(QL(4,100),ldz(x,y,8,492));break;
+  case LD_ROOF:{const int r=y>>3,lx=(x+((r&1)?8:0))&15,ly=y&7;if(ly==7||lx==0){m=QL(7,10);break;}m=QL(112,100)-QD(QI(ly),QI(30))+QM(QL(14,100),hash2((x+((r&1)?8:0))>>4,r,501)-QL(5,10));break;}
+  case LD_BRICK:{const int r=y>>3,lx=(x+((r&1)?8:0))&15;if((y&7)==0||lx==0){m=QL(118,100);t0=QL(92,100);t1=QL(1,1);t2=QL(112,100);break;}m=QL(94,100)+QM(QL(2,10),hash2((x+((r&1)?8:0))>>4,r,511)-QL(5,10))+QM(QL(6,100),ldz(x,y,8,512));break;}
+  case LD_STONE:{if((y&31)==0||((x+((y>>5)&1)*16)&31)==0){m=QL(8,10);break;}m=QL(94,100)+QM(QL(12,100),ldz(x,y,16,521))+QM(QL(6,100),hash2(x,y,522)-QL(5,10));break;}
+  case LD_HAY:{h=hash2((x+y)>>1,(x-y+256)>>3,531);m=QL(84,100)+QM(QL(3,10),h);*hv=QT(h*255);break;}
+  }
+  o[0]=QM(m,t0);o[1]=QM(m,t1);o[2]=QM(m,t2);
+}
+static void lushMaps(void){
+  if(ldReady)return;
+  ldReady=1;
+  static q32 acc[LDS*LDS*3];static int hvs[LDS*LDS];
+  for(int d=0;d<LD_COUNT;d++){
+    q32 sum[3]={0,0,0};
+    for(int y=0;y<LDS;y++)for(int x=0;x<LDS;x++){q32*o=acc+(y*LDS+x)*3;ldTexel(d,x,y,o,&hvs[y*LDS+x]);for(int k=0;k<3;k++)sum[k]+=o[k]/(LDS*LDS);}
+    for(int l=0;l<LDL;l++)LDM[d][l]=malloc(sizeof(uint32_t)*(size_t)((LDS>>l)*(LDS>>l)));
+    for(int i=0;i<LDS*LDS;i++){int c[3];for(int k=0;k<3;k++)c[k]=clampi(QT(QM(QD(acc[i*3+k],sum[k]),QI(128))+QL(5,10)),0,255);LDM[d][0][i]=(uint32_t)hvs[i]<<24|(uint32_t)c[0]<<16|(uint32_t)c[1]<<8|(uint32_t)c[2];}
+    for(int l=1;l<LDL;l++){const int s=LDS>>l;const uint32_t*a=LDM[d][l-1];
+      for(int y=0;y<s;y++)for(int x=0;x<s;x++){const uint32_t p0=a[(y*2)*s*2+x*2],p1=a[(y*2)*s*2+x*2+1],p2=a[(y*2+1)*s*2+x*2],p3=a[(y*2+1)*s*2+x*2+1];uint32_t o=p0&0xff000000u;
+        for(int sh=0;sh<24;sh+=8)o|=(((p0>>sh&255)+(p1>>sh&255)+(p2>>sh&255)+(p3>>sh&255)+2)>>2)<<sh;LDM[d][l][y*s+x]=o;}}
+  }
+}
+static int lCl=0,lDt=-1,lFc=0,lFd=-1,lTexCur=TX_FLAT;   /* class + detail map of the face being drawn; lFc/lFd forced by the caller */
+#define LCW 384   /* light cache: 0.5 m texels over the 192 m steppe */
+#define LCTS 16
+#define LCT (LCW/LCTS)
+static uint8_t*lcMap=NULL;static int lShade=256,lcOn=0;   /* lcOn: this frame's ground reads the cache */static void lcPrepare(void);static int lcAt(q32 x,q32 z);static void lcStale(q32 x,q32 z,q32 r);   /* lShade: light at the feet of what is being drawn (0..256) */
+static uint8_t*lCls=NULL,*lHv=NULL,*lLen=NULL;static int lFurL=10;   /* lLen: fur length per pixel in 4 mm steps */
+static uint32_t*lSrc=NULL;   /* per pixel: class, strand id; copy for the splat pass */
+static const uint32_t*const*LDP=NULL;static q32 lLodT[LDL-1];   /* the face's mip chain and per-level 1/z thresholds */
+static q32 lBR=0,lBG=0,lBB=0;   /* graded base colour before the fruit glint */
+/* what kind of surface a LUSH colour is: the caller may force it, textured materials map directly, flat colours go by hue */
+static void lushPick(q32 r,q32 g,q32 b){
+  if(lFc){lCl=lFc;lDt=lFd;return;}
+  if(lTexCur!=TX_FLAT){lDt=TXLD[lTexCur];lCl=lTexCur==TX_BARK?LC_BARK:(lTexCur==TX_LEAF||lTexCur==TX_FOREST||lTexCur==TX_GRASS||lTexCur==TX_SUN)?LC_PLANT:LC_NONE;return;}
+  const q32 mx=qmax(r,qmax(g,b)),mn=qmin(r,qmin(g,b));lDt=-1;lCl=LC_NONE;
+  if(g>r+r/10&&g>b+b/6&&mx-mn>QI(24)){lCl=LC_PLANT;lDt=LD_LEAF;return;}
+  if(mx>QI(110)&&mx-mn>QM(mx,QL(5,10)))lCl=LC_VIVID;
+}
+static void lushFur(int c){lFc=c;lFd=c==LC_FUR?LD_FUR:c==LC_WOOL?LD_WOOL:-1;if(!c)lFurL=10;}
+static void lushFurLen(int mm){lFurL=clampi(mm/4,1,255);}
+static void lushSat(q32 s){const q32 l=(MCR*3+MCG*6+MCB)/10;MCR=l+QM(MCR-l,s);MCG=l+QM(MCG-l,s);MCB=l+QM(MCB-l,s);}
 /* lush shading: sunlit faces warm, shadowed faces cool */
 static void setLush(q32 r,q32 g,q32 b,q32 L){
-  if(MODE==RTM){MCR=r>QI(255)?QI(255):r;MCG=g>QI(255)?QI(255):g;MCB=b>QI(255)?QI(255):b;MLK=L;MBL=0;MTWO=0;return;} /* the tracer does the lighting */
+  lushPick(r,g,b);
+  if(MODE==RTM){MCR=r>QI(255)?QI(255):r;MCG=g>QI(255)?QI(255):g;MCB=b>QI(255)?QI(255):b;MLK=L;MBL=0;MTWO=0; /* the tracer does the lighting */
+    if(lCl==LC_PLANT||lCl==LC_FRUIT)lushSat(QL(12,10));else if(lCl==LC_VIVID)lushSat(QL(11,10));
+    MCR=clampd(MCR,0,QI(255));MCG=clampd(MCG,0,QI(255));MCB=clampd(MCB,0,QI(255));lBR=MCR;lBG=MCG;lBB=MCB;return;}
+  if(lCl==LC_FUR||lCl==LC_WOOL)L+=QM(QL(84,100)-L,QL(35,100));   /* fur scatters light: softer facets */
   const q32 k=L<AMB?0:L>AMB+DIF?QI(1):QD((L-AMB),DIF);
   MCR=QM(QM(r,L),(QL(88,100)+QM(QL(18,100),k)));MCG=QM(QM(g,L),(QL(95,100)+QM(QL(7,100),k)));MCB=QM(QM(b,L),(QL(112,100)-QM(QL(2,10),k)));
-  if(MCR>QI(255))MCR=QI(255);
-  if(MCG>QI(255))MCG=QI(255);
-  if(MCB>QI(255))MCB=QI(255);
+  switch(lCl){ /* juicier plants: warm yellow-green in the sun, deep blue-green in the shade, petals and fruit a little glowing */
+    case LC_PLANT:lushSat(QL(116,100));MCR+=QM(QI(14),k)-QM(QI(6),QI(1)-k);MCG+=QM(QI(10),k);MCB+=QM(QI(8),QI(1)-k)-QM(QI(6),k);break;
+    case LC_GRASS:MCR+=QM(QI(8),k)-QM(QI(4),QI(1)-k);MCB+=QM(QI(6),QI(1)-k)-QM(QI(4),k);break;
+    case LC_VIVID:lushSat(QL(118,100));MCR=QM(MCR,QL(105,100))+QM(QI(8),k);MCG=QM(MCG,QL(105,100))+QM(QI(6),k);MCB=QM(MCB,QL(105,100));break;
+    case LC_FRUIT:lushSat(QL(13,10));MCR=QM(MCR,QL(106,100));MCG=QM(MCG,QL(104,100));break;
+    default:break;}
+  if(lShade<256){const q32 f=QI(lShade)/256,sh=QI(1)-f;MCR=QM(MCR,f-QM(sh,QL(16,100)));MCG=QM(MCG,f);MCB=QM(MCB,f+QM(sh,QL(17,100)));}
+  MCR=clampd(MCR,0,QI(255));MCG=clampd(MCG,0,QI(255));MCB=clampd(MCB,0,QI(255));lBR=MCR;lBG=MCG;lBB=MCB;
   MBL=0;MTWO=0;
 }
 /* blend: 0 opaque, 1 darken (shadows/rotor blur), 2 additive (glow), 3 alpha MA (lush water); j = per-face shade (lush only) */
@@ -452,7 +559,7 @@ static void setMatJ(int tex,q32 tr,q32 tg,q32 tb,q32 L,int blend,int two,q32 j){
   if(MODE==M_QUAKE)L=jsround(L*10)/10;
   MTR=tr;MTG=tg;MTB=tb;
   MT=TEXD[tex];MLR=QM(tr,L);MLG=QM(tg,L);MLB=QM(tb,L);
-  if(LUSHY){const q32*A=LUSHC[tex];setLush(QM(QM(A[0],tr),j),QM(QM(A[1],tg),j),QM(QM(A[2],tb),j),L);}
+  if(LUSHY){const q32*A=LUSHC[tex];lTexCur=tex;setLush(QM(QM(A[0],tr),j),QM(QM(A[1],tg),j),QM(QM(A[2],tb),j),L);lTexCur=TX_FLAT;}
   else{const q32*A=TEXA[tex];MCR=mind(QI(255),QM(A[0],MLR));MCG=mind(QI(255),QM(A[1],MLG));MCB=mind(QI(255),QM(A[2],MLB));}
   MBL=blend;MTWO=two;
 }
@@ -469,7 +576,8 @@ static void rasterTri(int a,int b,int c,int mask){
   const q32 f0=PV[a+5],fd1=PV[b+5]-f0,fd2=PV[c+5]-f0,dfx=QM((QM(fd1,e2y)-QM(fd2,e1y)),ia),dfy=QM((QM(fd2,e1x)-QM(fd1,e2x)),ia);
   const int mode=MODE,blend=MBL;
   q32 u0=0,dux=0,duy=0,v0=0,dvx=0,dvy=0;
-  if(mode==M_QUAKE&&blend==0){u0=PV[a+3];q32 ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=QM((QM(ud1,e2y)-QM(ud2,e1y)),ia);duy=QM((QM(ud2,e1x)-QM(ud1,e2x)),ia);
+  const uint32_t*const*ldp=(mode==M_LUSH||mode==RTM)&&blend==0?LDP:NULL;
+  if((mode==M_QUAKE||ldp)&&blend==0){u0=PV[a+3];q32 ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=QM((QM(ud1,e2y)-QM(ud2,e1y)),ia);duy=QM((QM(ud2,e1x)-QM(ud1,e2x)),ia);
     v0=PV[a+4];q32 vd1=PV[b+4]-v0,vd2=PV[c+4]-v0;dvx=QM((QM(vd1,e2y)-QM(vd2,e1y)),ia);dvy=QM((QM(vd2,e1x)-QM(vd1,e2x)),ia);}
   q32 tx=x0,ty=y0,mx=x1,my=y1,bx=x2,by=y2,t;
   if(my<ty){t=mx;mx=tx;tx=t;t=my;my=ty;ty=t;}
@@ -510,9 +618,24 @@ static void rasterTri(int a,int b,int c,int mask){
     if(mode==RTM&&blend==3){const uint32_t wc=PACK(cr,cg,cb);const uint8_t wa=QT((MA*255));const q32 nx=RNX,ny=RNY,nz=RNZ;
       for(;i<end;i++){if(iz>zbuf[i]&&iz>gWz[i]){gWz[i]=iz;gWc[i]=wc;gWa[i]=wa;gWn[i*3]=nx;gWn[i*3+1]=ny;gWn[i*3+2]=nz;}iz+=dzx;}continue;}
     q32 ff=f0+QM(ddx,dfx)+QM(ddy,dfy);
-    if(blend==3){const q32 ma=MA,mb=QI(1)-MA;for(;i<end;i++){if(iz>zbuf[i]){const q32 f=ff<0?0:ff>QI(1)?QI(1):ff;const uint32_t p=px[i];
+    if(blend==3){const q32 ma=MA,mb=QI(1)-MA;for(;i<end;i++){if(iz>zbuf[i]){if(mode==M_LUSH)lCls[i]=0;const q32 f=ff<0?0:ff>QI(1)?QI(1):ff;const uint32_t p=px[i];
       px[i]=PACK(QM((cr+QM((fr-cr),f)),ma)+((p>>16)&255)*mb,QM((cg+QM((fg-cg),f)),ma)+((p>>8)&255)*mb,QM((cb+QM((fb-cb),f)),ma)+(p&255)*mb);}iz+=dzx;ff+=dfx;}continue;}
-    if(mode==M_VIRTUA||mode==M_LUSH){
+    if(mode==M_LUSH){ /* flat colour times the surface detail map (mip picked per pixel from 1/z), plus the class for the splat pass */
+      const uint8_t cl=(uint8_t)lCl;uint8_t*const lc=lCls,*const lh=lHv;
+      if(ldp){const int ci0=QT(cr),ci1=QT(cg),ci2=QT(cb);const q32*lt=lLodT;const uint8_t*const lcm=(cl==LC_GROUND||cl==LC_GRASS)&&lcOn?lcMap:NULL;q32 uu=u0+QM(ddx,dux)+QM(ddy,duy),vv=v0+QM(ddx,dvx)+QM(ddy,dvy);
+        for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=iz;const q32 w=QD(QI(1),iz);const int tu=(int)(QM(uu,w)>>31),tv=(int)(QM(vv,w)>>31);int l=0;while(l<LDL-1&&iz<lt[l])l++;
+          const int sz=LDS>>l,mk=sz-1;const uint32_t m=ldp[l][((tv>>l)&mk)*sz+((tu>>l)&mk)];
+          int r=(ci0*(int)((m>>16)&255))>>7,g=(ci1*(int)((m>>8)&255))>>7,bb=(ci2*(int)(m&255))>>7;
+          if(lcm){ /* baked sun shadow and sky occlusion, bilinear, shadows a little cool */
+            const q32 cu=((QM(uu,w)-QI(8192))>>4)-QL(5,10),cv=((QM(vv,w)-QI(8192))>>4)-QL(5,10);const int ix=(int)(cu>>32),iy=(int)(cv>>32);
+            if(ix>=0&&iy>=0&&ix<LCW-1&&iy<LCW-1){const int fx=(int)((cu>>24)&255),fy=(int)((cv>>24)&255);const uint8_t*q=lcm+iy*LCW+ix;
+              const int L=((q[0]*(256-fx)+q[1]*fx)*(256-fy)+(q[LCW]*(256-fx)+q[LCW+1]*fx)*fy)>>16,sh=255-L,Lr=L-((sh*40)>>8),Lb=L+((sh*44)>>8);
+              r=(r*Lr)>>8;g=(g*L)>>8;bb=(bb*(Lb>255?255:Lb))>>8;}}
+          if(r>255)r=255;if(g>255)g=255;if(bb>255)bb=255;
+          const q32 f=ff<0?0:ff>QI(1)?QI(1):ff,R=QI(r),G=QI(g),B=QI(bb);px[i]=PACK(R+QM((fr-R),f),G+QM((fg-G),f),B+QM((fb-B),f));lc[i]=cl;lh[i]=(uint8_t)(m>>24);lLen[i]=(uint8_t)lFurL;}
+          iz+=dzx;ff+=dfx;uu+=dux;vv+=dvx;}
+      }else for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=iz;const q32 f=ff<0?0:ff>QI(1)?QI(1):ff;px[i]=PACK(cr+QM((fr-cr),f),cg+QM((fg-cg),f),cb+QM((fb-cb),f));lc[i]=cl|0x80;lh[i]=0;}iz+=dzx;ff+=dfx;}
+    }else if(mode==M_VIRTUA){
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=iz;const q32 f=ff<0?0:ff>QI(1)?QI(1):ff;px[i]=PACK(cr+QM((fr-cr),f),cg+QM((fg-cg),f),cb+QM((fb-cb),f));}iz+=dzx;ff+=dfx;}
     }else if(mode==M_VECTOR){
       q32 q1=QM(ddx,b1x)+QM(ddy,b1y),q2=QM(ddx,b2x)+QM(ddy,b2y);
@@ -520,7 +643,14 @@ static void rasterTri(int a,int b,int c,int mask){
     }else if(mode==RTM){ /* flat LUSH albedo, unlit (self-lit things keep their light) */
       const int self=RT_SELF|rtAllSelf;const q32 k=self?MLK:QI(1);q32 r=QM(cr,k),g=QM(cg,k),bb=QM(cb,k);if(r>QI(255))r=QI(255);if(g>QI(255))g=QI(255);if(bb>QI(255))bb=QI(255);
       const uint32_t al=PACK(r,g,bb);const uint8_t fl=(uint8_t)((self?2:1)|(NOFOG?4:0)),mid=(uint8_t)(self?0:RT_MID);const q32 nx=RNX,ny=RNY,nz=RNZ;
-      for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=iz;gAlb[i]=al;gFlg[i]=fl;gMat[i]=mid;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;}iz+=dzx;}
+      const uint8_t cl=(uint8_t)lCl;
+      if(ldp&&!self){const int ci0=QT(r),ci1=QT(g),ci2=QT(bb);const q32*lt=lLodT;q32 uu=u0+QM(ddx,dux)+QM(ddy,duy),vv=v0+QM(ddx,dvx)+QM(ddy,dvy);
+        for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=iz;const q32 w=QD(QI(1),iz);const int tu=(int)(QM(uu,w)>>31),tv=(int)(QM(vv,w)>>31);int l=0;while(l<LDL-1&&iz<lt[l])l++;
+          const int sz=LDS>>l,mk=sz-1;const uint32_t m=ldp[l][((tv>>l)&mk)*sz+((tu>>l)&mk)];
+          int dr=(ci0*(int)((m>>16)&255))>>7,dg=(ci1*(int)((m>>8)&255))>>7,db=(ci2*(int)(m&255))>>7;if(dr>255)dr=255;if(dg>255)dg=255;if(db>255)db=255;
+          gAlb[i]=(uint32_t)dr<<16|(uint32_t)dg<<8|(uint32_t)db;gFlg[i]=fl;gMat[i]=mid;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;lCls[i]=cl;lHv[i]=(uint8_t)(m>>24);lLen[i]=(uint8_t)lFurL;}
+          iz+=dzx;uu+=dux;vv+=dvx;}
+      }else for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=iz;gAlb[i]=al;gFlg[i]=fl;gMat[i]=mid;gNrm[i*3]=nx;gNrm[i*3+1]=ny;gNrm[i*3+2]=nz;lCls[i]=self?0:cl|0x80;lHv[i]=0;}iz+=dzx;}
     }else{ /* QUAKE: perspective-correct textures */
       q32 uu=u0+QM(ddx,dux)+QM(ddy,duy),vv=v0+QM(ddx,dvx)+QM(ddy,dvy);
       for(;i<end;i++){if(iz>zbuf[i]){zbuf[i]=iz;const q32 w=QD(QI(1),iz);const uint32_t p=tex[(tex5(QM(vv,w))<<5)|tex5(QM(uu,w))];
@@ -549,6 +679,22 @@ static void tri3(int mask){
   const q32 y0=CV[1],y1=CV[6],y2=CV[11];
   if(y0>QM(z0,KY)&&y1>QM(z1,KY)&&y2>QM(z2,KY))return;
   if(-y0>QM(z0,KY)&&-y1>QM(z1,KY)&&-y2>QM(z2,KY))return;
+  LDP=NULL;
+  if((MODE==M_LUSH||MODE==RTM)&&MBL==0){
+    if(lDt>=0){ /* texels per metre from the uv and camera-space areas: the 1/z where each mip level takes over */
+      const q32 a1=CV[8]-CV[3],b1=CV[9]-CV[4],a2=CV[13]-CV[3],b2=CV[14]-CV[4],uvA=qabs(QM(a1,b2)-QM(a2,b1));
+      const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0,cx=QM(uy,vz)-QM(uz,vy),cy=QM(uz,vx)-QM(ux,vz),cz=QM(ux,vy)-QM(uy,vx),cc=QM(cx,cx)+QM(cy,cy)+QM(cz,cz);
+      if(uvA>QL(1,100)&&cc>QL(1,1000000)){ /* (16 uvA^2 / |cross|^2)^(1/4) * ZS / (1.5 FOC), in logs */
+        const q32 K=qpow2F((QI(4)+2*qlog2F(uvA)-qlog2F(cc))/4+qlog2F(ZS)-qlog2F(QM(FOC,QL(15,10))));LDP=(const uint32_t*const*)LDM[lDt];for(int l=0;l<LDL-1;l++)lLodT[l]=K>>l;}
+    }
+    if(lCl==LC_FRUIT&&MODE==M_LUSH){ /* a glossy glint: the sun mirrored off the face */
+      const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
+      if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
+      const q32 cx=(x0+x1+x2)/3,cy=(y0+y1+y2)/3,cz=(z0+z1+z2)/3;q32 e=hyp3(cx,cy,cz);if(e==0)e=QI(1);const q32 dx=QD(cx,e),dy=QD(cy,e),dz=QD(cz,e),dn=QM(dx,nx)+QM(dy,ny)+QM(dz,nzz);
+      const q32 rx=dx-QM(2*dn,nx),ry=dy-QM(2*dn,ny),rz=dz-QM(2*dn,nzz),sx=QM(M00,LX)+QM(M02,LZ),sy=QM(M10,LX)+QM(M11,LY)+QM(M12,LZ),sz=QM(M20,LX)+QM(M21,LY)+QM(M22,LZ);
+      const q32 sp=QM(rx,sx)+QM(ry,sy)+QM(rz,sz),g=sp>QL(5,10)?QM(qpow(sp,QI(12)),QI(150)):0;
+      MCR=mind(QI(255),lBR+g);MCG=mind(QI(255),lBG+g);MCB=mind(QI(255),lBB+QM(g,QL(9,10)));}
+  }
   if(MODE==RTM){ /* face normal in camera space, facing the eye, rotated back to world */
     const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
     if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
@@ -573,6 +719,7 @@ static q32 triLight(q32 ax,q32 ay,q32 az,q32 bx,q32 by,q32 bz,q32 cx,q32 cy,q32 
 static void drawSky(void){
   if(MODE==RTM){memset(gFlg,0,(size_t)W*H);memset(gEmi,0,sizeof(uint32_t)*(size_t)W*H);memset(gWz,0,sizeof(q32)*(size_t)W*H);}
   if(LUSHY){
+    memset(lCls,0,(size_t)W*H);
     const int base=QT(jsround(QD(CYAW,TAU)*LSKW));
     for(int y=0;y<H;y++){
       const q32 e=CPIT+qatan(QD((HH-(QI(y)+QL(5,10))),FOC));
@@ -792,7 +939,7 @@ static void craterAt(q32 x,q32 z,q32 r,q32 depth,int pre){
   const int vx0=QT(maxd(0,qfloor((x-r)/CELL))),vx1=QT(mind(QI(N),qceil((x+r)/CELL))),vz0=QT(maxd(0,qfloor((z-r)/CELL))),vz1=QT(mind(QI(N),qceil((z+r)/CELL)));
   for(int vz=vz0;vz<=vz1;vz++)for(int vx=vx0;vx<=vx1;vx++){const q32 dx=QI(vx*CELL)-x,dz=QI(vz*CELL)-z,d2=QD((QM(dx,dx)+QM(dz,dz)),(QM(r,r)));
     if(d2<QI(1)){const int i=vz*NV+vx;const q32 k=QI(1)-d2;q32 nh=hgt[i]-QM(QM(depth,k),k);if(!pre&&nh<hgt0[i]-QL(22,10))nh=hgt0[i]-QL(22,10);hgt[i]=nh;}}
-  rtTerrainDirty=1;
+  rtTerrainDirty=1;lcStale(x,z,r+QI(3));
   const q32 cr=QM(r,QL(9,10));const int cx0=QT(maxd(0,qfloor((x-cr)/CELL))),cx1=QT(mind(QI(N-1),qfloor((x+cr)/CELL))),cz0=QT(maxd(0,qfloor((z-cr)/CELL))),cz1=QT(mind(QI(N-1),qfloor((z+cr)/CELL)));
   for(int cz=cz0;cz<=cz1;cz++)for(int cx=cx0;cx<=cx1;cx++){const q32 dx=(QI(cx)+QL(5,10))*CELL-x,dz=(QI(cz)+QL(5,10))*CELL-z;
     if(QM(dx,dx)+QM(dz,dz)<QM(cr,cr)){const int c=cz*N+cx,t=ctype[c];if(t==T_TRENCH)continue;if(pre){if(t!=T_ROAD)ctype[c]=T_MUD;}else ctype[c]=T_SCORCH;}}
@@ -1861,6 +2008,7 @@ static void toggleMute(void){
 static void part3(M34 M,q32 ox,q32 oy,q32 oz,q32 sx,q32 sy,q32 sz,int tex,const q32*tint){
   drawMeshO(&M_UNIT,mMul(M,mRaw(sx,0,0,ox,0,sy,0,oy,0,0,sz,oz)),DO(.texp1=tex+1,.tint=tint));}
 static void drawSoldier(void){
+  lShade=lcAt(PL.x,PL.z);
   const q32 sp=hyp2(PL.vx,PL.vz),ph=PL.bob,amp=mind(QI(1),sp/6),cr=PL.ch;static const q32 Wt[3]={QI(1),QI(1),QI(1)};
   const q32 fallA=PL.alive?0:QM(mind(QI(1),QM(PL.deathT,QL(22,10))),QL(145,100));
   const M34 root=mC(3,mT(PL.x,PL.y,PL.z),mRY(PL.yaw),mRX(-fallA));
@@ -1880,6 +2028,7 @@ static void drawSoldier(void){
     const M34 el=mMul(sh,mC(2,mT(0,-QL(3,10),0),mRX(-QL(5,10))));part3(el,0,-QL(13,100),0,QL(1,10),QL(27,100),QL(1,10),TX_CAMO,Wt);
   }
   if(!peace)drawMesh(&M_GUN3,mMul(torso,mC(2,mT(QL(8,100),QL(42,100),QL(32,100)),mRX(QM(-PL.pitch,QL(7,10))))));
+  lShade=256;
 }
 static void drawViewModel(void){
   const q32 bx=QM(QM(qsin(PL.bob),QL(12,1000)),PL.bobAmt),by=QM(QM(-qabs(qcos(PL.bob)),QL(12,1000)),PL.bobAmt),rl=QI(PL.reload>0?1:0);
@@ -2019,7 +2168,7 @@ static void genSkyLush(void){
 static void lushInit(void){
   if(lushReady)return;
   lushReady=1;
-  genSkyLush();
+  lushMaps();genSkyLush();
   nLST=0;
   for(int i=0;i<nLushTrees;i++){
     const LTree*t=&lushTrees[i];MB mb;mbInit(&mb,QI(32));
@@ -2046,7 +2195,7 @@ static void groundCol(q32 r,q32 g,q32 b,q32 k,q32 y,q32 L){
 }
 static void lushTri(int a,int b,int c,q32 r,q32 g,q32 bl,q32 k){
   groundCol(r,g,bl,k,(LW[a+1]+LW[b+1]+LW[c+1])/3,triLight(LW[a],LW[a+1],LW[a+2],LW[b],LW[b+1],LW[b+2],LW[c],LW[c+1],LW[c+2]));
-  cvSet(0,LC[a],LC[a+1],LC[a+2],0,0);cvSet(5,LC[b],LC[b+1],LC[b+2],0,0);cvSet(10,LC[c],LC[c+1],LC[c+2],0,0);tri3(0);
+  cvSet(0,LC[a],LC[a+1],LC[a+2],LW[a]*32,LW[a+2]*32);cvSet(5,LC[b],LC[b+1],LC[b+2],LW[b]*32,LW[b+2]*32);cvSet(10,LC[c],LC[c+1],LC[c+2],LW[c]*32,LW[c+2]*32);tri3(0);
 }
 /* one ground cell as 2x2 sub-quads (8 faces instead of 2) */
 static void terrCellDet(int cx,int cz,int ty,q32 r,q32 g,q32 b){
@@ -2071,6 +2220,11 @@ static void terrCellDet(int cx,int cz,int ty,q32 r,q32 g,q32 b){
     else{lushTri(a,c,bq,r,g,b,QM(k,(QL(95,100)+QM(QL(1,10),hash2(sx,sz,97)))));lushTri(bq,c,d,r,g,b,QM(k,(QL(95,100)+QM(QL(1,10),hash2(sx,sz,98)))));}
   }
 }
+/* ground faces: their own class and map per cell type (grassy kinds get fuzzy horizons in the splat pass) */
+static void lushGround(int ty){
+  lFc=(ty==T_GRASS||ty==T_WHEAT||ty==T_SUN||ty==T_FOREST)?LC_GRASS:LC_GROUND;
+  lFd=ty==T_WHEAT?LD_WHEAT:(ty==T_GRASS||ty==T_SUN||ty==T_FOREST)?LD_GRASS:LD_SOIL;
+}
 static void drawTerrainLush(void){
   nWcells=0;
   const int RC=QT(qceil(FAR/CELL))+1,pcx=QT(qfloor(CX/CELL)),pcz=QT(qfloor(CZ/CELL));
@@ -2087,24 +2241,26 @@ static void drawTerrainLush(void){
       if(x00>QM(z00,KX)&&x10>QM(z10,KX)&&x01>QM(z01,KX)&&x11>QM(z11,KX))continue;
       if(-x00>QM(z00,KX)&&-x10>QM(z10,KX)&&-x01>QM(z01,KX)&&-x11>QM(z11,KX))continue;
       const int c=cz*N+cx,ty=ctype[c];
-      if(ty==T_TRENCH){drawTrenchCell(cx,cz);continue;}
+      if(ty==T_TRENCH){lFc=0;drawTrenchCell(cx,cz);continue;}
       if(wv[i00]>-QI(100000000)&&wv[i10]>-QI(100000000)&&wv[i01]>-QI(100000000)&&wv[i11]>-QI(100000000)&&mind(mind(hgt[i00],hgt[i10]),mind(hgt[i01],hgt[i11]))<maxd(maxd(wv[i00],wv[i10]),maxd(wv[i01],wv[i11])))wcells[nWcells++]=c;
       if(z00<NEAR&&z10<NEAR&&z01<NEAR&&z11<NEAR)continue;
       const q32*L=LTER[ty],q=lnz[c],tn=ctint[c];q32 r=QM((L[0]+QM((L[3]-L[0]),q)),tn),g=QM((L[1]+QM((L[4]-L[1]),q)),tn),b=QM((L[2]+QM((L[5]-L[2]),q)),tn);
       if(ty==T_SUN){const q32 k=QM(QL(6,10),clampd((qsqrt(d2)-RSC+QI(4))/12,0,QI(1)));r=lerp(r,QI(214),k);g=lerp(g,QI(182),k);b=lerp(b,QI(52),k);}
-      WL=wcl[c];
+      WL=wcl[c];lushGround(ty);
       if(d2<det2){terrCellDet(cx,cz,ty,r,g,b);continue;}
       const q32 h00=hgt[i00],h10=hgt[i10],h01=hgt[i01],h11=hgt[i11],X0=QI(cx*CELL),X1=X0+QI(CELL),Z0=QI(cz*CELL),Z1=Z0+QI(CELL);
       const q32 y00=TVY[i00],y10=TVY[i10],y01=TVY[i01],y11=TVY[i11],j=QL(96,100)+QM(QL(8,100),hash2(cx,cz,96));
+      const q32 U0=X0*32,U1=X1*32,V0=Z0*32,V1=Z1*32;
       if(((cx+cz)&1)==0){
-        groundCol(r,g,b,j,(h00+h11+h10)/3,triLight(X0,h00,Z0,X1,h11,Z1,X1,h10,Z0));cvSet(0,x00,y00,z00,0,0);cvSet(5,x11,y11,z11,0,0);cvSet(10,x10,y10,z10,0,0);tri3(0);
-        groundCol(r,g,b,j,(h00+h01+h11)/3,triLight(X0,h00,Z0,X0,h01,Z1,X1,h11,Z1));cvSet(0,x00,y00,z00,0,0);cvSet(5,x01,y01,z01,0,0);cvSet(10,x11,y11,z11,0,0);tri3(0);
+        groundCol(r,g,b,j,(h00+h11+h10)/3,triLight(X0,h00,Z0,X1,h11,Z1,X1,h10,Z0));cvSet(0,x00,y00,z00,U0,V0);cvSet(5,x11,y11,z11,U1,V1);cvSet(10,x10,y10,z10,U1,V0);tri3(0);
+        groundCol(r,g,b,j,(h00+h01+h11)/3,triLight(X0,h00,Z0,X0,h01,Z1,X1,h11,Z1));cvSet(0,x00,y00,z00,U0,V0);cvSet(5,x01,y01,z01,U0,V1);cvSet(10,x11,y11,z11,U1,V1);tri3(0);
       }else{
-        groundCol(r,g,b,j,(h00+h01+h10)/3,triLight(X0,h00,Z0,X0,h01,Z1,X1,h10,Z0));cvSet(0,x00,y00,z00,0,0);cvSet(5,x01,y01,z01,0,0);cvSet(10,x10,y10,z10,0,0);tri3(0);
-        groundCol(r,g,b,j,(h10+h01+h11)/3,triLight(X1,h10,Z0,X0,h01,Z1,X1,h11,Z1));cvSet(0,x10,y10,z10,0,0);cvSet(5,x01,y01,z01,0,0);cvSet(10,x11,y11,z11,0,0);tri3(0);
+        groundCol(r,g,b,j,(h00+h01+h10)/3,triLight(X0,h00,Z0,X0,h01,Z1,X1,h10,Z0));cvSet(0,x00,y00,z00,U0,V0);cvSet(5,x01,y01,z01,U0,V1);cvSet(10,x10,y10,z10,U1,V0);tri3(0);
+        groundCol(r,g,b,j,(h10+h01+h11)/3,triLight(X1,h10,Z0,X0,h01,Z1,X1,h11,Z1));cvSet(0,x10,y10,z10,U1,V0);cvSet(5,x01,y01,z01,U0,V1);cvSet(10,x11,y11,z11,U1,V1);tri3(0);
       }
     }
   }
+  lFc=0;
 }
 /* ---- scenery ---- */
 static void vtri(q32 ax,q32 ay,q32 az,q32 bx,q32 by,q32 bz,q32 cx,q32 cy,q32 cz){MTWO=1;gtri(ax,ay,az,bx,by,bz,cx,cy,cz);}
@@ -2130,7 +2286,7 @@ static void drawScenery(void){
     /* cull against the view frustum */
     const q32 cyy=hgt[i00]+QL(8,10)-CY,vx=QM(ddx,M00)+QM(ddz,M02),vy=QM(ddx,M10)+QM(cyy,M11)+QM(ddz,M12),vz=QM(ddx,M20)+QM(cyy,M21)+QM(ddz,M22),rad=QL(26,10);
     if(vz<-rad||vx-QM(vz,KX)>QM(rad,KXN)||-vx-QM(vz,KX)>QM(rad,KXN)||vy-QM(vz,KY)>QM(rad,KYN)||-vy-QM(vz,KY)>QM(rad,KYN))continue;
-    const q32 fade=clampd((RSC-d)/5,0,QI(1));
+    const q32 fade=clampd((RSC-d)/5,0,QI(1));lShade=lcAt(X0+QI(1),Z0+QI(1));
 #define HS(k) hash2(cx,cz,200+(k))
     if(wl>-QI(100000000))for(int k=0;k<6;k++){const q32 x=X0+QL(2,10)+QM(QL(16,10),HS(k+60)),z=Z0+QL(2,10)+QM(QL(16,10),HS(k+70)),y=terrainH(x,z);if(y<wl-QL(12,100)||y>wl+QL(3,10))continue;reed(x,y,z,QM((QI(1)+QM(QL(5,10),HS(k+80))),fade),HS(k+90),rx,rz);}
     if(ty==T_GRASS){
@@ -2171,6 +2327,7 @@ static void drawScenery(void){
     }
 #undef HS
   }
+  lShade=256;
 }
 /* ---- water ---- */
 static q32 waveY(q32 x,q32 z){return QM(qsin(QM(x,QL(17,10))+QM(lushT,QL(19,10))),QL(5,10))+QM(qsin(QM(z,QL(23,10))-QM(lushT,QL(15,10))+QM(x,QL(6,10))),QL(35,100))+QM(qsin(QM((x-z),QL(31,10))+QM(lushT,QL(27,10))),QL(15,100));}
@@ -2250,6 +2407,55 @@ static q32 waterLevelAt(q32 x,q32 z){
 static void lushUnderwater(void){
   if(CY>=waterLevelAt(CX,CZ)+QL(6,100))return;
   for(int i=0;i<W*H;i++){const uint32_t p=pix[i];pix[i]=PACK(((p>>16)&255)*QL(35,100)+QI(10),((p>>8)&255)*QL(45,100)+QI(58),(p&255)*QL(5,10)+QI(70));}
+}
+/* ---- LUSH splat pass: soft gaussian dabs that break up polygon outlines ----
+ * Fur, wool, leaves and grassy horizons are found by their class; where such a pixel sits on an
+ * outline (a neighbour much farther away), it throws a short strand of 2x2-weighted dabs outward over
+ * the background, length set in metres so it scales with distance, wobble from the surface's strand id.
+ * Fur and wool are also softened across their facets and get a sky-lit rim. Reads a copy of the frame. */
+static inline uint32_t lBlend(uint32_t p,uint32_t c,int a){
+  const int r=(int)((p>>16)&255),g=(int)((p>>8)&255),b=(int)(p&255);
+  return (uint32_t)(r+((((int)((c>>16)&255)-r)*a)>>8))<<16|(uint32_t)(g+((((int)((c>>8)&255)-g)*a)>>8))<<8|(uint32_t)(b+((((int)(c&255)-b)*a)>>8));
+}
+static inline uint32_t lScale(uint32_t c,int k){int r=(int)((c>>16)&255)*k>>8,g=(int)((c>>8)&255)*k>>8,b=(int)(c&255)*k>>8;if(r>255)r=255;if(g>255)g=255;if(b>255)b=255;return (uint32_t)r<<16|(uint32_t)g<<8|(uint32_t)b;}
+static void lushDab(q32 fx,q32 fy,uint32_t c,int a,q32 zf){
+  fx-=QL(5,10);fy-=QL(5,10);const int ix=QT(qfloor(fx)),iy=QT(qfloor(fy));const int ux=(int)((fx-qfloor(fx))>>24),uy=(int)((fy-qfloor(fy))>>24);
+  int wt[4]={(256-ux)*(256-uy)>>8,ux*(256-uy)>>8,(256-ux)*uy>>8,ux*uy>>8};
+  int mw=wt[0];for(int k=1;k<4;k++)if(wt[k]>mw)mw=wt[k];for(int k=0;k<4;k++)wt[k]=wt[k]*256/(mw+1);   /* the nearest pixel takes the dab whole, the others a soft share */
+  for(int k=0;k<4;k++){const int px=ix+(k&1),py=iy+(k>>1);if(px<0||py<0||px>=W||py>=H)continue;const int j=py*W+px;if(zb[j]>=zf)continue;
+    pix[j]=lBlend(pix[j],c,(a*wt[k])>>8);}
+}
+static void lushSplat(void){
+  if(!lCls)return;
+  const int n=W*H;memcpy(lSrc,pix,4*(size_t)n);
+  static const int DX[8]={-1,0,1,-1,1,-1,0,1},DY[8]={-1,-1,-1,0,0,1,1,1};
+  for(int y=1;y<H-1;y++)for(int x=1;x<W-1;x++){
+    const int i=y*W+x,cl=lCls[i];
+    if(cl!=LC_FUR&&cl!=LC_WOOL&&cl!=LC_PLANT&&cl!=LC_GRASS)continue;
+    const q32 z0=zb[i],thr=z0-z0/6;
+    int ox=0,oy=0,nb=0;
+    for(int k=0;k<8;k++){const int j=i+DY[k]*W+DX[k];if(zb[j]<thr){ox+=DX[k];oy+=DY[k];nb++;}}
+    uint32_t c=lSrc[i];const int fur=cl==LC_FUR||cl==LC_WOOL;
+    if(fur){ /* plush: blend with the 4 neighbours on the same surface, then a sky-lit rim on the outline */
+      int sr=2*(int)((c>>16)&255),sg=2*(int)((c>>8)&255),sb=2*(int)(c&255),w=2;
+      for(int k=1;k<8;k+=2){const int j=i+DY[k]*W+DX[k];if(lCls[j]==cl&&qabs(zb[j]-z0)<z0/16){const uint32_t q=lSrc[j];sr+=(int)((q>>16)&255);sg+=(int)((q>>8)&255);sb+=(int)(q&255);w++;}}
+      c=(uint32_t)(sr/w)<<16|(uint32_t)(sg/w)<<8|(uint32_t)(sb/w);if(nb)c=lScale(c,cl==LC_WOOL?282:274);pix[i]=c;
+    }
+    if(!nb)continue;
+    if(cl==LC_GRASS&&oy>=0)continue;                 /* grass only bristles up against the sky or far hills */
+    const int h=(int)lHv[i]^(int)((x*13+y*7)&(fur?0:15)),hb=(int)(hash2(h,cl,77)>>24);
+    if(!fur&&(hb&3)==0)continue;                     /* leaves: not every outline pixel, so it reads ragged */
+    if(cl==LC_PLANT){const int bx=x-ox*3/(nb>2?2:1),by=y-oy*3/(nb>2?2:1);if(bx<0||by<0||bx>=W||by>=H||lCls[by*W+bx]!=cl)continue;} /* thin stems and blades stay crisp */
+    const q32 lm=fur?QI(lLen[i]*4)/1000:cl==LC_PLANT?QL(9,100):QL(1,10);
+    q32 Lp=clampd(QM(QM(lm,FOC),z0),QL(8,10),QI(fur?8:5));Lp=fur?QM(Lp,QL(4,10)+QM(QI(hb)/255,QI(hb)/160)):QM(Lp,QL(55,100)+QI(hb)/280);
+    q32 dx,dy;
+    if(cl==LC_GRASS){dx=QI((hb&7)-3)/8;dy=-QI(1);}
+    else{const q32 l=hyp2(QI(ox),QI(oy));dx=QD(QI(ox),l);dy=QD(QI(oy),l);const q32 j=QI((hb>>4)-8)/20;const q32 tx=dx;dx-=QM(dy,j);dy+=QM(tx,j);if(fur)dy+=QL(15,100);}
+    if(cl==LC_PLANT)c=lScale(c,200+((hb>>2)&63)*2);else if(cl==LC_GRASS)c=lScale(c,236+((hb>>3)&31));
+    const int a0=fur?236:200;
+    for(q32 s=QL(6,10);s<=Lp;s+=QL(6,10)){const q32 u=QD(s,Lp+QL(5,10));const int a=a0-QT(u*a0);if(a<=0)break;
+      lushDab(QI(x)+QL(5,10)+QM(dx,s),QI(y)+QL(5,10)+QM(dy,s),fur?lScale(c,256+QT(u*70)):c,a,thr);}   /* fur tips catch the light */
+  }
 }
 /* polygon lens flare when the sun is on screen and not blocked */
 static const q32 FLARE[5][5]={{QL(32,100),QL(5,100),QI(58),QI(48),QI(26)},{QL(62,100),QL(9,100),QI(22),QI(36),QI(48)},{QI(1),QL(35,1000),QI(48),QI(30),QI(56)},{QL(138,100),QL(13,100),QI(16),QI(32),QI(22)},{QL(18,10),QL(6,100),QI(40),QI(40),QI(20)}};
@@ -2605,7 +2811,7 @@ static void rtResize(void){
   rtL=realloc(rtL,sizeof(q32)*3*n);rtLp=realloc(rtLp,sizeof(q32)*3*n);rtOut=realloc(rtOut,sizeof(q32)*3*n);rtZ=realloc(rtZ,sizeof(q32)*n);rtZp=realloc(rtZp,sizeof(q32)*n);
   rtNp=realloc(rtNp,sizeof(q32)*3*n);rtCnt=realloc(rtCnt,n);rtCntp=realloc(rtCntp,n);rtFp=realloc(rtFp,n);
   gWz=realloc(gWz,sizeof(q32)*n);gWn=realloc(gWn,sizeof(q32)*3*n);gWc=realloc(gWc,4*n);gWa=realloc(gWa,n);rtW=realloc(rtW,sizeof(q32)*4*n);
-  gMat=realloc(gMat,n);rtDn=realloc(rtDn,sizeof(q32)*3*n);rtDa=realloc(rtDa,sizeof(q32)*3*n);rtDc=realloc(rtDc,sizeof(q32)*n);rtDm=realloc(rtDm,sizeof(q32)*n);
+  gMat=realloc(gMat,n);lCls=realloc(lCls,n);lHv=realloc(lHv,n);lLen=realloc(lLen,n);lSrc=realloc(lSrc,4*n);memset(lCls,0,n);rtDn=realloc(rtDn,sizeof(q32)*3*n);rtDa=realloc(rtDa,sizeof(q32)*3*n);rtDc=realloc(rtDc,sizeof(q32)*n);rtDm=realloc(rtDm,sizeof(q32)*n);
   rtSv=realloc(rtSv,sizeof(q32)*n);rtSvp=realloc(rtSvp,sizeof(q32)*n);rtSpec=realloc(rtSpec,sizeof(q32)*3*n);rtRf=realloc(rtRf,sizeof(q32)*3*n);memset(gMat,0,n);
   memset(gFlg,0,n);memset(gEmi,0,4*n);memset(gWz,0,sizeof(q32)*n);rtHistOK=0;
 }
@@ -2798,6 +3004,59 @@ static void rtResolve(void){
   q32*t=rtLp;rtLp=rtL;rtL=t;t=rtZp;rtZp=rtZ;rtZ=t;t=rtSvp;rtSvp=rtSv;rtSv=t;uint8_t*u=rtCntp;rtCntp=rtCnt;rtCnt=u;
   memcpy(rtFp,gFlg,(size_t)W*H);memcpy(rtNp,gNrm,sizeof(q32)*3*(size_t)W*H);
   PCX=CX;PCY=CY;PCZ=CZ;PM[0]=M00;PM[1]=0;PM[2]=M02;PM[3]=M10;PM[4]=M11;PM[5]=M12;PM[6]=M20;PM[7]=M21;PM[8]=M22;PHW=HW;PHH=HH;PFOC=FOC;rtHistOK=1;
+}
+/* ---- LUSH light cache: the path tracer's BVH, used as a baker ----
+ * Sun shadows (trees, houses, hills) and short-range sky occlusion on the ground, baked once per 0.5 m texel
+ * into a 384x384 byte map in 8 m tiles and kept. LUSH reads it per ground pixel (bilinear, cool-tinted
+ * shadows) and per plant, animal and person at their feet. Tiles near the eye are baked before the frame,
+ * farther ones a few per frame, on all cores; craters and new statics only mark tiles stale (they keep
+ * their old light until rebaked), so nothing pops. */
+static uint8_t lcTile[LCT*LCT];static int lcKey=-1;
+static void lcBakeTile(int t){
+  const int tx=t%LCT,tz=t/LCT;const q32 ld[3]={LX,LY,LZ};
+  /* three sky probes 120 degrees apart at 35 degrees up, turned per texel */
+  for(int jz=0;jz<LCTS;jz++)for(int jx=0;jx<LCTS;jx++){
+    const int gx=tx*LCTS+jx,gz=tz*LCTS+jz;const q32 x=QI(gx)/2+QL(25,100),z=QI(gz)/2+QL(25,100);
+    const q32 o[3]={x,terrainH(x,z)+QL(15,100),z};
+    const q32 sun=shadowed(o,ld,QI(70),0)?0:QI(1);
+    int occ=0;const q32 a0=QM(hash2(gx,gz,601),TAU);
+    for(int k=0;k<3;k++){const q32 a=a0+k*QL(20944,10000),d[3]={QM(qsin(a),QL(82,100)),QL(57,100),QM(qcos(a),QL(82,100))};if(shadowed(o,d,QI(3),0))occ++;}
+    const q32 ao=QI(1)-QM(QL(16,100),QI(occ)),f=QM(QL(6,10)+QM(QL(4,10),sun),ao);
+    lcMap[gz*LCW+gx]=(uint8_t)clampi(QT(f*255),0,255);
+  }
+  lcTile[t]=1;
+}
+typedef struct{const int*list;int n,k,nt;}LcJob;
+static void*lcWorker(void*p){const LcJob*j=p;for(int i=j->k;i<j->n;i+=j->nt)lcBakeTile(j->list[i]);return NULL;}
+static void lcBakeList(const int*list,int n){
+  if(n<=0)return;
+  if(rtNT<=1){const long c=sysconf(_SC_NPROCESSORS_ONLN);rtNT=QT(clampd(c>0?QI(c):QI(1),QI(1),QI(32)));}
+  const int nt=rtNT<n?rtNT:n;pthread_t th[32];LcJob jb[32];
+  for(int k=1;k<nt;k++){jb[k]=(LcJob){list,n,k,nt};if(pthread_create(&th[k],NULL,lcWorker,&jb[k]))jb[k].k=-1;}
+  jb[0]=(LcJob){list,n,0,nt};lcWorker(&jb[0]);
+  for(int k=1;k<nt;k++){if(jb[k].k<0){LcJob q={list,n,k,nt};lcWorker(&q);}else pthread_join(th[k],NULL);}
+}
+static void lcStale(q32 x,q32 z,q32 r){ /* the ground changed here: rebake when there is time */
+  const int x0=clampi(QT(qfloor(QD(x-r,QI(8)))),0,LCT-1),x1=clampi(QT(qfloor(QD(x+r,QI(8)))),0,LCT-1),z0=clampi(QT(qfloor(QD(z-r,QI(8)))),0,LCT-1),z1=clampi(QT(qfloor(QD(z+r,QI(8)))),0,LCT-1);
+  for(int tz=z0;tz<=z1;tz++)for(int tx=x0;tx<=x1;tx++)if(lcTile[tz*LCT+tx]==1)lcTile[tz*LCT+tx]=2;
+}
+/* before a LUSH frame on the steppe: all unbaked tiles within 28 m now, then the nearest others, a few per frame */
+static void lcPrepare(void){
+  if(!lcMap){lcMap=malloc((size_t)LCW*LCW);memset(lcMap,255,(size_t)LCW*LCW);memset(lcTile,0,sizeof lcTile);}
+  rtPrepareScene();
+  const int key=rtStaticsBuilt;if(key!=lcKey){for(int t=0;t<LCT*LCT;t++)if(lcTile[t]==1)lcTile[t]=2;lcKey=key;}
+  static int now[LCT*LCT],later[LCT*LCT];static q32 dl[LCT*LCT];int nn=0,nl=0;
+  for(int t=0;t<LCT*LCT;t++){if(lcTile[t]==1)continue;
+    const q32 d=hyp2(QI((t%LCT)*8+4)-CX,QI((t/LCT)*8+4)-CZ);if(d>FAR+QI(12))continue;
+    if(lcTile[t]==0&&d<QI(28))now[nn++]=t;else{int i=nl++;while(i>0&&dl[i-1]>d){later[i]=later[i-1];dl[i]=dl[i-1];i--;}later[i]=t;dl[i]=d;}}
+  lcBakeList(now,nn);lcBakeList(later,nl<3?nl:3);
+}
+/* light at a point on the ground, 0..256 (256 = full sun, open sky) */
+static int lcAt(q32 x,q32 z){
+  if(!lcMap||!lcOn)return 256;
+  const q32 u=x*2-QL(5,10),v=z*2-QL(5,10);const int ix=QT(qfloor(u)),iz=QT(qfloor(v));if(ix<0||iz<0||ix>=LCW-1||iz>=LCW-1)return 256;
+  const int fx=(int)((u-qfloor(u))>>24),fz=(int)((v-qfloor(v))>>24);const uint8_t*m=lcMap+iz*LCW+ix;
+  const int a=m[0]*(256-fx)+m[1]*fx,b=m[LCW]*(256-fx)+m[LCW+1]*fx;return ((a*(256-fz)+b*fz)>>16)*256/255;
 }
 
 
@@ -3575,9 +3834,11 @@ static void drawMammoth(const Critter*c){
   const M34 t1=mMul(head,mC(2,mT(0,-QL(35,100),QL(62,100)),mRX(-QL(25,100)-QM(sw,QL(4,10)))));part3(t1,0,-QL(42,100),0,QL(34,100),QL(85,100),QL(34,100),TX_FLAT,f);
   const M34 t2=mMul(t1,mC(2,mT(0,-QL(82,100),0),mRX(QL(15,100)+QM(sw,QL(6,10))+QM(c->head,QL(3,10)))));part3(t2,0,-QL(36,100),0,QL(27,100),QL(72,100),QL(27,100),TX_FLAT,f);
   const M34 t3=mMul(t2,mC(2,mT(0,-QL(7,10),0),mRX(QL(55,100)+sw)));part3(t3,0,-QL(22,100),0,QL(2,10),QL(45,100),QL(2,10),TX_FLAT,dk);
+  lushFur(0);
   for(int s=-1;s<=1;s+=2){const M34 s1=mMul(head,mC(3,mT(s*QL(33,100),-QL(45,100),QL(55,100)),mRY(s*QL(3,10)),mRX(-QI(1))));part3(s1,0,-QL(45,100),0,QL(13,100),QL(9,10),QL(13,100),TX_FLAT,IV);
     const M34 s2=mMul(s1,mC(2,mT(0,-QL(88,100),0),mRX(-QL(8,10))));part3(s2,0,-QL(4,10),0,QL(11,100),QL(8,10),QL(11,100),TX_FLAT,IV);
     const M34 s3=mMul(s2,mC(2,mT(0,-QL(78,100),0),mRX(-QL(9,10))));part3(s3,0,-QL(25,100),0,QL(9,100),QL(5,10),QL(9,100),TX_FLAT,IV);}
+  lushFur(LC_FUR);
 }
 static void drawCow(const Critter*c){
   static const q32 BASE[3][3]={{QL(95,100),QL(94,100),QL(9,10)},{QL(55,100),QL(36,100),QL(2,10)},{QL(95,100),QL(92,100),QL(88,100)}},PATCH[3][3]={{QL(12,100),QL(11,100),QL(11,100)},{QL(48,100),QL(3,10),QL(17,100)},{QL(62,100),QL(26,100),QL(16,100)}},PK[3]={QL(92,100),QL(62,100),QL(62,100)},HN[3]={QL(92,100),QL(88,100),QL(76,100)};
@@ -3596,8 +3857,10 @@ static void drawSheep(const Critter*c){
   const q32*w=WOOL[c->col&1],*fc=FACE[c->col&1];const q32 mv=QI(c->head<QL(5,10)?1:0),sh=c->shorn>0?QL(62,100):QI(1);
   const M34 root=mC(3,mT(c->x,c->y,c->z),mRY(c->yaw),mS(c->sc,c->sc,c->sc));
   legs4(root,QL(14,100),QL(52,100),QL(28,100),-QL(28,100),QL(52,100),QL(8,100),c->walk,QM(QL(5,10),mv),TX_FLAT,fc);
+  if(c->shorn<=0)lushFur(LC_WOOL);
   drawMeshO(&M_ICO,mMul(root,mC(2,mT(0,QL(78,100),0),mS(QM(QL(42,100),sh),QM(QL(36,100),sh),QM(QL(58,100),sh)))),DO(.tint=c->shorn>0?SKIN:w));
   if(c->shorn<=0)drawMeshO(&M_ICO,mMul(root,mC(2,mT(0,QL(98,100),QL(5,100)),mS(QL(3,10),QL(2,10),QL(4,10)))),DO(.tint=w));
+  lushFur(LC_FUR);
   const M34 head=mMul(root,mC(2,mT(0,QL(92,100),QL(5,10)),mRX(QM(c->head,QI(1)))));part3(head,0,-QL(5,100),QL(12,100),QL(18,100),QL(22,100),QL(3,10),TX_FLAT,fc);
   if(c->shorn<=0)part3(head,0,QL(8,100),QL(2,100),QL(22,100),QL(1,10),QL(2,10),TX_FLAT,w);
   for(int s=-1;s<=1;s+=2)part3(head,s*QL(13,100),QL(2,100),QL(4,100),QL(14,100),QL(5,100),QL(7,100),TX_FLAT,fc);
@@ -3684,7 +3947,8 @@ static void drawHare(const Critter*c){
   part3(root,0,QL(5,100),-QL(5,100),QL(18,100),QL(8,100),QL(22,100),TX_FLAT,f);
 }
 static void drawCritters(void){
-  for(int i=0;i<nCrit;i++){const Critter*c=&crit[i];const q32 d=hyp2(c->x-CX,c->z-CZ);
+  static const int FURMM[SP_COUNT]={320,50,90,120,80,70,55,25,50,80,45};   /* fur length in mm at full size */
+  for(int i=0;i<nCrit;i++){const Critter*c=&crit[i];const q32 d=hyp2(c->x-CX,c->z-CZ);lushFurLen(QT(QM(QI(FURMM[c->sp]),c->sc)));lShade=lcAt(c->x,c->z);
     switch(c->sp){
       case SP_MAMMOTH:if(d<QI(80)){setWire(QI(220),QI(170),QI(110));drawMammoth(c);}break;
       case SP_COW:if(d<QI(60)){setWire(QI(255),QI(255),QI(255));drawCow(c);}break;
@@ -3697,6 +3961,7 @@ static void drawCritters(void){
       case SP_GOAT:if(d<QI(50)){setWire(QI(240),QI(240),QI(220));drawGoat(c);}break;
       case SP_HARE:if(d<QI(40)){setWire(QI(220),QI(200),QI(160));drawHare(c);}break;
       default:if(d<QI((c->st?45:28))){setWire(QI(255),QI(255),QI(120));drawBird(c);}break;}}
+  lShade=256;
 }
 static void gWant(Gard*g){
   /* ask for something this plot or a neighbour grows */
@@ -4755,7 +5020,9 @@ static void updatePeace(q32 dt){
 }
 
 /* ---- drawing ---- */
-static void drawProduce(const PThing*t,int i){
+static void drawProduceO(const PThing*t,int i);
+static void drawProduce(const PThing*t,int i){lushFur(LC_FRUIT);drawProduceO(t,i);lushFur(0);}
+static void drawProduceO(const PThing*t,int i){
   const ItemDef*d=&ITM[t->it];const q32 g=t->gr[i];if(g<QL(2,10))return;
   const q32 k=clampd(QD((g-QL(45,100)),QL(55,100)),0,QI(1)),s=QM(d->sz,(QL(45,100)+QM(QL(55,100),mind(QI(1),g))));
   const q32 col[3]={d->g[0]+QM((d->c[0]-d->g[0]),k),d->g[1]+QM((d->c[1]-d->g[1]),k),d->g[2]+QM((d->c[2]-d->g[2]),k)};
@@ -4818,19 +5085,19 @@ static void drawCat(const PThing*t){
 static void drawPeace(void){
   if(!peace)return;
   for(int i=0;i<nPth;i++){const PThing*t=&pth[i];const q32 dc=hyp2(t->x-CX,t->z-CZ);if(dc>QI(60))continue;
-    if(t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED){setWire(QI(255),QI(140),QI(90));for(int s=0;s<t->ns;s++)drawProduce(t,s);}
+    if(t->k==PK_TREE||t->k==PK_BUSH||t->k==PK_BED){setWire(QI(255),QI(140),QI(90));lShade=lcAt(t->x,t->z);for(int s=0;s<t->ns;s++)drawProduce(t,s);lShade=256;}
     else if(t->k==PK_HIVE&&dc<QI(30)){setWire(QI(255),QI(220),QI(80));static const q32 BY[3]={QI(1),QL(8,10),QL(1,10)};for(int b=0;b<6;b++){const q32 a=QM(peaceT,(QL(15,10)+b*QL(3,10)))+b*QL(11,10)+t->ph;
         drawMeshO(&M_OCTA,mC(2,mT(t->x+QM(qsin(a),QL(7,10)),t->y+QI(1)+QM(QL(3,10),qsin(QM(a,QL(17,10)))),t->z+QM(qcos(QM(a,QL(13,10))),QL(7,10))),mS(QL(25,1000),QL(2,100),QL(25,1000))),DO(.tint=BY));}
       if(t->cd<=0)drawMesh(&M_PJAR,mT(t->x,t->y+QL(92,100),t->z));}
     else if(t->k==PK_COOP&&t->aux>=QI(1)){static const q32 EG[3]={QL(96,100),QL(92,100),QL(82,100)};for(int e=0;e<QT(t->aux);e++)drawMeshO(&M_ICO,mC(2,mT(t->x-QL(3,10)+e*QL(18,100),t->y+QL(37,100),t->z-QL(25,100)),mS(QL(35,1000),QL(45,1000),QL(35,1000))),DO(.tint=EG));}
-    else if(t->k==PK_CAT&&dc<QI(40)){setWire(QI(255),QI(200),QI(120));drawCat(t);}
+    else if(t->k==PK_CAT&&dc<QI(40)){setWire(QI(255),QI(200),QI(120));lushFur(LC_FUR);drawCat(t);lushFur(0);}
     else if(t->k==PK_SWING&&dc<QI(40)){setWire(QI(255),QI(200),QI(120));const q32 sw=pSit==2&&hyp2(PL.x-t->x,PL.z-t->z)<QL(5,10)?QM(qsin(QM(swingT,QL(18,10))),QL(35,100)):QM(qsin(QM(peaceT,QL(7,10))+t->ph),QL(5,100));static const q32 WD[3]={QL(7,10),QL(58,100),QL(44,100)},CU[3]={QL(95,100),QL(85,100),QL(6,10)};
       const M34 piv=mC(3,mT(t->x,t->y+QL(22,10),t->z),mRY(t->aux),mRX(sw));part3(piv,0,-QL(175,100),0,QL(16,10),QL(6,100),QL(45,100),TX_PLANK,WD);part3(piv,0,-QL(145,100),QL(2,10),QL(16,10),QL(6,10),QL(6,100),TX_PLANK,WD);part3(piv,0,-QL(168,100),-QL(2,100),QL(15,10),QL(6,100),QL(4,10),TX_FLAT,CU);
       for(int s=-1;s<=1;s+=2)part3(piv,s*QL(78,100),-QL(88,100),0,QL(2,100),QL(175,100),QL(2,100),TX_FLAT,WD);}
   }
-  drawCritters();
-  for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<QI(70))drawGardener(&gard[i]);
-  setWire(QI(255),QI(240),QI(200));for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<QI(50))drawHen(&hens[i]);
+  lushFur(LC_FUR);drawCritters();lushFur(0);
+  for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<QI(70)){lShade=lcAt(gard[i].x,gard[i].z);drawGardener(&gard[i]);}lShade=256;
+  lushFur(LC_FUR);setWire(QI(255),QI(240),QI(200));for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<QI(50))drawHen(&hens[i]);lushFur(0);
   drawBeach();
   sgDraw();tgDraw();
 }
@@ -6242,9 +6509,9 @@ static void chRender(void){
   setWire(QI(200),QI(160),QI(255));if(hyp2(QL(96,10)-CX,-CZ)<QI(30))kDrawBooks(t);
   setWire(QI(255),QI(210),QI(90));if(hyp2(QL(96,10)-CX,-CZ)<QI(30))kDrawArmillary(t);
   setWire(QI(230),QI(200),QI(150));kDrawOrnithopter(t);
-  setWire(QI(160),QI(200),QI(255));if(kStagFade>QL(3,100))kDrawStag(t);
+  setWire(QI(160),QI(200),QI(255));if(kStagFade>QL(3,100)){lushFur(LC_FUR);kDrawStag(t);lushFur(0);}
   setWire(QI(255),QI(150),QI(80));kDrawKoi(t);
-  setWire(QI(90),QI(200),QI(90));if(hyp2(-CX,QI(62)-CZ)<QI(120))kDrawBunnies(t);
+  setWire(QI(90),QI(200),QI(90));if(hyp2(-CX,QI(62)-CZ)<QI(120)){lushFur(LC_FUR);kDrawBunnies(t);lushFur(0);}
   kDrawGalleries(t);
   if(thirdPerson){setWire(QI(255),QI(120),QI(60));drawSoldier();}
   /* water: the moat, the Cosson, the fountain */
@@ -6255,7 +6522,7 @@ static void chRender(void){
   if(hyp2(-CX,KGZ-CZ)<QI(90)){kDrawWisps(t);kGateSwirl(0,0,KGZ,0,t);}
   ruleAim();ruleDrawWorld();if(!thirdPerson&&PL.alive&&ruleOut)drawRuleVM();
   if(MODE==RTM)rtResolve();
-  if(LUSHY)drawFlare();
+  if(LUSHY){lushSplat();drawFlare();}
 }
 /* the dacha side, drawn with PEACE */
 static void sgDraw(void){
@@ -7286,7 +7553,7 @@ static void trRender(void){
   setWire(QI(230),QI(200),QI(150));for(int t=0;t<TRN;t++)if(hyp2(tlift[t].cx-CX,tlift[t].cz-CZ)<FAR)tDrawLift(&tlift[t]);
   setWire(QI(120),QI(240),QI(120));for(int c=0;c<TNC;c++)if(TCON[c].type==TE_VINE)tDrawVine(c);
   setWire(QI(255),QI(230),QI(160));for(int a=0;a<=TRN;a++)if(hyp3(track[a].x-CX,track[a].y-CY,track[a].z-CZ)<QI(30))tDrawRack(a);
-  setWire(QI(255),QI(170),QI(220));for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0)continue;if(hyp3(c->x-CX,c->y-CY,c->z-CZ)<QI(90))tDrawCrit(c);}
+  setWire(QI(255),QI(170),QI(220));for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0)continue;if(hyp3(c->x-CX,c->y-CY,c->z-CZ)<QI(90)){lushFur(LC_FUR);tDrawCrit(c);lushFur(0);}}
   if(trRide.on&&trRide.type==TE_ZIP){static const q32 TR[3]={QL(4,10),QL(4,10),QL(42,100)};q32 x,y,z;tZipCable(trRide.id,qpow(clampd(QD(trRide.t,tZipDur(trRide.id)),0,QI(1)),QL(14,10)),&x,&y,&z);part3(mT(x,y-QL(15,100),z),0,0,0,QL(3,10),QL(3,10),QL(5,10),TX_FLAT,TR);}
   if(thirdPerson){setWire(QI(255),QI(120),QI(60));drawSoldier();}
   kWaterRect(TPX-TPR-QI(8),TPZ-QD((TPR+QI(8)),QL(13,10)),TPX+TPR+QI(8),TPZ+QD((TPR+QI(8)),QL(13,10)),QL(36,10),QL(9,10));
@@ -7295,7 +7562,7 @@ static void trRender(void){
       cMat(TX_FLAT,120*f,255*f,150*f,QI(1),2,1);kDot(x,y,z,QL(7,100));}}
   ruleAim();ruleDrawWorld();if(!thirdPerson&&PL.alive&&ruleOut)drawRuleVM();
   if(MODE==RTM)rtResolve();
-  if(LUSHY)drawFlare();
+  if(LUSHY){lushSplat();drawFlare();}
 }
 
 /* ---- switching ---- */
@@ -7332,11 +7599,12 @@ static void render3D(void){
   }
   if(shake>0){yaw+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));pit+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));cy+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(5,100));}
   setCamera(cx,cy,cz,yaw,pit);
+  lcOn=0;
   if(inCh){chRender();return;}
   if(MODE==M_VECTOR){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
   triCount=0;
   if(LUSHY){
-    lushInit();drawSky();memset(zb,0,sizeof(q32)*W*H);
+    lushInit();if(MODE==M_LUSH)lcPrepare();lcOn=MODE==M_LUSH;drawSky();memset(zb,0,sizeof(q32)*W*H);
     drawTerrainLush();drawStatics(statics,nStatics);if(peace)drawStatics(PSTv,nPST);drawStatics(LSTv,nLST);drawScenery();
     drawDynamic();drawWater();drawBlended();if(MODE==M_LUSH)lushUnderwater();
   }else{
@@ -7347,7 +7615,7 @@ static void render3D(void){
   ruleAim();ruleDrawWorld();
   if(gstate!=GS_MENU&&!thirdPerson&&PL.alive){if(ruleOut)drawRuleVM();else if(!peace)drawViewModel();}
   if(MODE==RTM){rtResolve();lushUnderwater();}
-  if(LUSHY)drawFlare();
+  if(LUSHY){lushSplat();drawFlare();}
 }
 
 /* =====================================================================
