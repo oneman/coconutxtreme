@@ -2439,7 +2439,7 @@ static void lushSplat(void){
     if(fur){ /* plush: blend with the 4 neighbours on the same surface, then a sky-lit rim on the outline */
       int sr=2*(int)((c>>16)&255),sg=2*(int)((c>>8)&255),sb=2*(int)(c&255),w=2;
       for(int k=1;k<8;k+=2){const int j=i+DY[k]*W+DX[k];if(lCls[j]==cl&&qabs(zb[j]-z0)<z0/16){const uint32_t q=lSrc[j];sr+=(int)((q>>16)&255);sg+=(int)((q>>8)&255);sb+=(int)(q&255);w++;}}
-      c=(uint32_t)(sr/w)<<16|(uint32_t)(sg/w)<<8|(uint32_t)(sb/w);if(nb)c=lScale(c,cl==LC_WOOL?282:274);pix[i]=c;
+      c=(uint32_t)(sr/w)<<16|(uint32_t)(sg/w)<<8|(uint32_t)(sb/w);if(nb)c=lScale(c,cl==LC_WOOL?266:262);pix[i]=c;
     }
     if(!nb)continue;
     if(cl==LC_GRASS&&oy>=0)continue;                 /* grass only bristles up against the sky or far hills */
@@ -2447,14 +2447,14 @@ static void lushSplat(void){
     if(!fur&&(hb&3)==0)continue;                     /* leaves: not every outline pixel, so it reads ragged */
     if(cl==LC_PLANT){const int bx=x-ox*3/(nb>2?2:1),by=y-oy*3/(nb>2?2:1);if(bx<0||by<0||bx>=W||by>=H||lCls[by*W+bx]!=cl)continue;} /* thin stems and blades stay crisp */
     const q32 lm=fur?QI(lLen[i]*4)/1000:cl==LC_PLANT?QL(9,100):QL(1,10);
-    q32 Lp=clampd(QM(QM(lm,FOC),z0),QL(8,10),QI(fur?8:5));Lp=fur?QM(Lp,QL(4,10)+QM(QI(hb)/255,QI(hb)/160)):QM(Lp,QL(55,100)+QI(hb)/280);
+    q32 Lp=clampd(QM(QM(lm,FOC),z0),fur?QL(6,10):QL(8,10),QI(fur?3:5));Lp=fur?QM(Lp,QL(7,10)+QI(hb)/850):QM(Lp,QL(55,100)+QI(hb)/280);
     q32 dx,dy;
     if(cl==LC_GRASS){dx=QI((hb&7)-3)/8;dy=-QI(1);}
     else{const q32 l=hyp2(QI(ox),QI(oy));dx=QD(QI(ox),l);dy=QD(QI(oy),l);const q32 j=QI((hb>>4)-8)/20;const q32 tx=dx;dx-=QM(dy,j);dy+=QM(tx,j);if(fur)dy+=QL(15,100);}
     if(cl==LC_PLANT)c=lScale(c,200+((hb>>2)&63)*2);else if(cl==LC_GRASS)c=lScale(c,236+((hb>>3)&31));
-    const int a0=fur?236:200;
+    const int a0=fur?120:200;
     for(q32 s=QL(6,10);s<=Lp;s+=QL(6,10)){const q32 u=QD(s,Lp+QL(5,10));const int a=a0-QT(u*a0);if(a<=0)break;
-      lushDab(QI(x)+QL(5,10)+QM(dx,s),QI(y)+QL(5,10)+QM(dy,s),fur?lScale(c,256+QT(u*70)):c,a,thr);}   /* fur tips catch the light */
+      lushDab(QI(x)+QL(5,10)+QM(dx,s),QI(y)+QL(5,10)+QM(dy,s),fur?lScale(c,256+QT(u*20)):c,a,thr);}   /* fur tips catch a little light */
   }
 }
 /* polygon lens flare when the sun is on screen and not blocked */
@@ -3947,7 +3947,7 @@ static void drawHare(const Critter*c){
   part3(root,0,QL(5,100),-QL(5,100),QL(18,100),QL(8,100),QL(22,100),TX_FLAT,f);
 }
 static void drawCritters(void){
-  static const int FURMM[SP_COUNT]={320,50,90,120,80,70,55,25,50,80,45};   /* fur length in mm at full size */
+  static const int FURMM[SP_COUNT]={90,20,45,45,30,25,22,10,18,30,22};   /* fur length in mm at full size */
   for(int i=0;i<nCrit;i++){const Critter*c=&crit[i];const q32 d=hyp2(c->x-CX,c->z-CZ);lushFurLen(QT(QM(QI(FURMM[c->sp]),c->sc)));lShade=lcAt(c->x,c->z);
     switch(c->sp){
       case SP_MAMMOTH:if(d<QI(80)){setWire(QI(220),QI(170),QI(110));drawMammoth(c);}break;
