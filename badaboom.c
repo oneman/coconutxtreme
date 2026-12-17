@@ -860,6 +860,7 @@ static int chWorld=0; /* which slipgate world inCh means: 0 Chambord, 1 the Tall
 static q32 trTerr(q32 x,q32 z);static void trUpdate(q32 dt);static void trRender(void);static void trHUD(q32 c0,q32 y0,q32 cw,q32 span);static void trUse(void);static int trHold(void);
 static q32 chGround(q32 x,q32 z,q32 feet);static q32 chPush(q32 x,q32 z,q32 feet,q32*ox,q32*oz);
 static int bBuild=0;static q32 beachH(q32 x,q32 z);   /* the beach south of the map (PEACE) */
+static int mcBuildF=0,mcTgt=-1;static q32 mcH(q32 x,q32 z);   /* the south coast street circuit past z < 0 (PEACE) */
 typedef struct{q32 x,z,r,y0,y1;}Canopy;
 static Canopy canopies[1024];static int nCanopies=0;
 typedef struct{char n[40];q32 x,z;}Poi;
@@ -877,6 +878,7 @@ static int roadX=0,roadZ=0;static q32 spawnX=QI(96),spawnZ=QI(20);
 static int cellAt(q32 x,q32 z){const int cx=QT(qfloor(x/CELL)),cz=QT(qfloor(z/CELL));if(cx<0||cz<0||cx>=N||cz>=N)return -1;return cz*N+cx;}
 static q32 terrainH(q32 x,q32 z){
   if(z>=QI(WORLD)&&(peace||bBuild))return beachH(x,z);
+  if(z<0&&(peace||mcBuildF))return mcH(x,z);
   x=clampd(x,0,QI(WORLD)-QL(1,1000));z=clampd(z,0,QI(WORLD)-QL(1,1000));
   const q32 gx=x/CELL,gz=z/CELL;const int ix=QT(qfloor(gx)),iz=QT(qfloor(gz));const q32 fx=gx-QI(ix),fz=gz-QI(iz);const int i=iz*NV+ix;
   const q32 h00=hgt[i],h10=hgt[i+1],h01=hgt[i+NV],h11=hgt[i+NV+1];
@@ -893,6 +895,9 @@ typedef struct{int k,pc;q32 x,z,hx,hz,c,s,r,top;}Coll;   /* pc: only solid in PE
 static Coll*cols=NULL;static int nCols=0,capCols=0;
 typedef struct{int*v;int n,cap;}IList;
 static IList cgrid[CGN*CGN];
+#define MCGX (WORLD/CG+1)
+#define MCGZ (340/CG+1)
+static IList mcgrid[MCGX*MCGZ];   /* PEACE colliders past the south edge (z < 0) */
 static void addCol(Coll k){
   if(nCols==capCols){capCols=capCols?capCols*2:256;cols=realloc(cols,sizeof(Coll)*capCols);}
   const int id=nCols;cols[nCols++]=k;
@@ -901,7 +906,7 @@ static void addCol(Coll k){
   for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){IList*l=&cgrid[z*CGN+x];if(l->n==l->cap){l->cap=l->cap?l->cap*2:8;l->v=realloc(l->v,sizeof(int)*l->cap);}l->v[l->n++]=id;}
 }
 static const IList EMPTYL={0};
-static const IList*colsNear(q32 x,q32 z){const int gx=QT(qfloor(x/CG)),gz=QT(qfloor(z/CG));if(gx<0||gz<0||gx>=CGN||gz>=CGN)return &EMPTYL;return &cgrid[gz*CGN+gx];}
+static const IList*colsNear(q32 x,q32 z){const int gx=QT(qfloor(x/CG)),gz=QT(qfloor(z/CG));if(gz<0&&gx>=0&&gx<MCGX&&-1-gz<MCGZ)return &mcgrid[(-1-gz)*MCGX+gx];if(gx<0||gz<0||gx>=CGN||gz>=CGN)return &EMPTYL;return &cgrid[gz*CGN+gx];}
 static void addBoxCol(q32 x,q32 z,q32 hx,q32 hz,q32 yaw,q32 top){addCol((Coll){.k=1,.x=x,.z=z,.hx=hx,.hz=hz,.c=qcos(yaw),.s=qsin(yaw),.top=top});}
 static void addCircCol(q32 x,q32 z,q32 r,q32 top){addCol((Coll){.k=0,.x=x,.z=z,.r=r,.top=top});}
 static int insideCol(const Coll*k,q32 x,q32 z,q32 pad){if(k->pc&&!peace)return 0;const q32 dx=x-k->x,dz=z-k->z;if(k->k==0)return QM(dx,dx)+QM(dz,dz)<QM((k->r+pad),(k->r+pad));
@@ -1351,6 +1356,7 @@ static void rideUpdate(q32 dt);
 static int bRace,nSki; /* jet ski race state (beach section) */
 static int pTgtB=-1;static int beachTarget(q32 best);static void beachUse(int k);static void beachUpdate(q32 dt);static void drawBeach(void);
 static void beachBuild(void);static void beachOff(void);static void beachReset(void);
+static void mcBuild(void);static void mcOff(void);static void mcReset(void);static void mcUpdate(q32 dt);static void mcDraw(void);static int mcTarget(q32 best);static void mcUse(void);static int mcIn;
 
 enum{KC_W,KC_A,KC_S,KC_D,KC_Q,KC_E,KC_F,KC_UP,KC_DOWN,KC_LEFT,KC_RIGHT,KC_LSHIFT,KC_RSHIFT,KC_SPACE,KC_COUNT};
 static int K[KC_COUNT];
@@ -1418,7 +1424,7 @@ static q32 pushOut(q32 x,q32 z,q32 feet,q32*ox,q32*oz){
   *ox=bx;*oz=bz;return top;
 }
 static void moveH(q32 dx,q32 dz){
-  q32 nx=clampd(PL.x+dx,QI(1),QI(WORLD-1)),nzz=clampd(PL.z+dz,QI(1),QI(peace?WORLD+36:WORLD-1));
+  q32 nx=clampd(PL.x+dx,QI(1),QI(WORLD-1)),nzz=clampd(PL.z+dz,QI(peace?-326:1),QI(peace?WORLD+36:WORLD-1));
   if(inCh){nx=PL.x+dx;nzz=PL.z+dz;const q32 r=hyp2(nx,nzz);if(r>QI(300)){nx=QM(nx,QD(QI(300),r));nzz=QM(nzz,QD(QI(300),r));}}
   q32 l=hyp2(dx,dz);if(l==0)l=QI(1);
   const q32 top=pushOut(nx,nzz,PL.y,&nx,&nzz);
@@ -1442,6 +1448,7 @@ static void updatePlayer(q32 dt){
   if(pRide>=0){rideUpdate(dt);return;}
   if(trHold())return;   /* on a vine, a zip line or the slide, or at a synth rack */
   if(peace&&bRace&&nSki){PL.vx=PL.vz=PL.vy=0;PL.jumpBuf=0;return;} /* on a jet ski: raceUpdate drives you */
+  if(peace&&mcIn){PL.vx=PL.vz=PL.vy=0;PL.jumpBuf=0;return;} /* in the F1 car: mcUpdate drives you */
   if(pSit){if(K[KC_W]||K[KC_A]||K[KC_S]||K[KC_D]||K[KC_UP]||K[KC_DOWN]||PL.jumpBuf>0){pSit=0;PL.crouch=0;PL.jumpBuf=0;}
     else{PL.vx=PL.vz=0;PL.ch+=QM((QI(1)-PL.ch),mind(QI(1),dt*10));PL.bobAmt=0;return;}}
   PL.yaw+=QM((((K[KC_RIGHT]||K[KC_E])?1:0)-((K[KC_LEFT]||K[KC_Q])?1:0))*QL(22,10),dt);
@@ -2066,7 +2073,7 @@ static void drawDynamic(void){
     }
   }
   if(peace)drawPeace();
-  if(thirdPerson&&gstate!=GS_MENU)drawSoldier();
+  if(thirdPerson&&gstate!=GS_MENU&&!(peace&&mcIn))drawSoldier();
 }
 static void drawBlended(void){
   /* rotor blur discs + ground shadows (darken), impact rings (additive) */
@@ -3972,6 +3979,7 @@ static void gWant(Gard*g){
 static void peaceUse(void){
   if(pRide>=0){critDismount();return;}
   if(pSit){pSit=0;PL.crouch=0;return;}
+  if(mcIn||mcTgt>=0){mcUse();return;}
   if(pTgtB>=0){beachUse(pTgtB);return;}
   if(pTgtC>=0){critUse(pTgtC);return;}
   if(pTgtG>=0){Gard*g=&gard[pTgtG];g->st=3;g->t=0;g->talkYaw=qatan2(PL.x-g->x,PL.z-g->z);char b[160];
@@ -4017,7 +4025,7 @@ static void peaceEat(void){
   char b[64];if(best==IT_MILK)snprintf(b,sizeof b,"DRANK A JUG OF MILK");else snprintf(b,sizeof b,best==IT_HONEY?"A SPOON OF HONEY":"ATE %s %s",best==IT_EGG?"AN":"A",ITM[best].one);toast(b,0xffffe08a,QL(14,10));
 }
 static void peaceTarget(void){
-  pTgt=-1;pTgtG=-1;pTgtC=-1;pTgtB=-1;pPrompt[0]=0;if(!PL.alive)return;
+  pTgt=-1;pTgtG=-1;pTgtC=-1;pTgtB=-1;mcTgt=-1;pPrompt[0]=0;if(!PL.alive)return;
   if(pRide>=0){snprintf(pPrompt,sizeof pPrompt,"*F* get off \xc2\xb7 W/S walk \xc2\xb7 A/D turn");return;}
   q32 best=QHUGE;const q32 fx=qsin(PL.yaw),fz=qcos(PL.yaw);
   for(int i=0;i<nPth;i++){const PThing*t=&pth[i];const q32 dx=t->x-PL.x,dz=t->z-PL.z,d=hyp2(dx,dz),e=d-t->r;if(e>QL(17,10)||qabs(t->y-PL.y)>QL(25,10))continue;
@@ -4027,6 +4035,7 @@ static void peaceTarget(void){
   for(int i=0;i<nCrit;i++){const Critter*c=&crit[i];if(c->sp==SP_BIRD)continue;const q32 dx=c->x-PL.x,dz=c->z-PL.z,d=hyp2(dx,dz),e=d-QM(SPD[c->sp].rad,c->sc);if(e>QL(15,10))continue;
     const q32 al=d>QL(1,100)?QD((QM(dx,fx)+QM(dz,fz)),d):QI(1);if(al<QL(3,10)&&e>QL(3,10))continue;const q32 sc=e+QM((QI(1)-al),QL(12,10));if(sc<best){best=sc;pTgtC=i;pTgt=-1;pTgtG=-1;}}
   if(pSit){snprintf(pPrompt,sizeof pPrompt,"*F* stand up");return;}
+  if(mcTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;pTgtB=-1;return;}
   if(beachTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;return;}
   if(pTgtC>=0){critPrompt(&crit[pTgtC]);return;}
   if(pTgtG>=0){const Gard*g=&gard[pTgtG];
@@ -5016,6 +5025,7 @@ static void updatePeace(q32 dt){
     addPart((Part){.k=1,.x=t->x+t->sp[0][0],.y=t->y+QL(13,10),.z=t->z+t->sp[0][2],.vx=rnd(-QL(5,100),QL(5,100)),.vy=rnd(QL(3,10),QL(5,10)),.vz=rnd(-QL(5,100),QL(5,100)),.life=QI(2),.max=QI(2),.size=rnd(QL(4,100),QL(7,100)),.rot=rnd(0,TAU),.rv=QL(3,10),.grow=QL(6,10)});}
   critUpdate(dt);
   beachUpdate(dt);
+  mcUpdate(dt);
   peaceTarget();
 }
 
@@ -5099,8 +5109,646 @@ static void drawPeace(void){
   for(int i=0;i<nGard;i++)if(hyp2(gard[i].x-CX,gard[i].z-CZ)<QI(70)){lShade=lcAt(gard[i].x,gard[i].z);drawGardener(&gard[i]);}lShade=256;
   lushFur(LC_FUR);setWire(QI(255),QI(240),QI(200));for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<QI(50))drawHen(&hens[i]);lushFur(0);
   drawBeach();
+  mcDraw();
   sgDraw();tgDraw();
 }
+
+/* =====================================================================
+ *  THE SOUTH COAST (PEACE, C only). Past the south edge (z < 0, SOUTH on
+ *  the compass) the land drops to a harbour town with a Monaco-style
+ *  street circuit: the start/finish straight with the pits and a
+ *  grandstand, Sainte Devote, the climb up Beau Rivage, Massenet and
+ *  Casino Square, down Mirabeau to the Grand Hotel hairpin, Portier, the
+ *  tunnel along the sea, the chicane, Tabac, the swimming pool esses,
+ *  La Rascasse and Anthony Noghes. The harbour is full of yachts; the
+ *  palace sits on the Rock. Six F1 cars run on soft tyres: five AI
+ *  drivers lap all day, the sixth is yours (F in its pit box), and the
+ *  race marshal starts a 3-lap Grand Prix with five red lights.
+ *  Everything static goes into the PEACE lists and the colliders into
+ *  their own grid (mcgrid), so war frames do not change.
+ * ===================================================================== */
+#define MCX1 192
+#define MCZ1 330
+#define MCGS 2
+#define MCGW (MCX1/MCGS+1)
+#define MCGD (MCZ1/MCGS+1)
+#define MCNM 1400
+#define MCHW QL(55,10)          /* half width of the road */
+#define MCNC 6                  /* cars: 0 is yours */
+#define MCLAPS 3
+static q32 mcHg[MCGW*MCGD],mcGu[MCGW*MCGD];static int mcGridOK=0,mcBuilt=0;
+static q32 mcX[MCNM],mcZ[MCNM],mcY[MCNM],mcTX[MCNM],mcTZ[MCNM],mcK[MCNM],mcV[MCNM],mcRL[MCNM];
+static uint8_t mcSec[MCNM],mcTun[MCNM];
+static int mcN=0,mcS0=0;static q32 mcLen=QI(1),mcDS=QI(1),mcS0p=0;
+static const short MCP[][2]={{40,-240},{40,-200},{40,-165},{41,-140},{46,-127},{58,-119},{80,-104},{102,-88},{116,-76},{124,-66},{126,-56},{132,-48},{140,-47},{146,-53},
+  {146,-66},{145,-84},{144,-106},{144,-120},{147,-130},{153,-133},{159,-129},{161,-120},{161,-108},{164,-100},{172,-97},{178,-102},{180,-114},{180,-140},
+  {178,-175},{174,-210},{166,-238},{154,-256},{142,-266},{134,-272},{124,-271},{112,-268},{100,-270},{90,-266},{82,-272},{72,-272},{66,-266},{60,-270},
+  {54,-276},{47,-273},{44,-264},{41,-252}};
+#define MCNP ((int)(sizeof MCP/sizeof MCP[0]))
+static const uint8_t MCPS[MCNP]={0,0,0,0,1,1,2,2,2,3,3,4,4,5,5,5,5,6,6,6,6,7,7,7,7,8,8,9,9,9,9,9,10,10,10,11,11,12,12,12,12,12,13,13,14,14};
+static const char*MCSN[15]={"START / FINISH","SAINTE DEVOTE","BEAU RIVAGE","MASSENET","CASINO SQUARE","MIRABEAU","GRAND HOTEL HAIRPIN","MIRABEAU BAS","PORTIER","THE TUNNEL",
+  "NOUVELLE CHICANE","TABAC","SWIMMING POOL","LA RASCASSE","ANTHONY NOGHES"};
+typedef struct{q32 x,z,y,yaw,v,steer,sIn,s,u,tu,skill,rpm,tw,tt,skid,pitch,roll,alat,lapT,best,last,finT,engT,skidT,wallCd,shift,pn;int hint,gear,lap,fin,place,parked;}F1;
+static F1 mcc[MCNC];
+static const q32 MCLIV[MCNC][3]={{QI(1),QL(80,100),QL(4,100)},{QL(80,100),QL(5,100),QL(8,100)},{QL(78,100),QL(80,100),QL(83,100)},{QI(1),QL(48,100),0},{QL(8,100),QL(13,100),QL(42,100)},{0,QL(45,100),QL(30,100)}};
+static const q32 MCHEL[MCNC][3]={{QL(15,100),QL(60,100),QI(1)},{QI(1),QI(1),QI(1)},{QL(1,10),QL(1,10),QL(12,100)},{QL(2,10),QL(55,100),QI(1)},{QI(1),QL(85,100),QL(1,10)},{QI(1),QI(1),QI(1)}};
+static const char*MCDN[MCNC]={"YOU","MARCHETTI","BRANDT","OKAFOR","NAKAMURA","VASQUEZ"};
+static const q32 MCSK[MCNC]={QI(1),QL(95,100),QL(93,100),QL(96,100),QL(91,100),QL(94,100)};
+static int mcIn=0,mcRace=0,mcSeen=0,mcLit=0,mcPlace=0,mcLapOn=0,mcFar=0,mcPH=-1,mcPedOn=0;
+static q32 mcT=0,mcRT=0,mcGoT=0,mcRaceT=0,mcEndT=0,mcBest=0,mcCY=0,mcSplashT=0,mcBumpT=0,mcPS=0,mcPU=0;
+static q32 mcMX,mcMZ,mcMY,mcMYaw;   /* the race marshal */
+static Mesh M_F1B,M_F1C,M_F1W;
+
+static Col3 mcol(int tex,int r,int g,int b){const q32*A=LUSHC[tex];return CL(QD(QI(r),maxd(QI(8),A[0])),QD(QI(g),maxd(QI(8),A[1])),QD(QI(b),maxd(QI(8),A[2])));}
+static void mcAdd(MB*mb){addStaticTo(mb,I3,&PSTv,&nPST,&capPST);}
+static void mcAddCol(Coll k){
+  if(nCols==capCols){capCols=capCols?capCols*2:256;cols=realloc(cols,sizeof(Coll)*capCols);}
+  const int id=nCols;k.pc=1;cols[nCols++]=k;
+  const q32 rad=(k.k?hyp2(k.hx,k.hz):k.r)+QL(12,10);
+  const int x0=clampi(QT(qfloor((k.x-rad)/CG)),0,MCGX-1),x1=clampi(QT(qfloor((k.x+rad)/CG)),0,MCGX-1);
+  const int z0=clampi(-1-QT(qfloor((k.z+rad)/CG)),0,MCGZ-1),z1=clampi(-1-QT(qfloor((k.z-rad)/CG)),0,MCGZ-1);
+  for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){IList*l=&mcgrid[z*MCGX+x];if(l->n==l->cap){l->cap=l->cap?l->cap*2:8;l->v=realloc(l->v,sizeof(int)*l->cap);}l->v[l->n++]=id;}
+}
+static void mcBoxCol(q32 x,q32 z,q32 hx,q32 hz,q32 yaw,q32 top){mcAddCol((Coll){.k=1,.x=x,.z=z,.hx=hx,.hz=hz,.c=qcos(yaw),.s=qsin(yaw),.top=top});}
+static void mcCircCol(q32 x,q32 z,q32 r,q32 top){mcAddCol((Coll){.k=0,.x=x,.z=z,.r=r,.top=top});}
+
+/* ---- the land: the main world's edge, the hill with the casino, the Rock, the harbour, the sea ---- */
+static q32 mcHarbSD(q32 x,q32 z){const q32 qx=maxd(qabs(x-QI(94))-QI(24),0),qz=maxd(qabs(z+QI(197))-QI(45),0);return hyp2(qx,qz)-QI(10);}
+static q32 mcBase(q32 x,q32 z,int harb){
+  const q32 e=terrainH(clampd(x,0,QI(WORLD)-QL(1,1000)),0);
+  const q32 hill=bSS(QI(100),QI(30),hyp2(x-QI(150),z+QI(70)));
+  q32 h=QL(12,10)+QM(QI(9),hill)+QM(QI(3),bSS(QI(-160),QI(-30),z));
+  h=lerp(e,h,bSS(0,QI(-40),z));
+  h=lerp(h,-QI(4),bSS(QI(-283),QI(-298),z));
+  h=lerp(h,-QI(4),bSS(QL(1885,10),QL(1915,10),x));
+  {const q32 k=QM(QM(bSS(QI(31),QI(19),x),bSS(QI(-249),QI(-261),z)),bSS(QI(-334),QI(-322),z));h=lerp(h,QI(22)+QM(QL(15,10),qsin(QM(x,QL(3,10)))),k);}
+  if(harb)h=lerp(h,-QL(32,10),bSS(-QL(5,10),-QL(25,10),mcHarbSD(x,z)));
+  return h;
+}
+static q32 mcH(q32 x,q32 z){
+  if(!mcGridOK)return mcBase(x,z,1);
+  const q32 gx=clampd(x,0,QI(MCX1)-QL(1,1000))/MCGS,gz=clampd(-z,0,QI(MCZ1)-QL(1,1000))/MCGS;
+  const int ix=QT(gx),iz=QT(gz);const q32 fx=gx-QI(ix),fz=gz-QI(iz);const q32*r0=mcHg+iz*MCGW+ix,*r1=r0+MCGW;
+  if(fx>=fz)return r0[0]+QM(r0[1]-r0[0],fx)+QM(r1[1]-r0[1],fz);
+  return r0[0]+QM(r1[1]-r1[0],fx)+QM(r1[0]-r0[0],fz);
+}
+
+/* ---- the track: a closed Catmull-Rom spline through MCP, resampled every metre ---- */
+static void mcCR(const q32*p0,const q32*p1,const q32*p2,const q32*p3,q32 t,q32*o){const q32 t2=QM(t,t),t3=QM(t2,t);
+  for(int k=0;k<2;k++)o[k]=(2*p1[k]+QM(p2[k]-p0[k],t)+QM(2*p0[k]-5*p1[k]+4*p2[k]-p3[k],t2)+QM(3*p1[k]-p0[k]-3*p2[k]+p3[k],t3))/2;}
+static q32 mcWrap(q32 d){if(d>mcLen/2)d-=mcLen;if(d<-mcLen/2)d+=mcLen;return d;}
+static q32 mcRel(q32 s){q32 r=s-mcS0p;if(r<0)r+=mcLen;if(r>=mcLen)r-=mcLen;return r;}
+static void mcAt(q32 s,q32*x,q32*z,q32*y,q32*tx,q32*tz){
+  s=qmod(s,mcLen);if(s<0)s+=mcLen;const q32 g=QD(s,mcDS);int k=QT(g);if(k>=mcN)k=mcN-1;if(k<0)k=0;const q32 f=g-QI(k);const int k1=(k+1)%mcN;
+  if(x)*x=lerp(mcX[k],mcX[k1],f);if(z)*z=lerp(mcZ[k],mcZ[k1],f);if(y)*y=lerp(mcY[k],mcY[k1],f);if(tx)*tx=lerp(mcTX[k],mcTX[k1],f);if(tz)*tz=lerp(mcTZ[k],mcTZ[k1],f);}
+static void mcProj(q32 x,q32 z,int*hint,q32*s,q32*u){
+  int bi=0;q32 bd=QHUGE;
+  if(*hint<0||*hint>=mcN){for(int k=0;k<mcN;k++){const q32 dx=x-mcX[k],dz=z-mcZ[k],d=QM(dx,dx)+QM(dz,dz);if(d<bd){bd=d;bi=k;}}}
+  else for(int o=-14;o<=14;o++){const int k=(*hint+o+mcN)%mcN;const q32 dx=x-mcX[k],dz=z-mcZ[k],d=QM(dx,dx)+QM(dz,dz);if(d<bd){bd=d;bi=k;}}
+  *hint=bi;const q32 dx=x-mcX[bi],dz=z-mcZ[bi];
+  if(u)*u=QM(dx,mcTZ[bi])-QM(dz,mcTX[bi]);
+  if(s){q32 a=mcDS*bi+QM(dx,mcTX[bi])+QM(dz,mcTZ[bi]);if(a<0)a+=mcLen;if(a>=mcLen)a-=mcLen;*s=a;}
+}
+static void mcSmooth(q32*a,int r,int passes){static q32 t[MCNM];for(int p=0;p<passes;p++){for(int k=0;k<mcN;k++){q32 s=0;for(int o=-r;o<=r;o++)s+=a[(k+o+mcN)%mcN];t[k]=s/(2*r+1);}memcpy(a,t,sizeof(q32)*mcN);}}
+static void mcTrack(void){
+  q32 P[MCNP][2];for(int i=0;i<MCNP;i++){P[i][0]=QI(MCP[i][0]);P[i][1]=QI(MCP[i][1]);}
+  enum{SUB=16};static q32 D[MCNP*SUB+1][2],C[MCNP*SUB+1];static uint8_t DS[MCNP*SUB+1];int nd=0;
+  for(int i=0;i<MCNP;i++)for(int j=0;j<SUB;j++){mcCR(P[(i+MCNP-1)%MCNP],P[i],P[(i+1)%MCNP],P[(i+2)%MCNP],QI(j)/SUB,D[nd]);DS[nd]=(uint8_t)i;nd++;}
+  D[nd][0]=D[0][0];D[nd][1]=D[0][1];DS[nd]=0;
+  C[0]=0;for(int i=1;i<=nd;i++)C[i]=C[i-1]+hyp2(D[i][0]-D[i-1][0],D[i][1]-D[i-1][1]);
+  mcLen=C[nd];mcN=QT(mcLen);if(mcN>MCNM)mcN=MCNM;mcDS=QD(mcLen,QI(mcN));
+  int j=0;for(int k=0;k<mcN;k++){const q32 s=mcDS*k;while(j<nd-1&&C[j+1]<s)j++;const q32 f=QD(s-C[j],maxd(C[j+1]-C[j],QL(1,1000)));
+    mcX[k]=lerp(D[j][0],D[j+1][0],f);mcZ[k]=lerp(D[j][1],D[j+1][1],f);const int seg=DS[j];mcSec[k]=MCPS[seg];mcTun[k]=seg>=26&&seg<=30;}
+  for(int k=0;k<mcN;k++){const int a=(k+mcN-1)%mcN,b=(k+1)%mcN;q32 tx=mcX[b]-mcX[a],tz=mcZ[b]-mcZ[a];const q32 l=maxd(hyp2(tx,tz),QL(1,1000));mcTX[k]=QD(tx,l);mcTZ[k]=QD(tz,l);}
+  for(int k=0;k<mcN;k++){const int a=(k+mcN-1)%mcN,b=(k+1)%mcN;mcK[k]=QD(QM(mcTX[a],mcTZ[b])-QM(mcTZ[a],mcTX[b]),2*mcDS);}
+  mcSmooth(mcK,2,1);
+  /* heights: the land under the centreline, smoothed into gentle grades */
+  for(int k=0;k<mcN;k++)mcY[k]=mcBase(mcX[k],mcZ[k],0);
+  mcSmooth(mcY,10,4);for(int k=0;k<mcN;k++)mcY[k]=maxd(mcY[k],QL(12,10));
+  {q32 bd=QHUGE;for(int k=0;k<mcN;k++){const q32 d=hyp2(mcX[k]-QI(40),mcZ[k]+QI(205));if(d<bd){bd=d;mcS0=k;}}mcS0p=mcDS*mcS0;}
+  /* the AI's speed limit: grip (with downforce) in the corners, then braking zones before them */
+  for(int k=0;k<mcN;k++){const q32 K=qabs(mcK[k]);q32 lim=QI(84);if(K>QL(588,100000)+QL(2,10000)){const q32 v2=QD(QL(1568,100),K-QL(588,100000));if(v2<QI(7000))lim=mind(lim,qsqrt(v2));}mcV[k]=lim;}
+  for(int it=0;it<3;it++)for(int k=mcN-1;k>=0;k--){const int kn=(k+1)%mcN;mcV[k]=mind(mcV[k],qsqrt(QM(mcV[kn],mcV[kn])+QM(QI(48),mcDS)));}
+  /* racing line: towards the inside of each corner */
+  {static q32 ks[MCNM];memcpy(ks,mcK,sizeof(q32)*mcN);mcSmooth(ks,10,2);for(int k=0;k<mcN;k++)mcRL[k]=QM(clampd(QM(-ks[k],QI(90)),QI(-1),QI(1)),MCHW-QL(16,10));mcSmooth(mcRL,6,2);}
+}
+static void mcGrid(void){
+  for(int iz=0;iz<MCGD;iz++)for(int ix=0;ix<MCGW;ix++){const q32 x=QI(ix*MCGS),z=-QI(iz*MCGS);q32 h=mcBase(x,z,1);
+    int bi=0;q32 bd=QHUGE;for(int k=0;k<mcN;k+=2){const q32 dx=x-mcX[k],dz=z-mcZ[k],d=QM(dx,dx)+QM(dz,dz);if(d<bd){bd=d;bi=k;}}
+    q32 u;mcProj(x,z,&bi,NULL,&u);const q32 au=qabs(u);mcGu[iz*MCGW+ix]=au;
+    if(au<MCHW+QI(12)){const q32 ry=mcY[bi],rp=au<MCHW+QL(3,10)?ry-QL(4,100):ry+QL(1,10);h=lerp(rp,h,bSS(MCHW+QL(35,10),MCHW+QI(11),au));}
+    h=lerp(h,-QI(4),QM(bSS(QL(1885,10),QL(1915,10),x),bSS(MCHW+QL(25,10),MCHW+QL(55,10),au)));   /* the sea wall past the tunnel */
+    mcHg[iz*MCGW+ix]=h;}
+  mcGridOK=1;
+}
+static void mcGroundMesh(void){
+  const Col3 PAV=mcol(TX_CONC,200,192,178),PAV2=mcol(TX_CONC,186,178,166),GR=mcol(TX_GRASS,96,150,70),GR2=mcol(TX_GRASS,80,134,62),SAND=mcol(TX_SAND,214,198,160),SEA=mcol(TX_SAND,120,116,96),ROCK=mcol(TX_CONC,168,148,118),QUAY=mcol(TX_CONC,176,170,158);
+  for(int cz=0;cz<MCGD-1;cz+=8)for(int cx=0;cx<MCGW-1;cx+=8){MB mb;mbInit(&mb,QI(32));
+    for(int iz=cz;iz<cz+8&&iz<MCGD-1;iz++)for(int ix=cx;ix<cx+8&&ix<MCGW-1;ix++){
+      const int i00=iz*MCGW+ix,i10=i00+1,i01=i00+MCGW,i11=i01+1;
+      if(maxd(maxd(mcGu[i00],mcGu[i10]),maxd(mcGu[i01],mcGu[i11]))<MCHW-QL(3,10))continue;   /* the road covers it */
+      const q32 x0=QI(ix*MCGS),x1=x0+QI(MCGS),z0=-QI(iz*MCGS),z1=z0-QI(MCGS),h00=mcHg[i00],h10=mcHg[i10],h01=mcHg[i01],h11=mcHg[i11];
+      const q32 hm=(h00+h10+h01+h11)/4,hx=maxd(maxd(h00,h10),maxd(h01,h11)),hn=mind(mind(h00,h10),mind(h01,h11)),xm=x0+QI(1),zm=z0-QI(1),au=mind(mind(mcGu[i00],mcGu[i10]),mind(mcGu[i01],mcGu[i11]));
+      const q32 j=QI(1)+QM(QL(6,100),hash2(ix,iz,612)-QL(5,10));Col3 c;int tex=TX_CONC;
+      if(hm<-QL(15,10)){c=SEA;tex=TX_SAND;}
+      else if(hx-hn>QL(18,10)&&mcHarbSD(xm,zm)<QI(3)){c=QUAY;}
+      else if(hm<QL(7,10)){c=SAND;tex=TX_SAND;}
+      else if(xm<QI(32)&&zm<QI(-248)&&hm>QI(4)){c=ROCK;if(hx-hn<QI(1)){c=GR2;tex=TX_GRASS;}}
+      else if(au<MCHW+QL(45,10)||mcHarbSD(xm,zm)<QI(9))c=PAV;
+      else if(hash2(ix/3,iz/3,613)<QL(55,100))c=((ix+iz)&1)?PAV:PAV2;
+      else{c=hash2(ix,iz,614)<QL(5,10)?GR:GR2;tex=TX_GRASS;}
+      c=CL(QM(c.r,j),QM(c.g,j),QM(c.b,j));
+      mbQuadN(&mb,V(x0,h00,z0),V(x1,h10,z0),V(x1,h11,z1),V(x0,h01,z1),tex,c,V(0,QI(1),0),0);
+      if(ix==MCGW-2&&hx>-QI(4))mbQuadN(&mb,V(x1,h10,z0),V(x1,h11,z1),V(x1,-QI(5),z1),V(x1,-QI(5),z0),TX_CONC,QUAY,V(QI(1),0,0),0);
+      if(iz==MCGD-2&&hx>-QI(4))mbQuadN(&mb,V(x0,h01,z1),V(x1,h11,z1),V(x1,-QI(5),z1),V(x0,-QI(5),z1),TX_CONC,ROCK,V(0,0,QI(-1)),0);
+    }
+    mcAdd(&mb);}
+}
+
+/* ---- road, kerbs, barriers, the tunnel, start line and grid ---- */
+static V3 mcRP(int k,q32 u,q32 dy){return V(mcX[k]+QM(u,mcTZ[k]),mcY[k]+dy,mcZ[k]-QM(u,mcTX[k]));}
+static V3 mcSP(q32 s,q32 u,q32 dy){q32 x,z,y,tx,tz;mcAt(s,&x,&z,&y,&tx,&tz);return V(x+QM(u,tz),y+dy,z-QM(u,tx));}
+static void mcStrip(MB*mb,int a,int b,q32 u0,q32 u1,q32 dy,int tex,Col3 c){mbQuadN(mb,mcRP(a,u0,dy),mcRP(a,u1,dy),mcRP(b,u1,dy),mcRP(b,u0,dy),tex,c,V(0,QI(1),0),0);}
+static void mcQuadS(MB*mb,q32 s0,q32 s1,q32 u0,q32 u1,q32 dy,int tex,Col3 c){mbQuadN(mb,mcSP(s0,u0,dy),mcSP(s0,u1,dy),mcSP(s1,u1,dy),mcSP(s1,u0,dy),tex,c,V(0,QI(1),0),0);}
+/* an upright slab from a to b (on the ground), th thick and h tall */
+static void mcSlab(MB*mb,V3 a,V3 b,q32 th,q32 h,int tex,Col3 c){
+  const q32 dx=b.v[0]-a.v[0],dz=b.v[2]-a.v[2],l=maxd(hyp2(dx,dz),QL(1,1000)),nx=QM(QD(dz,l),th/2),nz=QM(QD(-dx,l),th/2);
+  const V3 P[8]={V(a.v[0]-nx,a.v[1],a.v[2]-nz),V(a.v[0]+nx,a.v[1],a.v[2]+nz),V(b.v[0]+nx,b.v[1],b.v[2]+nz),V(b.v[0]-nx,b.v[1],b.v[2]-nz),
+    V(a.v[0]-nx,a.v[1]+h,a.v[2]-nz),V(a.v[0]+nx,a.v[1]+h,a.v[2]+nz),V(b.v[0]+nx,b.v[1]+h,b.v[2]+nz),V(b.v[0]-nx,b.v[1]+h,b.v[2]-nz)};
+  mbQuadN(mb,P[0],P[3],P[7],P[4],tex,c,V(-dz,0,dx),0);mbQuadN(mb,P[1],P[2],P[6],P[5],tex,c,V(dz,0,-dx),0);mbQuadN(mb,P[4],P[5],P[6],P[7],tex,c,V(0,QI(1),0),0);
+  mbQuadN(mb,P[0],P[1],P[5],P[4],tex,c,V(-dx,0,-dz),0);mbQuadN(mb,P[3],P[2],P[6],P[7],tex,c,V(dx,0,dz),0);}
+static const short MCAD[8][3]={{236,236,232},{30,80,170},{206,32,34},{240,200,40},{20,120,70},{236,236,232},{90,90,96},{230,110,20}};
+static void mcRoadMesh(void){
+  const q32 hw=MCHW;const Col3 AS=mcol(TX_CONC,66,68,74),AST=mcol(TX_CONC,46,46,50),KR=mcol(TX_FLAT,206,32,34),KW=mcol(TX_FLAT,236,236,232),LN=mcol(TX_FLAT,232,232,226),CURB=mcol(TX_CONC,178,174,166);
+  const Col3 TW=mcol(TX_CONC,150,146,138),TR=mcol(TX_CONC,96,94,92),STL=mcol(TX_FLAT,170,174,180);
+  for(int c0=0;c0<mcN;c0+=24){MB mb;mbInit(&mb,QI(32));
+    for(int k=c0;k<c0+24&&k<mcN;k+=2){const int b=k+2>=mcN?0:k+2,tun=mcTun[k],kerb=maxd(qabs(mcK[k]),qabs(mcK[b]))>QL(14,1000)&&!tun;
+      mcStrip(&mb,k,b,-hw+QL(9,10),hw-QL(9,10),QL(3,100),TX_CONC,tun?AST:AS);
+      for(int sd=-1;sd<=1;sd+=2){const q32 ua=sd*(hw-QL(9,10)),ub=sd*hw;
+        if(kerb)mcStrip(&mb,k,b,ua,ub,QL(5,100),TX_FLAT,((k/2)&1)?KR:KW);
+        else{mcStrip(&mb,k,b,ua,ub,QL(3,100),TX_CONC,tun?AST:AS);mcStrip(&mb,k,b,sd*(hw-QL(5,10)),sd*(hw-QL(35,100)),QL(45,1000),TX_FLAT,LN);}
+        mcStrip(&mb,k,b,ub,sd*(hw+QL(5,10)),QL(9,100),TX_CONC,CURB);
+        const q32 u=sd*(hw+QL(75,100));
+        if(tun){mcSlab(&mb,mcRP(k,u,0),mcRP(b,u,0),QL(4,10),QL(62,10),TX_CONC,TW);}
+        else{const short*A=MCAD[((k/14)+(sd>0?3:0))%8];const Col3 ad=((k/14)&1)?STL:mcol(TX_FLAT,A[0],A[1],A[2]);
+          mcSlab(&mb,mcRP(k,u,QL(38,100)),mcRP(b,u,QL(38,100)),QL(1,10),QL(6,10),TX_FLAT,ad);
+          if(k%4==0)mcSlab(&mb,mcRP(k,u+sd*QL(12,100),0),mcRP(k+1<mcN?k+1:0,u+sd*QL(12,100),0),QL(12,100),QL(95,100),TX_FLAT,STL);}
+        if(k%4==0){const int m=(k+2)%mcN;const V3 p=mcRP(m,u,0);mcBoxCol(p.v[0],p.v[2],tun?QL(3,10):QL(15,10)/10,QL(21,10),qatan2(mcTX[m],mcTZ[m]),mcY[m]+(tun?QL(67,10):QI(1)));}}
+      if(tun){const V3 a=mcRP(k,-hw-QL(95,100),QL(62,10)),bb=mcRP(k,hw+QL(95,100),QL(62,10)),cc=mcRP(b,hw+QL(95,100),QL(62,10)),d=mcRP(b,-hw-QL(95,100),QL(62,10));
+        mbQuadN(&mb,a,bb,cc,d,TX_CONC,TR,V(0,QI(-1),0),0);const q32 up=QL(5,10);
+        mbQuadN(&mb,V(a.v[0],a.v[1]+up,a.v[2]),V(bb.v[0],bb.v[1]+up,bb.v[2]),V(cc.v[0],cc.v[1]+up,cc.v[2]),V(d.v[0],d.v[1]+up,d.v[2]),TX_CONC,TW,V(0,QI(1),0),0);}
+    }
+    mcAdd(&mb);}
+  /* start line, grid slots, your pit box, the gantry */
+  {MB mb;mbInit(&mb,QI(32));const Col3 BK=mcol(TX_FLAT,30,30,32),YL=mcol(TX_FLAT,240,200,40);
+    for(int r=0;r<2;r++)for(int q=0;q<22;q++){const q32 u0=-hw+QM(QI(q),QL(5,10));mcQuadS(&mb,mcS0p-QL(5,10)+QM(QI(r),QL(5,10)),mcS0p+QM(QI(r),QL(5,10)),u0,u0+QL(5,10),QL(5,100),TX_FLAT,((q+r)&1)?KW:BK);}
+    for(int g=0;g<MCNC;g++){const q32 s=mcS0p-QI(6)-QM(QI(g),QL(75,10))+QI(3),u=g&1?QL(23,10):-QL(23,10);
+      mcQuadS(&mb,s,s+QL(15,100),u-QL(11,10),u+QL(11,10),QL(5,100),TX_FLAT,KW);
+      for(int sd=-1;sd<=1;sd+=2)mcQuadS(&mb,s-QL(14,10),s,u+sd*QL(11,10)-QL(6,100),u+sd*QL(11,10)+QL(6,100),QL(5,100),TX_FLAT,KW);}
+    {const q32 s=mcS0p-QI(52),u=-QL(36,10);for(int sd=-1;sd<=1;sd+=2){mcQuadS(&mb,s-QI(3),s+QI(3),u+sd*QL(12,10)-QL(7,100),u+sd*QL(12,10)+QL(7,100),QL(5,100),TX_FLAT,YL);
+        mcQuadS(&mb,s+sd*QI(3)-QL(7,100),s+sd*QI(3)+QL(7,100),u-QL(12,10),u+QL(12,10),QL(5,100),TX_FLAT,YL);}}
+    {const V3 a=mcSP(mcS0p,-hw-QL(14,10),QL(63,10)),b=mcSP(mcS0p,hw+QL(14,10),QL(63,10));mcSlab(&mb,a,b,QL(6,10),QL(8,10),TX_FLAT,mcol(TX_FLAT,40,42,48));
+      for(int sd=-1;sd<=1;sd+=2){const V3 p=mcSP(mcS0p,sd*(hw+QL(12,10)),0),q=mcSP(mcS0p+QL(3,10),sd*(hw+QL(12,10)),0);mcSlab(&mb,p,q,QL(35,100),QL(71,10),TX_FLAT,mcol(TX_FLAT,50,52,58));}}
+    mcAdd(&mb);}
+}
+
+/* ---- the town ---- */
+static const short MCPAL[10][3]={{232,196,150},{236,206,180},{226,170,140},{240,226,190},{214,180,120},{236,234,224},{204,162,130},{222,200,170},{238,214,160},{216,190,196}};
+static void mcFace(MB*mb,int f,q32 off,q32 a0,q32 a1,q32 y0,q32 y1,int tex,Col3 c){
+  switch(f){case 0:mbQuadN(mb,V(a0,y0,off),V(a1,y0,off),V(a1,y1,off),V(a0,y1,off),tex,c,V(0,0,QI(1)),0);break;
+    case 1:mbQuadN(mb,V(a0,y0,-off),V(a1,y0,-off),V(a1,y1,-off),V(a0,y1,-off),tex,c,V(0,0,QI(-1)),0);break;
+    case 2:mbQuadN(mb,V(off,y0,a0),V(off,y0,a1),V(off,y1,a1),V(off,y1,a0),tex,c,V(QI(1),0,0),0);break;
+    default:mbQuadN(mb,V(-off,y0,a0),V(-off,y0,a1),V(-off,y1,a1),V(-off,y1,a0),tex,c,V(QI(-1),0,0),0);}}
+/* a Riviera block: pastel walls, a window grid, shutters, balconies and awnings on the street side, flat or tiled roof */
+static void mcBuilding(q32 cx,q32 cz,q32 hw,q32 hd,q32 yaw,int fl,int pal,int roof,int seed,q32 base,q32*oTop){
+  const q32 c=qcos(yaw),s=qsin(yaw);q32 gmin=QHUGE,gmax=-QHUGE;
+  for(int k=0;k<5;k++){const q32 lx=k==4?0:((k&1)?hw:-hw),lz=k==4?0:((k&2)?hd:-hd);const q32 g=terrainH(cx+QM(c,lx)+QM(s,lz),cz-QM(s,lx)+QM(c,lz));gmin=mind(gmin,g);gmax=maxd(gmax,g);}
+  const q32 g0=base>-QHUGE?base:gmin-QL(8,10),gf=base>-QHUGE?base:gmax+QL(1,10),FH=QL(31,10),top=gf+fl*FH;
+  MB mb;mbInit(&mb,QI(32));const short*P=MCPAL[pal%10];
+  const Col3 wall=mcol(TX_CONC,P[0],P[1],P[2]),trim=mcol(TX_CONC,242,238,228),glass=mcol(TX_FLAT,58,70,86),shop=mcol(TX_FLAT,36,40,48),stone=mcol(TX_CONC,190,182,168);
+  const Col3 shut=(seed&1)?mcol(TX_FLAT,70,116,84):mcol(TX_FLAT,104,128,146);
+  mbBox(&mb,-hw,g0,-hd,hw,top,hd,TX_CONC,wall,"b");
+  mbBox(&mb,-hw-QL(2,10),top-QL(35,100),-hd-QL(2,10),hw+QL(2,10),top,hd+QL(2,10),TX_CONC,trim,"b");
+  if(base<=-QHUGE)mbBox(&mb,-hw-QL(5,100),g0,-hd-QL(5,100),hw+QL(5,100),gf+QL(3,10),hd+QL(5,100),TX_CONC,stone,"bt");
+  for(int f=0;f<4;f++){const q32 len=f<2?hw:hd,off=(f<2?hd:hw)+QL(4,100);const int ncol=QT(QD(2*len-QI(1),QL(27,10)));if(ncol<1)continue;const q32 pitch=QD(2*len,QI(ncol));
+    for(int k=0;k<fl;k++){const int gr=k==0&&base<=-QHUGE;if(gr&&f!=0)continue;
+      const q32 y0=gf+k*FH+(gr?QL(3,10):QL(85,100)),y1=y0+(gr?QL(24,10):QL(155,100));
+      for(int q=0;q<ncol;q++){const q32 a=-len+QM(pitch,QI(q)+QL(5,10)),ww=gr?QM(pitch,QL(4,10)):QL(6,10);
+        mcFace(&mb,f,off,a-ww,a+ww,y0,y1,TX_FLAT,gr?shop:glass);
+        if(f==0&&!gr&&(seed&2)){mcFace(&mb,f,off+QL(1,100),a-ww-QL(45,100),a-ww-QL(5,100),y0,y1,TX_FLAT,shut);mcFace(&mb,f,off+QL(1,100),a+ww+QL(5,100),a+ww+QL(45,100),y0,y1,TX_FLAT,shut);}}
+      if(f==0&&!gr&&k>=1&&(seed&4)){const q32 by=gf+k*FH+QL(5,100);mbBox(&mb,-len+QL(4,10),by,off-QL(4,100),len-QL(4,10),by+QL(16,100),off+QL(9,10),TX_CONC,trim,NULL);
+        mbBox(&mb,-len+QL(4,10),by+QL(95,100),off+QL(82,100),len-QL(4,10),by+QL(101,100),off+QL(9,10),TX_FLAT,mcol(TX_FLAT,40,40,44),NULL);}}
+    if(f==0&&(seed&8)&&base<=-QHUGE){static const short AW[4][3]={{40,110,70},{190,40,40},{30,70,150},{220,170,40}};const short*A=AW[(seed>>4)&3];
+      mbQuadN(&mb,V(-len+QL(3,10),gf+QL(29,10),off),V(len-QL(3,10),gf+QL(29,10),off),V(len-QL(3,10),gf+QL(24,10),off+QL(14,10)),V(-len+QL(3,10),gf+QL(24,10),off+QL(14,10)),TX_FLAT,mcol(TX_FLAT,A[0],A[1],A[2]),V(0,QI(1),QL(3,10)),1);}}
+  if(roof){const int ax=hw>=hd;const q32 L=ax?hw:hd,Sx=ax?hd:hw,e=QL(3,10),rh=QM(Sx,QL(55,100)),r0=L-Sx,y=top;const Col3 tc=roof==2?mcol(TX_ROOF,104,112,124):mcol(TX_ROOF,186,96,66);
+    #define RV(a,b,h) (ax?V((a),(h),(b)):V((b),(h),(a)))
+    mbQuad(&mb,RV(-L-e,Sx+e,y),RV(L+e,Sx+e,y),RV(r0,0,y+rh),RV(-r0,0,y+rh),TX_ROOF,tc,NULL,0);
+    mbQuad(&mb,RV(L+e,-Sx-e,y),RV(-L-e,-Sx-e,y),RV(-r0,0,y+rh),RV(r0,0,y+rh),TX_ROOF,tc,NULL,0);
+    {const V3 n1=ax?V(QI(1),QI(1),0):V(0,QI(1),QI(1)),n2=ax?V(QI(-1),QI(1),0):V(0,QI(1),QI(-1));
+      mbTri(&mb,RV(L+e,Sx+e,y),RV(L+e,-Sx-e,y),RV(r0,0,y+rh),TX_ROOF,tc,7,0,&n1,NULL);mbTri(&mb,RV(-L-e,-Sx-e,y),RV(-L-e,Sx+e,y),RV(-r0,0,y+rh),TX_ROOF,tc,7,0,&n2,NULL);}
+    #undef RV
+    if(oTop)*oTop=top+rh;}
+  else{if(seed&16)mbBox(&mb,-QL(15,10),top,-QL(12,10),QL(15,10),top+QL(26,10),QL(12,10),TX_CONC,wall,"b");if(oTop)*oTop=top;}
+  addStaticTo(&mb,mC(2,mT(cx,0,cz),mRY(yaw)),&PSTv,&nPST,&capPST);
+  if(base<=-QHUGE)mcBoxCol(cx,cz,hw,hd,yaw,top);
+}
+static void mcPalm(q32 x,q32 z){
+  MB mb;mbInit(&mb,QI(32));const q32 h=rr(QL(62,10),QL(88,10)),g=terrainH(x,z),lean=rr(QL(2,10),QL(9,10)),ly=rr(0,TAU),sx=qsin(ly),sz=qcos(ly);
+  for(int k=0;k<8;k++){const q32 t0=QD(QI(k),QI(8)),t1=QD(QI(k+1),QI(8)),ax=QM(QM(QM(sx,lean),t0),t0),az=QM(QM(QM(sz,lean),t0),t0),bx=QM(QM(QM(sx,lean),t1),t1),bz=QM(QM(QM(sz,lean),t1),t1),ya=QM(h,t0),yb=QM(h,t1);
+    const q32 dx=bx-ax,dz=bz-az,dy=yb-ya,len=hyp3(dx,dy,dz),tilt=qatan2(hyp2(dx,dz),dy);const int st=mb.n;
+    mbCyl(&mb,0,0,-QL(5,100),len,QL(22,100)-QM(QL(7,100),t0),QL(22,100)-QM(QL(7,100),t1),6,TX_BARK,k&1?CL(QL(86,100),QL(76,100),QL(6,10)):CL(QL(74,100),QL(64,100),QL(5,10)),0);mbXf(&mb,st,mC(3,mT(ax,ya,az),mRY(qatan2(dx,dz)),mRX(tilt)));}
+  const q32 tx=QM(sx,lean),tz=QM(sz,lean);
+  for(int f=0;f<9;f++){const q32 a=f*TAU/9+rr(-QL(2,10),QL(2,10)),ca=qsin(a),cz=qcos(a),L=rr(QL(26,10),QL(34,10)),droop=rr(QL(6,10),QL(12,10));q32 px=tx,py=h,pz=tz;const Col3 c=cjit(QL(3,10),QL(6,10),QL(22,100),QL(12,100));
+    for(int s=1;s<=5;s++){const q32 t=QD(QI(s),QI(5)),nx=tx+QM(QM(ca,L),t),nz=tz+QM(QM(cz,L),t),ny=h+QM(QL(5,10),t)-QM(QM(QM(droop,t),t),QL(16,10)),w=QM(QL(42,100),qsin(QM(t,M_PI)))+QL(8,100),qx=QM(cz,w),qz=QM(-ca,w);
+      mbTri(&mb,V(px,py,pz),V(nx+qx,ny-QL(12,100),nz+qz),V(nx,ny,nz),TX_LEAF,c,0,1,NULL,NULL);mbTri(&mb,V(px,py,pz),V(nx,ny,nz),V(nx-qx,ny-QL(12,100),nz-qz),TX_LEAF,c,0,1,NULL,NULL);px=nx;py=ny;pz=nz;}}
+  addStaticTo(&mb,mT(x,g-QL(1,10),z),&PSTv,&nPST,&capPST);mcCircCol(x,z,QL(28,100),g+h);
+}
+/* a tapered block, centred on its own middle: P[0..3] rear ring (bl,br,tr,tl), P[4..7] front ring */
+static void mcBlk(MB*mb,const V3*P,int tex,Col3 c){
+  static const int F[12][3]={{0,2,1},{0,3,2},{4,5,6},{4,6,7},{0,1,5},{0,5,4},{3,7,6},{3,6,2},{0,4,7},{0,7,3},{1,2,6},{1,6,5}};
+  q32 m[3]={0,0,0};for(int i=0;i<8;i++)for(int k=0;k<3;k++)m[k]+=P[i].v[k]/8;
+  for(int f=0;f<12;f++){const V3 a=P[F[f][0]],b=P[F[f][1]],cc=P[F[f][2]];const V3 n=V((a.v[0]+b.v[0]+cc.v[0])/3-m[0],(a.v[1]+b.v[1]+cc.v[1])/3-m[1],(a.v[2]+b.v[2]+cc.v[2])/3-m[2]);mbTri(mb,a,b,cc,tex,c,7,0,&n,NULL);}}
+static void mcHex(MB*mb,q32 z0,q32 xb0,q32 xt0,q32 ya0,q32 yb0,q32 z1,q32 xb1,q32 xt1,q32 ya1,q32 yb1,q32 ox,int tex,Col3 c){
+  const V3 P[8]={V(ox-xb0,ya0,z0),V(ox+xb0,ya0,z0),V(ox+xt0,yb0,z0),V(ox-xt0,yb0,z0),V(ox-xb1,ya1,z1),V(ox+xb1,ya1,z1),V(ox+xt1,yb1,z1),V(ox-xt1,yb1,z1)};mcBlk(mb,P,tex,c);}
+static void mcYacht(q32 x,q32 z,q32 yaw,q32 L,int style){
+  MB mb;mbInit(&mb,QI(32));const q32 B=QM(L,QL(21,100)),h=L/2;
+  static const short HC[4][3]={{240,240,236},{34,44,76},{120,126,134},{28,28,32}};const Col3 hull=mcol(TX_FLAT,HC[style&3][0],HC[style&3][1],HC[style&3][2]),wh=mcol(TX_FLAT,242,242,238),gl=mcol(TX_FLAT,40,52,66),teak=mcol(TX_PLANK,176,126,82);
+  mcHex(&mb,-h,QM(B,QL(36,100)),B/2,-QL(6,10),QL(16,10),QL(15,100),QM(B,QL(4,10)),B/2,-QL(7,10),QL(16,10),0,TX_FLAT,hull);
+  {const V3 P[8]={V(-QM(B,QL(4,10)),-QL(7,10),QL(15,100)),V(QM(B,QL(4,10)),-QL(7,10),QL(15,100)),V(B/2,QL(16,10),QL(15,100)),V(-B/2,QL(16,10),QL(15,100)),
+      V(-QL(1,10),-QL(2,10),h-QI(1)),V(QL(1,10),-QL(2,10),h-QI(1)),V(QL(1,10),QL(19,10),h),V(-QL(1,10),QL(19,10),h)};mcBlk(&mb,P,TX_FLAT,hull);}
+  mbQuadN(&mb,V(-B/2+QL(1,10),QL(161,100),-h+QL(2,10)),V(B/2-QL(1,10),QL(161,100),-h+QL(2,10)),V(B/2-QL(1,10),QL(161,100),QL(15,100)),V(-B/2+QL(1,10),QL(161,100),QL(15,100)),TX_PLANK,teak,V(0,QI(1),0),0);
+  const int tiers=L>QI(30)?3:L>QI(18)?2:1;
+  for(int t=0;t<tiers;t++){const q32 w=QM(B,QL(38,100)-QI(t)/20),z0=-QM(L,QL(3,10)-QI(t)/20),z1=QM(L,QL(15,100)-QI(t)/12),y0=QL(16,10)+QM(QI(t),QL(21,10)),y1=y0+QL(21,10);
+    mbBox(&mb,-w,y0,z0,w,y1,z1,TX_FLAT,wh,"b");
+    mbQuadN(&mb,V(-w-QL(2,100),y0+QL(7,10),z0+QL(3,10)),V(-w-QL(2,100),y0+QL(7,10),z1-QL(3,10)),V(-w-QL(2,100),y1-QL(4,10),z1-QL(3,10)),V(-w-QL(2,100),y1-QL(4,10),z0+QL(3,10)),TX_FLAT,gl,V(QI(-1),0,0),0);
+    mbQuadN(&mb,V(w+QL(2,100),y0+QL(7,10),z0+QL(3,10)),V(w+QL(2,100),y0+QL(7,10),z1-QL(3,10)),V(w+QL(2,100),y1-QL(4,10),z1-QL(3,10)),V(w+QL(2,100),y1-QL(4,10),z0+QL(3,10)),TX_FLAT,gl,V(QI(1),0,0),0);
+    mbQuadN(&mb,V(-w+QL(3,10),y0+QL(7,10),z1+QL(2,100)),V(w-QL(3,10),y0+QL(7,10),z1+QL(2,100)),V(w-QL(3,10),y1-QL(4,10),z1+QL(2,100)),V(-w+QL(3,10),y1-QL(4,10),z1+QL(2,100)),TX_FLAT,gl,V(0,0,QI(1)),0);}
+  {const q32 my=QL(16,10)+QM(QI(tiers),QL(21,10));mbBox(&mb,-QL(6,100),my,-QL(2,10),QL(6,100),my+QL(3,1),-QL(1,10),TX_FLAT,wh,"b");mbBox(&mb,-QL(8,10),my+QL(22,10),-QL(15,100),QL(8,10),my+QL(24,10),-QL(5,100),TX_FLAT,wh,NULL);}
+  addStaticTo(&mb,mC(2,mT(x,0,z),mRY(yaw)),&PSTv,&nPST,&capPST);
+}
+static int mcFree(q32 x,q32 z,q32 r,const q32(*used)[3],int nu){
+  if(x<QI(36)&&z>QI(-254)&&z<QI(-138))return 0;          /* pits and race control */
+  if(x>QI(44)&&x<QI(60)&&z<QI(-146)&&z>QI(-248))return 0; /* grandstand */
+  if(x>QI(98)&&x<QI(170)&&z>QI(-46))return 0;             /* casino, Hotel de Paris, the avenue */
+  if(x>QI(166)&&z<QI(-108)&&z>QI(-180))return 0;          /* Grand Hotel over the tunnel */
+  if(x<QI(36)&&z<QI(-248))return 0;                        /* the Rock */
+  if(z>-QI(6)-r||x<r+QI(2)||x>QI(MCX1)-r-QI(1))return 0;
+  if(mcHarbSD(x,z)<r+QI(4))return 0;
+  if(mcBase(x,z,0)<QI(1))return 0;
+  for(int i=0;i<nu;i++)if(hyp2(x-used[i][0],z-used[i][1])<r+used[i][2]+QI(2))return 0;
+  return 1;
+}
+static void mcPerson(MB*mb,q32 x,q32 y,q32 z,uint32_t h){
+  static const short SH[8][3]={{220,40,40},{240,240,236},{40,90,180},{250,200,40},{30,30,34},{40,150,90},{240,120,170},{230,110,30}},SK[3][3]={{236,196,160},{196,140,100},{120,84,60}};
+  const short*a=SH[h%8],*b=SK[(h>>3)%3];mbBox(mb,x-QL(22,100),y,z-QL(17,100),x+QL(22,100),y+QL(62,100),z+QL(17,100),TX_FLAT,mcol(TX_FLAT,a[0],a[1],a[2]),"b");
+  const int st=mb->n;mbOcta(mb,QL(13,100),TX_FLAT,mcol(TX_FLAT,b[0],b[1],b[2]));mbXf(mb,st,mC(2,mT(x,y+QL(78,100),z),mS(QI(1),QL(12,10),QI(1))));}
+static void mcTown(void){
+  q32 used[160][3];int nu=0;q32 top;
+  /* landmarks */
+  mcBuilding(QI(136),QI(-27),QI(15),QI(8),M_PI,4,3,0,4,-QHUGE,&top);used[nu][0]=QI(136);used[nu][1]=QI(-27);used[nu][2]=QI(16);nu++;
+  {MB mb;mbInit(&mb,QI(32));const Col3 cu=mcol(TX_ROOF,96,154,132),gd=mcol(TX_FLAT,236,186,72),st=mcol(TX_CONC,236,222,186);q32 g=terrainH(QI(136),QI(-27));(void)g;
+    for(int sd=-1;sd<=1;sd+=2){mbCyl(&mb,sd*QL(135,10),QI(8),top-QI(13),top+QI(5),QL(26,10),QL(26,10),12,TX_CONC,st,0);mbCyl(&mb,sd*QL(135,10),QI(8),top+QI(5),top+QI(10),QL(29,10),QL(2,10),12,TX_ROOF,cu,0);
+      const int s0=mb.n;mbOcta(&mb,QL(35,100),TX_FLAT,gd);mbXf(&mb,s0,mT(sd*QL(135,10),top+QL(104,10),QI(8)));}
+    mbCyl(&mb,0,0,top,top+QL(25,10),QL(45,10),QL(45,10),14,TX_CONC,st,0);mbCyl(&mb,0,0,top+QL(25,10),top+QL(65,10),QL(48,10),QL(6,10),14,TX_ROOF,cu,0);
+    for(int i=0;i<6;i++){const q32 x=-QI(5)+QM(QI(i),QI(2));mbCyl(&mb,x,QL(98,10),top-QI(13),top-QI(4),QL(35,100),QL(35,100),8,TX_CONC,st,0);}
+    mbBox(&mb,-QL(62,10),top-QI(4),QL(85,10),QL(62,10),top-QI(3),QL(112,10),TX_CONC,st,NULL);
+    addStaticTo(&mb,mC(2,mT(QI(136),0,QI(-27)),mRY(M_PI)),&PSTv,&nPST,&capPST);}
+  mcBuilding(QI(111),QI(-31),QI(11),QI(6),M_PI,5,5,2,6,-QHUGE,NULL);used[nu][0]=QI(111);used[nu][1]=QI(-31);used[nu][2]=QI(13);nu++;
+  mcBuilding(QI(158),QI(-30),QI(7),QI(5),M_PI,3,1,0,9+16,-QHUGE,NULL);used[nu][0]=QI(158);used[nu][1]=QI(-30);used[nu][2]=QI(9);nu++;
+  {q32 my=0;for(int k=0;k<mcN;k++)if(mcTun[k]&&mcZ[k]<QI(-116)&&mcZ[k]>QI(-174))my=maxd(my,mcY[k]);
+    mcBuilding(QI(182),QI(-145),QL(85,10),QI(27),0,6,3,0,4,my+QL(67,10),NULL);}
+  mcBuilding(QI(19),QI(-198),QI(46),QI(6),M_PI/2,2,5,0,0,-QHUGE,NULL);
+  mcBuilding(QI(20),QI(-148),QI(4),QI(4),M_PI/2,5,5,0,16,-QHUGE,NULL);
+  mcBuilding(QI(16),QI(-292),QI(16),QI(6),M_PI/2,3,9,0,2,-QHUGE,&top);
+  {MB mb;mbInit(&mb,QI(32));const Col3 c=mcol(TX_CONC,226,190,170);for(int i=-7;i<=7;i++)mbBox(&mb,QI(i*2)-QL(4,10),top,-QL(66,10),QI(i*2)+QL(4,10),top+QL(9,10),-QL(58,10),TX_CONC,c,"b");
+    mbCyl(&mb,QI(14),QI(4),top-QI(9),top+QI(6),QL(25,10),QL(25,10),10,TX_CONC,c,1);addStaticTo(&mb,mC(2,mT(QI(16),0,QI(-292)),mRY(M_PI/2)),&PSTv,&nPST,&capPST);}
+  /* the pit lane (asphalt), the garages' team colours, the grandstand with its crowd */
+  {MB mb;mbInit(&mb,QI(32));const q32 g=terrainH(QI(30),QI(-200))+QL(5,100);mbQuadN(&mb,V(QI(25),g,QI(-152)),V(QL(335,10),g,QI(-152)),V(QL(335,10),g,QI(-246)),V(QI(25),g,QI(-246)),TX_CONC,mcol(TX_CONC,72,74,80),V(0,QI(1),0),0);
+    for(int i=0;i<10;i++){const short*A=MCAD[(i*3)%8];mbBox(&mb,QI(25),g+QL(33,10),QI(-242)+QM(QI(i),QL(9,1)),QL(252,10),g+QL(38,10),QI(-235)+QM(QI(i),QL(9,1)),TX_FLAT,mcol(TX_FLAT,MCLIV[i%MCNC][0]>>24,MCLIV[i%MCNC][1]>>24,MCLIV[i%MCNC][2]>>24),NULL);(void)A;}
+    mcAdd(&mb);}
+  {MB mb;mbInit(&mb,QI(32));const q32 g=terrainH(QI(52),QI(-200));const Col3 sb=mcol(TX_FLAT,40,90,170),sw=mcol(TX_FLAT,230,230,226),bk=mcol(TX_CONC,170,166,158);
+    for(int r=0;r<6;r++){const q32 x0=QI(48)+QM(QI(r),QL(14,10)),y=g+QL(6,10)+QM(QI(r),QL(6,10));mbBox(&mb,x0,g-QL(5,10),QI(-238),x0+QL(14,10),y,QI(-160),TX_FLAT,(r&1)?sw:sb,"b");
+      for(q32 z=QI(-237);z<QI(-161);z+=QL(68,100)){const uint32_t h=(uint32_t)QT(hash2(r,QT(z*4),881)*1000000);if(h%100<62)mcPerson(&mb,x0+QL(7,10),y,z,h/100);}}
+    mbBox(&mb,QL(564,10),g-QL(5,10),QI(-238),QL(572,10),g+QI(8),QI(-160),TX_CONC,bk,"b");
+    mbBox(&mb,QL(475,10),g+QL(78,10),QI(-239),QL(58,1),g+QL(82,10),QI(-159),TX_FLAT,sw,NULL);
+    mcAdd(&mb);mcBoxCol(QI(53),QI(-199),QI(5),QI(39),0,g+QL(43,10));}
+  /* yachts: stern-to along the quays, the big ones in the middle */
+  for(q32 z=QI(-236);z<QI(-158);z+=QL(95,10)){const q32 L=rr(QI(13),QI(23));mcYacht(QI(61)+L/2,z,M_PI/2,L,QT(RNG()*4));}
+  for(q32 z=QI(-232);z<QI(-160);z+=QL(105,10)){const q32 L=rr(QI(13),QI(22));mcYacht(QI(127)-L/2,z,-M_PI/2,L,QT(RNG()*4));}
+  for(q32 x=QI(88);x<QI(114);x+=QL(95,10)){const q32 L=rr(QI(12),QI(18));mcYacht(x,QI(-143)-L/2,M_PI,L,QT(RNG()*4));}
+  mcYacht(QI(94),QI(-200),rr(-QL(1,10),QL(1,10)),QI(42),1);mcYacht(QI(94),QI(-236),rr(-QL(1,10),QL(1,10)),QI(28),0);
+  /* palms: the quays, Beau Rivage, the casino gardens, the straight */
+  for(int i=0;i<26;i++){const q32 t=QD(QI(i),QI(26)),a=QM(t,TAU);const q32 x=QI(94)+QM(qsin(a),QI(40)),z=QI(-197)+QM(qcos(a),QI(62));const q32 px=clampd(x,QI(57),QI(131)),pz=clampd(z,QI(-256),QI(-139));
+    if(mcHarbSD(px,pz)>QI(1)&&mcHarbSD(px,pz)<QI(6))mcPalm(px,pz);}
+  for(int k=0;k<mcN;k+=11){if(mcSec[k]!=2&&mcSec[k]!=12)continue;for(int sd=-1;sd<=1;sd+=2){const V3 p=mcRP(k,sd*(MCHW+QI(3)),0);
+    if(mcHarbSD(p.v[0],p.v[2])<QI(2)||!mcFree(p.v[0],p.v[2],QI(1),used,0))continue;mcPalm(p.v[0],p.v[2]);}}
+  for(int i=0;i<7;i++){const q32 a=QM(QD(QI(i),QI(7)),TAU);mcPalm(QI(128)+QM(qsin(a),QI(9)),QI(-12)+QM(qcos(a),QI(6)));}
+  /* the town: Riviera blocks facing the road */
+  for(q32 z=-QI(10);z>QI(-326);z-=QI(15))for(q32 x=QI(8);x<QI(188);x+=QI(15)){
+    const q32 px=x+rr(-QI(3),QI(3)),pz=z+rr(-QI(3),QI(3)),hw=rr(QI(4),QI(7)),hd=rr(QI(4),QL(65,10)),r=hyp2(hw,hd);
+    if(nu>=160||!mcFree(px,pz,r,used,nu))continue;
+    int h=-1;q32 s,u;mcProj(px,pz,&h,&s,&u);if(qabs(u)<MCHW+QI(5))continue;
+    q32 yaw;if(qabs(u)<QI(40)){const q32 sg=u>0?QI(1):-QI(1);yaw=qatan2(-QM(sg,mcTZ[h]),QM(sg,mcTX[h]));}else yaw=QM(QI(QT(RNG()*4)),M_PI/2);
+    int ok=1;{const q32 c=qcos(yaw),sn=qsin(yaw);for(int q=0;q<9&&ok;q++){const q32 lx=QM(hw,QI(q%3-1)),lz=QM(hd,QI(q/3-1)),wx=px+QM(c,lx)+QM(sn,lz),wz=pz-QM(sn,lx)+QM(c,lz);int hh=-1;q32 uu;mcProj(wx,wz,&hh,NULL,&uu);if(qabs(uu)<MCHW+QI(3))ok=0;}}
+    if(!ok)continue;
+    const int fl=3+QT(RNG()*4)+(hyp2(px-QI(150),pz+QI(70))<QI(70)?1:0);
+    mcBuilding(px,pz,hw,hd,yaw,fl,QT(RNG()*10),RNG()<QL(35,100),QT(RNG()*256),-QHUGE,NULL);
+    used[nu][0]=px;used[nu][1]=pz;used[nu][2]=r;nu++;}
+}
+
+/* ---- the cars: livery body (tinted), carbon parts, a wheel with the soft tyre's red stripe ---- */
+#define MQC(a) QL(a,100)
+static void mcBoxS(MB*b,q32 x0,q32 y0,q32 z0,q32 x1,q32 y1,q32 z1,int tex,Col3 c){mbBox(b,mind(x0,x1),mind(y0,y1),mind(z0,z1),maxd(x0,x1),maxd(y0,y1),maxd(z0,z1),tex,c,NULL);}
+static void mcCarMeshes(void){
+  MB b;mbInit(&b,QI(32));const Col3 L=mcol(TX_FLAT,255,255,255);
+  mcHex(&b,-MQC(35),MQC(36),MQC(30),MQC(12),MQC(66),MQC(125),MQC(30),MQC(22),MQC(14),MQC(58),0,TX_FLAT,L);
+  mcHex(&b,MQC(125),MQC(30),MQC(22),MQC(14),MQC(58),MQC(250),MQC(11),MQC(7),MQC(12),MQC(26),0,TX_FLAT,L);
+  mcHex(&b,-MQC(195),MQC(16),MQC(8),MQC(14),MQC(42),-MQC(35),MQC(40),MQC(18),MQC(12),MQC(98),0,TX_FLAT,L);
+  for(int sd=-1;sd<=1;sd+=2){const V3 P[8]={V(sd*MQC(30),MQC(14),-MQC(135)),V(sd*MQC(55),MQC(14),-MQC(135)),V(sd*MQC(55),MQC(40),-MQC(135)),V(sd*MQC(30),MQC(40),-MQC(135)),
+      V(sd*MQC(36),MQC(14),MQC(40)),V(sd*MQC(86),MQC(14),MQC(40)),V(sd*MQC(86),MQC(62),MQC(40)),V(sd*MQC(36),MQC(62),MQC(40))};mcBlk(&b,P,TX_FLAT,L);
+    mcBoxS(&b,sd*MQC(50),MQC(30),-MQC(278),sd*MQC(53),MQC(102),-MQC(212),TX_FLAT,L);
+    mcBoxS(&b,sd*MQC(96),MQC(5),MQC(220),sd*MQC(99),MQC(30),MQC(285),TX_FLAT,L);}
+  mcBoxS(&b,-QL(12,1000),MQC(45),-MQC(195),QL(12,1000),MQC(98),-MQC(45),TX_FLAT,L);
+  M_F1B=mbMesh(&b);
+  mbInit(&b,QI(32));const Col3 C=mcol(TX_FLAT,30,30,34),T=mcol(TX_FLAT,52,52,58),R=mcol(TX_FLAT,230,24,24),Wh=mcol(TX_FLAT,236,236,232);
+  mcBoxS(&b,-MQC(85),MQC(4),-MQC(195),MQC(85),MQC(10),MQC(105),TX_FLAT,C);
+  mcBoxS(&b,-MQC(50),MQC(4),-MQC(230),MQC(50),MQC(28),-MQC(195),TX_FLAT,C);
+  mcBoxS(&b,-MQC(98),MQC(6),MQC(225),MQC(98),MQC(11),MQC(285),TX_FLAT,C);
+  mcBoxS(&b,-MQC(95),MQC(12),MQC(222),-MQC(20),MQC(17),MQC(246),TX_FLAT,C);mcBoxS(&b,MQC(20),MQC(12),MQC(222),MQC(95),MQC(17),MQC(246),TX_FLAT,C);
+  mcBoxS(&b,-MQC(50),MQC(86),-MQC(275),MQC(50),MQC(93),-MQC(242),TX_FLAT,C);mcBoxS(&b,-MQC(50),MQC(95),-MQC(248),MQC(50),MQC(100),-MQC(224),TX_FLAT,C);
+  mcBoxS(&b,-MQC(50),MQC(40),-MQC(255),MQC(50),MQC(45),-MQC(230),TX_FLAT,C);mcBoxS(&b,-MQC(3),MQC(30),-MQC(250),MQC(3),MQC(88),-MQC(240),TX_FLAT,C);
+  for(int sd=-1;sd<=1;sd+=2){mcBoxS(&b,sd*MQC(22),MQC(84),-MQC(32),sd*MQC(30),MQC(92),MQC(40),TX_FLAT,T);mcBoxS(&b,sd*MQC(26),MQC(62),-MQC(36),sd*MQC(32),MQC(86),-MQC(28),TX_FLAT,T);
+    mcBoxS(&b,sd*MQC(30),MQC(33),MQC(170),sd*MQC(66),MQC(37),MQC(185),TX_FLAT,C);mcBoxS(&b,sd*MQC(28),MQC(45),MQC(172),sd*MQC(66),MQC(48),MQC(182),TX_FLAT,C);
+    mcBoxS(&b,sd*MQC(30),MQC(33),-MQC(162),sd*MQC(62),MQC(37),-MQC(148),TX_FLAT,C);mcBoxS(&b,sd*MQC(28),MQC(44),-MQC(160),sd*MQC(62),MQC(47),-MQC(150),TX_FLAT,C);
+    mcBoxS(&b,sd*MQC(48),MQC(62),MQC(50),sd*MQC(62),MQC(70),MQC(56),TX_FLAT,C);mcBoxS(&b,sd*MQC(36),MQC(60),MQC(51),sd*MQC(48),MQC(63),MQC(55),TX_FLAT,C);}
+  mcBoxS(&b,-MQC(24),MQC(86),MQC(40),MQC(24),MQC(92),MQC(46),TX_FLAT,T);mcBoxS(&b,-MQC(3),MQC(62),MQC(55),MQC(3),MQC(90),MQC(66),TX_FLAT,T);
+  mbQuadN(&b,V(-MQC(26),MQC(667),-MQC(30)),V(MQC(26),MQC(667),-MQC(30)),V(MQC(26),MQC(667),MQC(45)),V(-MQC(26),MQC(667),MQC(45)),TX_FLAT,C,V(0,QI(1),0),0);
+  mbQuadN(&b,V(-MQC(12),MQC(82),-MQC(34)),V(MQC(12),MQC(82),-MQC(34)),V(MQC(12),MQC(96),-MQC(34)),V(-MQC(12),MQC(96),-MQC(34)),TX_FLAT,C,V(0,0,QI(1)),0);
+  mcBoxS(&b,-MQC(5),MQC(30),-MQC(236),MQC(5),MQC(38),-MQC(231),TX_FLAT,R);
+  mcBoxS(&b,-MQC(9),MQC(30),MQC(150),MQC(9),MQC(31),MQC(185),TX_FLAT,Wh);
+  M_F1C=mbMesh(&b);
+  /* 18-inch wheel: black tyre, the soft compound's red band on both sidewalls, a dark rim */
+  mbInit(&b,QI(32));const Col3 TY=mcol(TX_FLAT,26,26,28),RIM=mcol(TX_FLAT,70,72,78);
+  mbCyl(&b,0,0,-MQC(19),MQC(19),MQC(36),MQC(36),14,TX_FLAT,TY,1);
+  for(int sd=-1;sd<=1;sd+=2){const q32 y=sd*QL(193,1000);const V3 n=V(0,sd*QI(1),0);
+    for(int i=0;i<14;i++){const q32 a0=QM(QI(i)/14,TAU),a1=QM(QI(i+1)/14,TAU);
+      mbQuadN(&b,V(QM(qsin(a0),MQC(26)),y,QM(qcos(a0),MQC(26))),V(QM(qsin(a1),MQC(26)),y,QM(qcos(a1),MQC(26))),V(QM(qsin(a1),MQC(31)),y,QM(qcos(a1),MQC(31))),V(QM(qsin(a0),MQC(31)),y,QM(qcos(a0),MQC(31))),TX_FLAT,R,n,0);
+      mbTri(&b,V(0,y,0),V(QM(qsin(a0),MQC(21)),y,QM(qcos(a0),MQC(21))),V(QM(qsin(a1),MQC(21)),y,QM(qcos(a1),MQC(21))),TX_FLAT,RIM,7,0,&n,NULL);}}
+  mbXf(&b,0,mRZ(M_PI/2));M_F1W=mbMesh(&b);
+}
+
+/* ---- driving: one physics for everybody ---- */
+static void mcPlaceCar(F1*c,q32 s,q32 u){q32 x,z,y,tx,tz;mcAt(s,&x,&z,&y,&tx,&tz);
+  c->x=x+QM(u,tz);c->z=z-QM(u,tx);c->y=y;c->yaw=qatan2(tx,tz);c->v=0;c->steer=0;c->sIn=0;c->gear=1;c->hint=-1;mcProj(c->x,c->z,&c->hint,&c->s,&c->u);c->tu=c->u;c->rpm=QI(4200);c->pitch=0;c->roll=0;c->skid=0;}
+static void mcCarsInit(void){
+  for(int i=0;i<MCNC;i++){F1*c=&mcc[i];memset(c,0,sizeof*c);c->skill=MCSK[i];c->tt=QL(7,10);
+    if(i==0){mcPlaceCar(c,mcS0p-QI(52),-QL(36,10));c->parked=1;}
+    else{const q32 s=qmod(mcS0p+QI(25)+QD(QM(mcLen,QI(i-1)),QI(MCNC-1)),mcLen);mcPlaceCar(c,s,mcRL[QT(QD(s,mcDS))%mcN]);c->v=QI(18);}}
+}
+static const q32 MCGM[9]={0,QI(24),QI(33),QI(42),QI(51),QI(59),QI(67),QI(75),QI(85)};
+/* returns how hard it hit a barrier (m/s into it) */
+static q32 f1Step(F1*c,q32 st,q32 thr,q32 brk,q32 dt){
+  const q32 av=qabs(c->v),grip=QM(QL(88,100)+QM(QL(12,100),mind(QI(1),QD(c->tt,QL(8,10)))),QI(1)-QM(QL(15,100),c->tw));
+  const q32 maxS=QD(QL(5,10),QI(1)+av/12);c->steer+=QM(QM(st,maxS)-c->steer,mind(QI(1),dt*12));
+  q32 a=0;
+  if(thr>0&&c->v>=-QL(5,10))a+=QM(thr,mind(QM(QL(115,10),grip),QD(QI(950),maxd(av,QI(8)))));
+  if(thr>0&&c->v<-QL(5,10))a+=QM(thr,QI(14));
+  if(brk>0){if(c->v>QL(5,10))a-=QM(brk,QM(QI(22)+QM(QL(32,100),c->v),grip));else if(thr<=0)a-=QM(brk,QI(5));}
+  a-=QM(QM(QL(18,10000),c->v),av)+(c->v>QL(1,10)?QL(4,10):c->v<-QL(1,10)?-QL(4,10):0);
+  const q32 ov=c->v;c->v=clampd(c->v+QM(a,dt),-QI(6),QI(95));
+  if(thr<=0&&brk<=0&&qabs(c->v)<QL(2,10))c->v=0;
+  if(ov>0&&c->v<0&&thr<=0&&brk>0&&ov>QL(5,10))c->v=0;
+  /* turning: the yaw the wheels ask for, clipped by what the soft tyres can hold */
+  const q32 yr0=QD(QM(c->v,qtan(c->steer)),QL(36,10)),alat=QM(c->v,yr0),amax=QM(QM(QL(98,10),QL(16,10)+QM(QL(6,10000),QM(c->v,c->v))),grip);
+  q32 yr=yr0;c->skid=0;
+  if(qabs(alat)>amax){yr=QD(yr0>0?amax:-amax,maxd(av,QI(1)));c->skid=mind(QI(1),QD(qabs(alat)-amax,amax));c->v=QM(c->v,QI(1)-QM(QM(c->skid,QL(6,10)),dt));c->tw=mind(QI(1),c->tw+QM(QM(c->skid,dt),QL(3,1000)));}
+  c->alat=clampd(QM(c->v,yr),-QI(60),QI(60));
+  c->yaw=wrapA(c->yaw+QM(yr,dt));
+  c->x+=QM(QM(qsin(c->yaw),c->v),dt);c->z+=QM(QM(qcos(c->yaw),c->v),dt);
+  c->tt+=QM(QM(clampd(QL(35,100)+av/150+QD(qabs(c->alat),QI(60)),0,QI(1))-c->tt,QL(15,100)),dt);
+  c->tw=mind(QI(1),c->tw+QM(dt,QL(4,10000)+QD(qabs(c->alat),QI(30000))));
+  if(c->gear<1)c->gear=1;
+  if(c->gear<8&&av>QM(MCGM[c->gear],QL(97,100))){c->gear++;c->shift=QL(12,100);}
+  else if(c->gear>1&&av<QM(MCGM[c->gear-1],QL(72,100))){c->gear--;c->shift=QL(8,100);}
+  c->rpm=lerp(c->rpm,clampd(QM(QD(av,MCGM[c->gear]),QI(12000)),QI(4200),QI(12400)),mind(QI(1),dt*14));
+  c->shift=maxd(0,c->shift-dt);
+  /* the barriers: Monaco has no run-off */
+  q32 hit=0;
+  mcProj(c->x,c->z,&c->hint,&c->s,&c->u);
+  const q32 lim=MCHW-QL(95,100);
+  if(qabs(c->u)>lim){const int k=c->hint;const q32 sg=c->u>0?QI(1):-QI(1),over=qabs(c->u)-lim;
+    c->x-=QM(QM(mcTZ[k],over),sg);c->z+=QM(QM(mcTX[k],over),sg);c->u=QM(sg,lim);
+    const q32 ty=qatan2(mcTX[k],mcTZ[k]),d=wrapA(c->yaw-ty);
+    if(c->v>0&&QM(d,sg)>0){const q32 sn=qabs(qsin(d)),loss=mind(QL(7,10),QM(sn,QL(16,10))+QL(3,100));hit=QM(c->v,sn);c->v=QM(c->v,QI(1)-loss);c->yaw=ty+QM(d,QL(3,10));}
+    else if(c->v<0){hit=QM(-c->v,QL(5,10));c->v=QM(c->v,QL(5,10));}}
+  {q32 y0,y1;mcAt(c->s,NULL,NULL,&c->y,NULL,NULL);mcAt(c->s+QI(2),NULL,NULL,&y1,NULL,NULL);mcAt(c->s-QI(2),NULL,NULL,&y0,NULL,NULL);
+    q32 sl=qatan2(y1-y0,QI(4));const q32 hd=wrapA(c->yaw-qatan2(mcTX[c->hint],mcTZ[c->hint]));if(qabs(hd)>M_PI/2)sl=-sl;c->pitch=-sl;}
+  c->roll+=QM(clampd(QM(c->alat,QL(15,10000)),-QL(5,100),QL(5,100))-c->roll,mind(QI(1),dt*6));
+  return hit;
+}
+static void mcLapCross(F1*c,q32 olds){
+  const q32 a=mcRel(olds),b=mcRel(c->s);
+  if(a>QM(mcLen,QL(75,100))&&b<QM(mcLen,QL(25,100)))c->lap++;
+  else if(a<QM(mcLen,QL(25,100))&&b>QM(mcLen,QL(75,100)))c->lap--;}
+static q32 mcProg(const F1*c){return c->fin?QI(100000)*4-c->finT:QM(QI(c->lap),mcLen)+mcRel(c->s);}
+static int mcRank(int i){int r=1;const q32 p=mcProg(&mcc[i]);for(int k=0;k<MCNC;k++)if(k!=i&&mcProg(&mcc[k])>p)r++;return r;}
+static void mcSync(void){const F1*c=&mcc[0];PL.x=c->x;PL.z=c->z;PL.y=c->y+QL(3,10);PL.yaw=c->yaw;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.crouch=1;PL.ch=QI(1);PL.bobAmt=0;PL.jumpBuf=0;}
+static void mcEnter(void){F1*c=&mcc[0];mcIn=1;c->parked=0;mcLapOn=0;c->lapT=0;mcCY=c->yaw;mcSync();
+  sndTone(0,QL(6,10),OSC_SAW,QI(90),QI(260),QL(3,100),0,1);sndNoise(0,QL(3,10),FT_BP,QI(500),QI(1),QL(5,100),0,QI(900));
+  toast("FRESH SOFTS \xc2\xb7 THE RED STRIPE \xc2\xb7 MAXIMUM GRIP",0xffff3b30,QL(24,10));toast("W gas \xc2\xb7 S brake \xc2\xb7 A/D steer \xc2\xb7 V camera \xc2\xb7 F climb out when stopped",0xffe8e4d2,QI(4));}
+static void mcExit(void){F1*c=&mcc[0];mcIn=0;c->parked=1;c->v=0;c->steer=0;c->sIn=0;
+  const q32 ox=-mcTZ[c->hint],oz=mcTX[c->hint];PL.x=c->x+QM(ox,QL(19,10));PL.z=c->z+QM(oz,QL(19,10));PL.y=groundAt(PL.x,PL.z,c->y+QI(1));PL.ecam=PL.y+QL(162,100);
+  PL.vx=PL.vz=PL.vy=0;PL.crouch=0;PL.ch=0;PL.grounded=1;PL.pitch=0;}
+static void mcRaceStart(void){
+  mcRace=1;mcRT=0;mcLit=0;mcGoT=QI(5)+rnd(QL(4,10),QL(19,10));mcPlace=0;mcRaceT=0;
+  static const int ORDER[MCNC]={1,2,3,0,4,5};
+  for(int g=0;g<MCNC;g++){F1*c=&mcc[ORDER[g]];mcPlaceCar(c,mcS0p-QI(6)-QM(QI(g),QL(75,10)),g&1?QL(23,10):-QL(23,10));c->lap=0;c->fin=0;c->place=0;c->tw=0;c->tt=QL(75,100);c->parked=0;}
+  mcIn=1;mcCY=mcc[0].yaw;mcSync();
+  toast("THE MONACO GRAND PRIX \xc2\xb7 3 LAPS \xc2\xb7 YOU START P4",0xffff3b30,QI(3));toast("Five red lights. When they go out: GO.",0xffe8e4d2,QI(3));
+}
+static void mcRaceEnd(void){mcRace=0;for(int i=1;i<MCNC;i++)mcc[i].fin=0;}
+static void mcWaterOut(void){
+  q32 x=PL.x,z=PL.z;
+  if(mcHarbSD(x,z)<QI(1)){const q32 d[4]={x-QI(60),QI(128)-x,z+QI(252),-QI(142)-z};int b=0;for(int i=1;i<4;i++)if(d[i]<d[b])b=i;
+    if(b==0)x=QI(56);else if(b==1)x=QI(132);else if(b==2)z=QI(-256);else z=QI(-138);}
+  else{int h=-1;q32 u;mcProj(x,z,&h,NULL,&u);const q32 sg=u>0?QI(1):-QI(1),uu=QM(sg,MCHW+QI(2));x=mcX[h]+QM(uu,mcTZ[h]);z=mcZ[h]-QM(uu,mcTX[h]);}
+  PL.x=x;PL.z=z;PL.y=groundAt(x,z,QI(60));PL.ecam=PL.y+QL(162,100);PL.vx=PL.vz=PL.vy=0;PL.grounded=1;mcSplashT=QI(3);
+  sndNoise(0,QL(6,10),FT_LP,QI(900),QL(6,10),QL(15,100),0,QI(300));toast("SPLASH! A WATER TAXI FISHES YOU OUT",0xff9fd8ff,QL(24,10));}
+/* AI: chase a point ahead on the racing line, slow for the corners, go round slower cars and anything stopped */
+typedef struct{q32 s,u,v;int parked;}MObs;
+static void mcAI(F1*c,int i,const MObs*ob,int no,q32 dt){
+  if(c->parked){c->v=0;return;}
+  const q32 v=maxd(c->v,0);const int k=c->hint;q32 want=mcRL[k],vcap=QHUGE;
+  for(int j=0;j<no;j++){if(j==i)continue;const MObs*o=&ob[j];const q32 ds=mcWrap(o->s-c->s);if(ds<=0||ds>QI(14)+QM(v,QL(8,10)))continue;
+    if(qabs(o->u-want)<QL(24,10)&&(o->v<v-QI(1)||o->parked)){want=clampd(o->u+(o->u>0?-QI(3):QI(3)),-(MCHW-QL(13,10)),MCHW-QL(13,10));}
+    if(ds<QI(11)&&qabs(o->u-c->u)<QL(21,10))vcap=mind(vcap,maxd(0,o->v-QI(1)));}
+  c->tu+=QM(want-c->tu,mind(QI(1),QM(dt,QL(15,10))));
+  const q32 look=QI(7)+QM(v,QL(45,100));q32 px,pz,ux,uz;mcAt(c->s+look,&px,&pz,NULL,&ux,&uz);px+=QM(uz,c->tu);pz-=QM(ux,c->tu);
+  const q32 d=wrapA(qatan2(px-c->x,pz-c->z)-c->yaw),ang=qatan(QD(QM(QL(72,10),qsin(d)),look)),maxS=QD(QL(5,10),QI(1)+v/12);
+  const q32 st=clampd(QD(ang,maxS),QI(-1),QI(1));
+  q32 vt=QM(mind(mcV[k],mcV[(k+4)%mcN]),c->skill);if(c->fin)vt=QM(vt,QL(55,100));vt=mind(vt,vcap);
+  const q32 thr=v<vt-QI(1)?QI(1):v<vt?QL(4,10):0,brk=v>vt+QL(15,10)?clampd(QD(v-vt,QI(6)),QL(2,10),QI(1)):0;
+  const q32 olds=c->s;const q32 hit=f1Step(c,st,thr,brk,dt);mcLapCross(c,olds);(void)hit;
+}
+static void mcSparks(const F1*c,q32 hit){const q32 sx=c->x+QM(qsin(c->yaw),QI(1)),sz=c->z+QM(qcos(c->yaw),QI(1));
+  for(int k=0;k<8;k++)addPart((Part){.k=3,.x=sx+rnd(-QL(5,10),QL(5,10)),.y=c->y+QL(3,10),.z=sz+rnd(-QL(5,10),QL(5,10)),.vx=rnd(QI(-3),QI(3)),.vy=rnd(QI(1),QI(4)),.vz=rnd(QI(-3),QI(3)),.life=QL(5,10),.max=QL(5,10),.size=QL(4,100)});
+  sndNoise(0,QL(3,10),FT_LP,QI(700),QL(7,10),mind(QL(3,10),QM(hit,QL(3,100))),panOf(c->x,c->z),QI(200));sndNoise(0,QL(15,100),FT_BP,QI(2400),QI(2),QL(6,100),panOf(c->x,c->z),0);}
+static void mcUpdate(q32 dt){
+  if(!mcBuilt)return;
+  mcT+=dt;mcBumpT=maxd(0,mcBumpT-dt);mcSplashT=maxd(0,mcSplashT-dt);
+  if(!mcSeen&&PL.z<-QI(6)){mcSeen=1;score+=QI(100);toast("THE SOUTH COAST \xc2\xb7 A STREET CIRCUIT BY THE SEA \xc2\xb7 +100",0xffff3b30,QL(26,10));}
+  if(mcIn&&!mcFar){setFar(QI(150),QI(60));mcFar=1;}else if(!mcIn&&mcFar){setFar(QI(82),QI(26));mcFar=0;}
+  if(!mcIn&&PL.z<0&&PL.grounded&&mcH(PL.x,PL.z)<-QL(6,10))mcWaterOut();
+  /* the start: five red lights, one a second, then out */
+  if(mcRace==1){mcRT+=dt;const int n=mind(QI(5),qfloor(mcRT))>>32;if(n>mcLit){mcLit=n;sndTone(0,QL(18,100),OSC_SQUARE,QI(440),QI(440),QL(7,100),0,0);}
+    if(mcRT>=mcGoT){mcRace=2;mcRaceT=0;mcLit=0;sndTone(0,QL(4,10),OSC_SQUARE,QI(880),QI(880),QL(8,100),0,0);toast("LIGHTS OUT AND AWAY WE GO!",0xffff3b30,QL(18,10));}}
+  else if(mcRace==2){mcRaceT+=dt;if(mcRaceT>QI(480)){toast("THE RACE TIMED OUT",0xffb9b39a,QI(2));mcRaceEnd();}}
+  else if(mcRace==3){mcRaceT+=dt;mcEndT+=dt;if(mcEndT>QI(9))mcRaceEnd();}
+  /* who is where on the track */
+  MObs ob[MCNC+1];int no=0;for(int i=0;i<MCNC;i++){const F1*c=&mcc[i];ob[no++]=(MObs){c->s,c->u,c->v,c->parked||(i==0&&!mcIn)};}
+  mcPedOn=0;if(!mcIn&&PL.z<0){mcProj(PL.x,PL.z,&mcPH,&mcPS,&mcPU);mcPedOn=qabs(mcPU)<MCHW+QL(3,10)&&qabs(PL.y-mcY[mcPH])<QI(2);if(mcPedOn)ob[no++]=(MObs){mcPS,mcPU,0,1};}
+  /* your car */
+  F1*p=&mcc[0];
+  if(mcIn){const q32 st=QI(((K[KC_D]||K[KC_RIGHT])?1:0)-((K[KC_A]||K[KC_LEFT])?1:0)),thr=(K[KC_W]||K[KC_UP])?QI(1):0,brk=(K[KC_S]||K[KC_DOWN])?QI(1):0;
+    p->sIn+=clampd(st-p->sIn,-QM(dt,QI(5)),QM(dt,QI(5)));
+    if(mcRace==1){p->v=0;p->rpm=lerp(p->rpm,thr?QI(11000):QI(4200),mind(QI(1),dt*5));}
+    else{const q32 olds=p->s;const q32 hit=f1Step(p,p->sIn,thr,brk,dt);const int lap0=p->lap;mcLapCross(p,olds);
+      if(hit>QI(2)&&p->wallCd<=0){mcSparks(p,hit);shake+=mind(QL(6,10),QM(hit,QL(4,100)));p->wallCd=QL(3,10);}
+      if(mcRace==0&&p->lap!=lap0){if(p->lap>lap0&&mcLapOn){char b[96],t[16];p->last=p->lapT;const int nb=mcBest<=0||p->last<mcBest;if(nb)mcBest=p->last;fmtRace(t,sizeof t,p->last);
+          snprintf(b,sizeof b,"LAP %s%s",t,nb?" \xc2\xb7 NEW BEST":"");toast(b,nb?0xffb06aff:0xffe8e4d2,QI(2));score+=QI(nb?60:20);sndCheckpoint();}
+        if(p->lap>lap0){mcLapOn=1;p->lapT=0;}}
+      if(mcRace==2&&!p->fin&&p->lap>lap0&&p->lap>1&&p->lap<=MCLAPS){char b[64];snprintf(b,sizeof b,"LAP %d/%d \xc2\xb7 %s",p->lap,MCLAPS,ORD[mcRank(0)-1]);toast(b,0xffff3b30,QL(16,10));sndCheckpoint();}
+      if(mcRace==2&&p->lap>MCLAPS&&!p->fin){p->fin=1;p->finT=mcRaceT;p->place=++mcPlace;const int pl=p->place,pts=pl==1?1500:pl==2?1000:pl==3?700:300;score+=QI(pts);
+        char b[96],t[16];fmtRace(t,sizeof t,p->finT);snprintf(b,sizeof b,"CHEQUERED FLAG \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 +%d",t,ORD[pl-1],pts);toast(b,0xffff3b30,QI(4));
+        if(pl==1)toast("YOU WON THE MONACO GRAND PRIX! INTO THE HARBOUR WITH YOU... (NOT REALLY)",0xffffd400,QI(4));
+        sndNoise(0,QL(28,10),FT_BP,QI(1400),QL(6,10),QL(12,100),0,QI(900));for(int q=0;q<6;q++)sndTone(q*QL(9,100),QL(2,10),OSC_SQUARE,523*qpow(QL(126,100),QI(q%3))*(q>=3?2:1),523*qpow(QL(126,100),QI(q%3))*(q>=3?2:1),QL(6,100),0,0);
+        mcRace=3;mcEndT=0;}}
+    p->lapT+=dt;p->wallCd=maxd(0,p->wallCd-dt);
+    /* engine, gearshifts, tyre squeal, smoke */
+    p->engT-=dt;if(p->engT<=0){p->engT=QL(35,1000);const q32 f=p->rpm/20,g=QL(8,1000)+QM(thr,QL(9,1000));sndTone(0,QL(6,100),OSC_SAW,f,QM(f,QL(101,100)),g,0,0);sndTone(0,QL(6,100),OSC_SQUARE,f/2,f/2,QL(4,1000),0,0);}
+    if(p->shift>QL(1,10)){p->shift=QL(1,10);sndNoise(0,QL(5,100),FT_BP,QI(900),QI(2),QL(5,100),0,0);}
+    if(p->skid>QL(15,100)){p->skidT-=dt;if(p->skidT<=0){p->skidT=QL(7,100);sndNoise(0,QL(1,10),FT_BP,QI(2600),QI(5),QL(3,100)+QM(p->skid,QL(5,100)),0,0);
+      for(int sd=-1;sd<=1;sd+=2)addPart((Part){.k=1,.x=p->x-QM(qsin(p->yaw),QL(15,10))+QM(qcos(p->yaw),sd*QL(8,10)),.y=p->y+QL(25,100),.z=p->z-QM(qcos(p->yaw),QL(15,10))-QM(qsin(p->yaw),sd*QL(8,10)),.vx=rnd(-QL(5,10),QL(5,10)),.vy=rnd(QL(3,10),QL(8,10)),.vz=rnd(-QL(5,10),QL(5,10)),.life=QL(12,10),.max=QL(12,10),.size=rnd(QL(2,10),QL(35,100)),.rot=rnd(0,TAU),.rv=QL(3,10),.grow=QL(9,10)});}}
+    mcSync();}
+  /* the others */
+  for(int i=1;i<MCNC;i++){F1*c=&mcc[i];if(mcRace==1){c->v=0;continue;}const int lap0=c->lap;mcAI(c,i,ob,no,dt);
+    if(mcRace==2&&!c->fin&&c->lap>MCLAPS&&lap0<=MCLAPS){c->fin=1;c->finT=mcRaceT;c->place=++mcPlace;}}
+  /* cars bump each other (in track space) */
+  for(int i=0;i<MCNC;i++)for(int j=i+1;j<MCNC;j++){F1*a=&mcc[i],*b=&mcc[j];const q32 ds=mcWrap(b->s-a->s),du=b->u-a->u;
+    if(qabs(ds)>=QI(5)||qabs(du)>=QL(195,100)||qabs(a->y-b->y)>QI(2))continue;
+    const q32 os=QI(5)-qabs(ds),ou=QL(195,100)-qabs(du);
+    if(ou<QM(os,QL(6,10))){const q32 m=ou/2+QL(1,100),sg=du>0?QI(1):-QI(1);
+      a->x-=QM(QM(mcTZ[a->hint],m),sg);a->z+=QM(QM(mcTX[a->hint],m),sg);a->u-=QM(m,sg);b->x+=QM(QM(mcTZ[b->hint],m),sg);b->z-=QM(QM(mcTX[b->hint],m),sg);b->u+=QM(m,sg);}
+    else{F1*r=ds>0?a:b,*f=ds>0?b:a;r->x-=QM(mcTX[r->hint],os);r->z-=QM(mcTZ[r->hint],os);r->s-=os;if(r->v>f->v){const q32 vv=(r->v+f->v)/2;r->v=QM(vv,QL(97,100));if(!f->parked)f->v=vv;}}
+    if((i==0&&mcIn)&&mcBumpT<=0){mcBumpT=QL(4,10);sndNoise(0,QL(2,10),FT_LP,QI(500),QL(8,10),QL(15,100),0,QI(200));shake+=QL(2,10);}}
+  /* people on the track get shoved out of the way */
+  if(mcPedOn)for(int i=0;i<MCNC;i++){const F1*c=&mcc[i];if(i==0&&!mcIn)continue;const q32 fx=qsin(c->yaw),fz=qcos(c->yaw),dx=PL.x-c->x,dz=PL.z-c->z,lz=QM(dx,fx)+QM(dz,fz),lx=QM(dx,fz)-QM(dz,fx);
+    if(qabs(lz)<QL(29,10)&&qabs(lx)<QL(13,10)){const q32 sg=lx>0?QI(1):-QI(1),push=QL(13,10)-qabs(lx);PL.x+=QM(QM(fz,push),sg);PL.z-=QM(QM(fx,push),sg);
+      if(qabs(c->v)>QI(5)){PL.vx=QM(QM(fz,sg),QI(6))+QM(fx,c->v/3);PL.vz=QM(QM(-fx,sg),QI(6))+QM(fz,c->v/3);PL.vy=QI(5);PL.grounded=0;PL.hurt=mind(QI(1),PL.hurt+QL(3,10));shake+=QL(3,10);
+        if(mcBumpT<=0){mcBumpT=QI(2);toast("YELLOW FLAGS! GET BEHIND THE BARRIERS",0xffffd400,QI(2));sndNoise(0,QL(3,10),FT_LP,QI(400),QL(8,10),QL(2,10),0,QI(150));}}}}
+  /* the nearest other car, heard with a little doppler */
+  {int bi=-1;q32 bd=QI(75);for(int i=0;i<MCNC;i++){if(i==0&&mcIn)continue;const F1*c=&mcc[i];if(c->parked||c->v<QI(2))continue;const q32 d=hyp2(c->x-PL.x,c->z-PL.z);if(d<bd){bd=d;bi=i;}}
+    static q32 aiT=0;aiT-=dt;if(bi>=0&&aiT<=0){aiT=QL(6,100);const F1*c=&mcc[bi];const q32 dx=PL.x-c->x,dz=PL.z-c->z,l=maxd(bd,QI(1)),vr=clampd(QD(QM(QM(qsin(c->yaw),c->v),dx)+QM(QM(qcos(c->yaw),c->v),dz),l),-QI(150),QI(150));
+      const q32 f=QM(c->rpm/20,QD(QI(340),QI(340)-vr)),k=QI(1)-QD(bd,QI(75)),g=QM(QM(k,k),QL(2,100));sndTone(0,QL(8,100),OSC_SAW,f,f,g,panOf(c->x,c->z),0);sndTone(0,QL(8,100),OSC_SQUARE,f/2,f/2,g/3,panOf(c->x,c->z),0);}}
+}
+
+/* ---- drawing: water, cars, the start lights, the tunnel lamps, the marshal ---- */
+static q32 mcWY(q32 x,q32 z){return QM(QL(5,100),qsin(QM(x,QL(7,10))+QM(mcT,QL(13,10))))+QM(QL(4,100),qsin(QM(z,QL(9,10))-QM(mcT,QL(17,10))+QM(x,QL(3,10))));}
+static void mcWaterTri(q32 ax,q32 ay,q32 az,q32 bx,q32 by,q32 bz,q32 cx,q32 cy,q32 cz,q32 dep,int mask){
+  const q32 ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;
+  q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);q32 nl=hyp3(nx,ny,nzz);if(nl==0)nl=QI(1);if(ny<0)nl=-nl;nx=QD(nx,nl);ny=QD(ny,nl);nzz=QD(nzz,nl);
+  const q32 mx=(ax+bx+cx)/3,my=(ay+by+cy)/3,mz=(az+bz+cz)/3;
+  q32 ex=mx-CX,ey=my-CY,ez=mz-CZ;q32 el=hyp3(ex,ey,ez);if(el==0)el=QI(1);ex=QD(ex,el);ey=QD(ey,el);ez=QD(ez,el);
+  const q32 dn=QM(ex,nx)+QM(ey,ny)+QM(ez,nzz);if(dn>=0)return;
+  const q32 dk=clampd(QD(dep,QI(3)),0,QI(1)),fm=dep<QL(2,10)?QM(QM(QI(1)-QD(maxd(0,dep),QL(2,10)),QL(7,10)+QM(QL(3,10),qsin(mcT*3+QM(mx,QL(23,10))+QM(mz,QL(17,10))))),QL(6,10)):0;
+  q32 r=lerp(QI(46),QI(10),dk),g=lerp(QI(170),QI(84),dk),b=lerp(QI(186),QI(150),dk),a=clampd(QL(6,10)+QM(dep,QL(25,100)),QL(6,10),dep>QI(3)?QI(1):QL(92,100));
+  if(MODE==M_VECTOR){const q32 k=QL(55,100)+QM(QL(45,100),fm);setWire(60*k+190*fm,150*k+100*fm,255*k);MCR=MCG=MCB=0;MBL=0;MTWO=1;}
+  else if(MODE==RTM){r=lerp(r,QI(245),fm);g=lerp(g,QI(250),fm);b=lerp(b,QI(250),fm);MCR=r;MCG=g;MCB=b;MA=maxd(a,QM(QL(92,100),fm));MBL=3;MTWO=1;}
+  else if(LUSHY){
+    const q32 ry=ey-QM(2*dn,ny),sp=QM((ex-QM(2*dn,nx)),LX)+QM(ry,LY)+QM((ez-QM(2*dn,nzz)),LZ),fr=QL(1,10)+QM(QL(9,10),qpow(QI(1)+dn,QI(4))),t=ry>0?qsqrt(mind(QI(1),QD(qasin(mind(QI(1),ry)),QL(125,100)))):0;
+    r=lerp(r,lerp(LFOG[0],LZEN[0],t),fr);g=lerp(g,lerp(LFOG[1],LZEN[1],t),fr);b=lerp(b,lerp(LFOG[2],LZEN[2],t),fr);
+    const q32 dif=QL(84,100)+QM(QL(3,10),maxd(0,QM(nx,LX)+QM(ny,LY)+QM(nzz,LZ)));r=QM(r,dif);g=QM(g,dif);b=QM(b,dif);
+    const q32 spec=sp>0?QM(qpow(sp,QI(10)),QL(5,10))+QM(qpow(sp,QI(60)),QL(14,10)):0;if(spec>QL(1,100)){r+=spec*255;g+=spec*250;b+=spec*230;a=maxd(a,mind(QI(1),spec));}
+    r=lerp(r,QI(248),fm);g=lerp(g,QI(252),fm);b=lerp(b,QI(252),fm);a=maxd(a,QM(QL(92,100),fm));
+    MCR=r>QI(255)?QI(255):r;MCG=g>QI(255)?QI(255):g;MCB=b>QI(255)?QI(255):b;MA=a;MBL=3;MTWO=1;}
+  else{const q32 dif=QL(75,100)+QM(QL(35,100),maxd(0,QM(nx,LX)+QM(ny,LY)+QM(nzz,LZ)));r=lerp(QM(QM(r,QL(8,10)),dif),QI(240),fm);g=lerp(QM(QM(g,QL(8,10)),dif),QI(245),fm);b=lerp(QM(QM(b,QL(85,100)),dif),QI(245),fm);MCR=mind(QI(255),r);MCG=mind(QI(255),g);MCB=mind(QI(255),b);MA=maxd(a,QM(QL(9,10),fm));MBL=3;MTWO=1;}
+  camXf(ax,ay,az,0);camXf(bx,by,bz,5);camXf(cx,cy,cz,10);CV[3]=CV[4]=CV[8]=CV[9]=CV[13]=CV[14]=0;tri3(MODE==M_VECTOR?mask:0);MTWO=0;MBL=0;
+}
+static void mcWaterRect(q32 x0,q32 x1,q32 z0,q32 z1){
+  const q32 a=maxd(x0,CX-FAR),b=mind(x1,CX+FAR),c=maxd(z0,CZ-FAR),d=mind(z1,CZ+FAR);if(a>=b||c>=d)return;
+  static q32 XS[128],ZS[128],YY[128*128],DD[128*128];
+  const int nx=seaList(XS,128,a,b,CX),nz=seaList(ZS,128,c,d,CZ);
+  for(int j=0;j<nz;j++)for(int i=0;i<nx;i++){const int o=j*nx+i;YY[o]=mcWY(XS[i],ZS[j]);DD[o]=YY[o]-mcH(XS[i],ZS[j]);}
+  for(int j=0;j+1<nz;j++)for(int i=0;i+1<nx;i++){const int p=j*nx+i,q=p+1,r=p+nx+1,s=p+nx;
+    if(maxd(maxd(DD[p],DD[q]),maxd(DD[r],DD[s]))<-QL(5,100))continue;
+    const q32 xa=XS[i],xb=XS[i+1],za=ZS[j],zb=ZS[j+1];
+    mcWaterTri(xa,YY[p],za,xb,YY[q],za,xb,YY[r],zb,maxd(0,(DD[p]+DD[q]+DD[r])/3),1);mcWaterTri(xa,YY[p],za,xb,YY[r],zb,xa,YY[s],zb,maxd(0,(DD[p]+DD[r]+DD[s])/3),4);}
+}
+static void mcDrawCar(const F1*c,int i,int cock){
+  const M34 M=mC(4,mT(c->x,c->y,c->z),mRY(c->yaw),mRX(c->pitch),mRZ(c->roll));
+  setWire(QM(MCLIV[i][0],QI(200))+QI(55),QM(MCLIV[i][1],QI(200))+QI(55),QM(MCLIV[i][2],QI(200))+QI(55));
+  drawMeshO(&M_F1B,M,DO(.tint=MCLIV[i]));drawMesh(&M_F1C,M);
+  for(int w=0;w<4;w++){const q32 sx=(w&1)?QI(1):-QI(1);
+    drawMesh(&M_F1W,w<2?mMul(M,mC(2,mT(QM(sx,QL(82,100)),QL(36,100),QL(178,100)),mRY(c->steer))):mMul(M,mC(2,mT(QM(sx,QL(8,10)),QL(36,100),-QL(155,100)),mS(QL(11,10),QI(1),QI(1)))));}
+  if(!cock)drawMeshO(&M_ICO,mMul(M,mC(2,mT(0,QL(8,10),-QL(15,100)),mS(QL(15,100),QL(16,100),QL(18,100)))),DO(.tint=MCHEL[i]));
+}
+static void mcDraw(void){
+  if(!mcBuilt||CZ>FAR+QI(4))return;
+  mcWaterRect(QI(54),QI(134),QI(-258),QI(-136));mcWaterRect(QI(-40),QI(262),QI(-440),QI(-282));mcWaterRect(QI(186),QI(262),QI(-282),QI(-30));
+  for(int i=0;i<MCNC;i++){const F1*c=&mcc[i];if(hyp2(c->x-CX,c->z-CZ)>FAR+QI(6))continue;mcDrawCar(c,i,i==0&&mcIn&&!thirdPerson);}
+  /* start lights on the gantry: five pods of two */
+  {q32 x,z,y,tx,tz;mcAt(mcS0p,&x,&z,&y,&tx,&tz);if(hyp2(x-CX,z-CZ)<FAR){const M34 R=mRY(qatan2(tx,tz));static const q32 RD[3]={QI(1),QL(8,100),QL(6,100)},DK[3]={QL(18,100),QL(16,100),QL(16,100)};
+    for(int p=0;p<5;p++)for(int r=0;r<2;r++){const q32 u=QM(QI(p-2),QL(8,10)),px=x+QM(u,tz)-QM(tx,QL(4,10)),pz=z-QM(u,tx)-QM(tz,QL(4,10)),py=y+QL(66,10)-QM(QI(r),QL(42,100));
+      if(mcRace==1&&p<mcLit){setWire(QI(255),QI(40),QI(30));glowBox(px,py,pz,QL(3,10),QL(3,10),QL(8,100),R,RD);}else drawMeshO(&M_UNIT,mC(3,mT(px,py,pz),R,mS(QL(3,10),QL(3,10),QL(8,100))),DO(.tint=DK));}}}
+  /* tunnel lamps */
+  {static const q32 TL[3]={QI(1),QL(88,100),QL(62,100)};setWire(QI(255),QI(220),QI(150));
+    for(int k=0;k<mcN;k+=6){if(!mcTun[k]||hyp2(mcX[k]-CX,mcZ[k]-CZ)>FAR)continue;const M34 R=mRY(qatan2(mcTX[k],mcTZ[k]));
+      for(int sd=-1;sd<=1;sd+=2){const V3 p=mcRP(k,sd*QI(3),QL(61,10));glowBox(p.v[0],p.v[1],p.v[2],QL(25,100),QL(6,100),QL(15,10),R,TL);}}}
+  /* the race marshal with a flag: green in practice, chequered at the finish */
+  if(hyp2(mcMX-CX,mcMZ-CZ)<QI(60)){const M34 B=mC(2,mT(mcMX,mcMY,mcMZ),mRY(mcMYaw));static const q32 OR[3]={QI(1),QL(5,10),QL(1,10)},DKB[3]={QL(2,10),QL(2,10),QL(24,100)},SKN[3]={QL(93,100),QL(76,100),QL(62,100)},GF[3]={QL(1,10),QL(75,100),QL(25,100)},WH[3]={QI(1),QI(1),QI(1)},BKF[3]={QL(1,10),QL(1,10),QL(1,10)};
+    setWire(QI(255),QI(160),QI(60));
+    part3(B,-QL(11,100),QL(42,100),0,QL(16,100),QL(84,100),QL(18,100),TX_FLAT,DKB);part3(B,QL(11,100),QL(42,100),0,QL(16,100),QL(84,100),QL(18,100),TX_FLAT,DKB);
+    part3(B,0,QL(118,100),0,QL(44,100),QL(7,10),QL(26,100),TX_FLAT,OR);part3(B,0,QL(165,100),0,QL(2,10),QL(24,100),QL(22,100),TX_FLAT,SKN);
+    const q32 wv=mcRace==3?QM(qsin(mcT*9),QL(6,10)):QM(qsin(mcT*2),QL(15,100));const M34 A=mMul(B,mC(2,mT(QL(28,100),QL(145,100),0),mRZ(QL(25,10)+wv)));part3(A,0,QL(35,100),0,QL(1,10),QL(7,10),QL(1,10),TX_FLAT,OR);
+    if(mcRace!=1){const M34 F=mMul(A,mT(0,QL(75,100),0));if(mcRace==3){for(int a=0;a<4;a++)for(int b=0;b<3;b++)part3(F,QL(12,100)+QM(QI(a),QL(15,100)),QM(QI(b),QL(15,100)),0,QL(15,100),QL(15,100),QL(2,100),TX_FLAT,((a+b)&1)?BKF:WH);}
+      else part3(F,QL(32,100),QL(15,100),0,QL(6,10),QL(45,100),QL(2,100),TX_FLAT,GF);}}
+}
+static void mcCam(q32*cx,q32*cy,q32*cz,q32*yaw,q32*pit){
+  const F1*c=&mcc[0];
+  if(thirdPerson){mcCY+=QM(wrapA(c->yaw-mcCY),mind(QI(1),lastDt*5));const q32 d=QL(68,10);*cx=c->x-QM(qsin(mcCY),d);*cz=c->z-QM(qcos(mcCY),d);*cy=maxd(c->y+QL(24,10),terrainH(*cx,*cz)+QI(1));*yaw=mcCY;*pit=-QL(15,100);}
+  else{const q32 b=-QL(70,100);*cx=c->x+QM(qsin(c->yaw),b);*cz=c->z+QM(qcos(c->yaw),b);*cy=c->y+QL(145,100)-QM(c->pitch,b);*yaw=c->yaw;*pit=-c->pitch-QL(8,100);mcCY=c->yaw;}
+}
+/* ---- PEACE plumbing ---- */
+static int mcTarget(q32 best){
+  (void)best;mcTgt=-1;if(!mcBuilt)return 0;
+  if(mcIn){if(mcRace==1)snprintf(pPrompt,sizeof pPrompt,"lights\xe2\x80\xa6 %d",mcLit);
+    else if(qabs(mcc[0].v)<QI(2)){snprintf(pPrompt,sizeof pPrompt,mcRace==2?"*F* retire from the race":"*F* climb out");mcTgt=2;}else pPrompt[0]=0;return 1;}
+  if(PL.z>QI(2))return 0;
+  const F1*c=&mcc[0];
+  if(hyp2(c->x-PL.x,c->z-PL.z)<QL(34,10)&&qabs(c->y-PL.y)<QI(2)){mcTgt=0;snprintf(pPrompt,sizeof pPrompt,"*F* drive your F1 car \xc2\xb7 soft tyres");return 1;}
+  if(hyp2(mcMX-PL.x,mcMZ-PL.z)<QL(26,10)){if(mcRace){snprintf(pPrompt,sizeof pPrompt,"the Grand Prix is on");return 1;}
+    mcTgt=1;snprintf(pPrompt,sizeof pPrompt,"*F* start the Monaco Grand Prix \xc2\xb7 3 laps \xc2\xb7 5 rivals");return 1;}
+  return 0;
+}
+static void mcUse(void){
+  if(mcIn){if(mcRace==1)return;if(qabs(mcc[0].v)>=QI(2))return;if(mcRace==2){toast("RETIRED. THE MARSHALS PUSH YOU INTO THE PIT BOX.",0xffb9b39a,QL(24,10));mcRaceEnd();}mcExit();return;}
+  if(mcTgt==0)mcEnter();else if(mcTgt==1&&!mcRace)mcRaceStart();
+}
+static void mcBuild(void){
+  if(mcBuilt)return;mcBuilt=1;mcBuildF=1;const uint32_t saved=rngState;rngSeed(19290414);
+  mcTrack();mcGrid();mcGroundMesh();mcRoadMesh();mcTown();mcCarMeshes();
+  {const V3 m=mcSP(mcS0p+QI(4),-(MCHW+QL(28,10)),0);mcMX=m.v[0];mcMZ=m.v[2];mcMY=terrainH(mcMX,mcMZ);mcMYaw=M_PI/2;mcCircCol(mcMX,mcMZ,QL(3,10),mcMY+QL(18,10));}
+  mcCarsInit();
+  mcBuildF=0;rngState=saved;
+}
+static void mcOff(void){
+  if(mcFar){setFar(QI(82),QI(26));mcFar=0;}
+  if(!mcBuilt)return;
+  mcIn=0;mcRace=0;mcLit=0;mcCarsInit();
+  if(PL.z<QI(1)){PL.z=QL(15,10);PL.x=clampd(PL.x,QI(1),QI(WORLD-1));PL.y=terrainH(PL.x,PL.z);PL.vy=0;PL.crouch=0;PL.ch=0;}
+}
+static void mcReset(void){if(mcFar){setFar(QI(82),QI(26));mcFar=0;}mcIn=0;mcRace=0;mcLit=0;mcSeen=0;mcBest=0;mcLapOn=0;mcPH=-1;if(mcBuilt)mcCarsInit();}
+#undef MQC
 
 /* =====================================================================
  *  CHAMBORD (C only). In PEACE a slipgate hums behind one of the dachas;
@@ -7571,19 +8219,19 @@ static void togglePeace(void){
   if(inCh){toast("THE SLIPGATE IS THE WAY HOME",0xffc8a0ff,QI(2));return;}
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();pMeadows();}beachBuild();sgSetup();tgSetup();
+    if(!peaceBuilt){peaceBuild();peaceSettle();pMeadows();}beachBuild();mcBuild();sgSetup();tgSetup();
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=QL(5,10);pSit=0;
-    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));
+    toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));toast("F1 STREET CIRCUIT ON THE SOUTH COAST \xc2\xb7 SOFT TYRES \xc2\xb7 THE MONACO GRAND PRIX",0xffff3b30,QI(4));
     if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,QI(4));}
     if(tgPlot>=0){char b[96];snprintf(b,sizeof b,"A GREEN SLIPGATE BEHIND %s: THE TALLWOOD",plots[tgPlot].n);toast(b,0xffa8f0b0,QI(4));}
     sndTone(0,QL(5,10),OSC_SINE,QI(523),QI(523),QL(6,100),0,1);sndTone(QL(25,100),QL(5,10),OSC_SINE,QI(659),QI(659),QL(6,100),0,1);sndTone(QL(5,10),QL(9,10),OSC_SINE,QI(784),QI(784),QL(6,100),0,1);
   }else{
-    if(pRide>=0){critDismount();}beachOff();pSit=0;PL.crouch=0;spawnT=QI(6);fpvT=QI(18);nextObjective();
+    if(pRide>=0){critDismount();}beachOff();mcOff();pSit=0;PL.crouch=0;spawnT=QI(6);fpvT=QI(18);nextObjective();
     toast("WAR. DRONES INBOUND.",0xffff5a3c,QI(3));sndTone(0,QL(4,10),OSC_SQUARE,QI(330),QI(220),QL(6,100),0,0);
   }
 }
 
-static void peaceReset(void){trReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){trReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   q32 cx,cy,cz,yaw,pit;
@@ -7597,6 +8245,7 @@ static void render3D(void){
       const q32 dd=PL.alive?QL(36,10):QL(36,10)+PL.deathT;cx=PL.x-QM(fx,dd)+QM(rx,QL(6,10));cz=PL.z-QM(fz,dd)+QM(rz,QL(6,10));cy=head+QL(35,100)-QM(fy,dd);const q32 g=inCh?-QHUGE:surfaceH(cx,cz)+QL(4,10);if(cy<g)cy=g;yaw=PL.yaw;pit=PL.pitch;
     }else{cx=PL.x;cz=PL.z;cy=PL.ecam-QM(QM(qabs(qsin(PL.bob)),QL(5,100)),PL.bobAmt)-QM(PL.landDip,QL(3,10));yaw=PL.yaw;pit=PL.pitch;}
   }
+  if(gstate!=GS_MENU&&peace&&mcIn&&!inCh)mcCam(&cx,&cy,&cz,&yaw,&pit);
   if(shake>0){yaw+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));pit+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));cy+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(5,100));}
   setCamera(cx,cy,cz,yaw,pit);
   lcOn=0;
@@ -7949,11 +8598,45 @@ static void beachHUD(q32 c0,q32 y0,q32 cw,q32 span){
       for(int r=0;r<nSki;r++){const Ski*k=&sk[ord[r]];char tt[16];if(k->fin)fmtRace(tt,sizeof tt,k->finT);else snprintf(tt,sizeof tt,"racing");
         snprintf(b,sizeof b,"%s  %s",ORD[r],ord[r]?DNAME[dnc[k->dn].name]:"YOU");txt(b,bx+20*s,by+(52+r*22)*s,ord[r]?HEX(0xf2efe4):HEX(0xffd400),14*s,AL_LEFT);txt(tt,bx+bw-20*s,by+(52+r*22)*s,HEX(0xcfc8a8),14*s,AL_RIGHT);}}}
 }
+/* the south coast's HUD: the way there, labels, and the dashboard when you drive */
+static void mcHUD(q32 c0,q32 y0,q32 cw,q32 span){
+  if(!mcBuilt)return;
+  const q32 s=UI,w=QI(CW),h=QI(CH);char b[160],t[16],t2[16];
+  if(!mcSeen&&!bRace&&!mcIn&&PL.z>QI(4)){const q32 bx=QI(123),bz=QI(-8),an=wrapA(qatan2(bx-PL.x,bz-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;
+    tri2(x,y0-18*s,6*s,M_PI,HEX(0xff3b30));snprintf(b,sizeof b,"\xe2\x96\xb6 F1 STREET CIRCUIT  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+80*s,HEX(0xff3b30),13*s,AL_CENTER);}
+  if(PL.z<QI(30)){
+    beachLabel("CASINO",QI(136),terrainH(QI(136),QI(-27))+QI(22),QI(-27),QI(140),HEX(0xffd27a),QI(20));
+    beachLabel("GRAND HOTEL",QI(182),mcY[mcN/2]+QI(30),QI(-145),QI(140),HEX(0xf2efe4),QI(16));
+    beachLabel("PIT LANE",QI(30),terrainH(QI(30),QI(-200))+QI(5),QI(-200),QI(60),HEX(0xe8e4d2),QI(13));
+    if(!mcIn){if(!mcRace)beachLabel("RACE CONTROL",mcMX,mcMY+QL(24,10),mcMZ,QI(40),HEX(0x7dff8a),QI(13));
+      beachLabel("YOUR F1 CAR",mcc[0].x,mcc[0].y+QL(18,10),mcc[0].z,QI(50),HEX(0xffd400),QI(13));}
+    for(int i=1;i<MCNC;i++){const F1*c=&mcc[i];if(hyp2(c->x-CX,c->z-CZ)<QI(45))beachLabel(MCDN[i],c->x,c->y+QL(17,10),c->z,QI(45),RGBA(QT(MCLIV[i][0]*200)+55,QT(MCLIV[i][1]*200)+55,QT(MCLIV[i][2]*200)+55,QI(1)),QI(11));}}
+  if(!mcIn)return;
+  const F1*p=&mcc[0];
+  txt("(S) SOFT",16*s,h-176*s,HEX(0xff3b30),14*s,AL_LEFT);
+  snprintf(b,sizeof b,"TYRES %d%%  %s",(int)QT(jsround(QM(QI(1)-p->tw,QI(100)))),p->tt<QL(55,100)?"COLD":p->tt>QL(85,100)?"HOT":"IN THE WINDOW");txt(b,96*s,h-176*s,HEX(0xe8e4d2),12*s,AL_LEFT);
+  snprintf(b,sizeof b,"%d KM/H",(int)QT(jsround(QM(qabs(p->v),QL(36,10)))));txt(b,16*s,h-146*s,p->skid>QL(15,100)?HEX(0xff9a1f):HEX(0xf2efe4),26*s,AL_LEFT);
+  if(p->v<-QL(5,10))snprintf(b,sizeof b,"R");else snprintf(b,sizeof b,"%d",p->gear);txt(b,16*s,h-112*s,HEX(0xffd400),22*s,AL_LEFT);
+  bar(46*s,h-124*s,190*s,9*s,clampd(QD(p->rpm-QI(4000),QI(8400)),0,QI(1)),p->rpm>QI(11600)?HEX(0xff3b30):p->rpm>QI(10000)?HEX(0xffd400):HEX(0x7dff8a));
+  if(mcRace==0){fmtRace(t,sizeof t,p->lapT);
+    if(mcLapOn){char l[16]="-",bb[16]="-";if(p->last>0)fmtRace(l,sizeof l,p->last);if(mcBest>0)fmtRace(bb,sizeof bb,mcBest);snprintf(b,sizeof b,"PRACTICE \xc2\xb7 LAP %s \xc2\xb7 LAST %s \xc2\xb7 BEST %s",t,l,bb);}
+    else snprintf(b,sizeof b,"PRACTICE \xc2\xb7 CROSS THE LINE TO START A TIMED LAP");
+    txt(b,c0,y0+44*s,HEX(0xff3b30),15*s,AL_CENTER);}
+  else if(mcRace>=2){fmtRace(t,sizeof t,p->fin?p->finT:mcRaceT);snprintf(b,sizeof b,"MONACO GRAND PRIX \xc2\xb7 %s \xc2\xb7 LAP %d/%d \xc2\xb7 %s OF %d",t,clampi(p->lap,1,MCLAPS),MCLAPS,ORD[mcRank(0)-1],MCNC);txt(b,c0,y0+44*s,HEX(0xff3b30),15*s,AL_CENTER);}
+  txt(MCSN[mcSec[p->hint]],c0,y0+80*s,HEX(0xe8e4d2),12*s,AL_CENTER);
+  if(mcRace==1){const q32 bw=34*s,gap=12*s,x0=w/2-(5*bw+4*gap)/2,y=QM(h,QL(26,100));fillRect(x0-gap,y-gap,5*bw+6*gap,bw+2*gap,RGBA(10,10,12,QL(8,10)));
+    for(int i=0;i<5;i++)fillRect(x0+i*(bw+gap),y,bw,bw,i<mcLit?HEX(0xff2a1a):HEX(0x3a1010));}
+  if(mcRace==3){int ord[MCNC];for(int i=0;i<MCNC;i++)ord[i]=i;for(int i=0;i<MCNC;i++)for(int j=i+1;j<MCNC;j++)if(mcProg(&mcc[ord[j]])>mcProg(&mcc[ord[i]])){const int q=ord[i];ord[i]=ord[j];ord[j]=q;}
+    const q32 bw=320*s,bh=(40+MCNC*22)*s,bx=w/2-bw/2,by=QM(h,QL(2,10));fillRect(bx,by,bw,bh,RGBA(24,10,10,QL(84,100)));strokeRect(bx,by,bw,bh,QI(1),RGBA(255,59,48,QL(6,10)));
+    txt("MONACO GRAND PRIX \xc2\xb7 RESULT",w/2,by+26*s,HEX(0xff3b30),17*s,AL_CENTER);
+    for(int r=0;r<MCNC;r++){const F1*c=&mcc[ord[r]];if(c->fin)fmtRace(t2,sizeof t2,c->finT);else snprintf(t2,sizeof t2,"RUNNING");
+      snprintf(b,sizeof b,"%s  %s",ORD[r],MCDN[ord[r]]);txt(b,bx+20*s,by+(52+r*22)*s,ord[r]?HEX(0xf2efe4):HEX(0xffd400),14*s,AL_LEFT);txt(t2,bx+bw-20*s,by+(52+r*22)*s,HEX(0xcfc8a8),14*s,AL_RIGHT);}}
+}
 static void drawPeaceHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
-  beachHUD(c0,y0,cw,span);
+  beachHUD(c0,y0,cw,span);mcHUD(c0,y0,cw,span);
   /* nearest dacha you haven't visited (or the nearest one once you've seen them all) */
-  if(!bRace){int bi=-1;q32 bd=QHUGE;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const q32 d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>QI(9)){bd=d;bi=i;}}
+  if(!bRace&&!mcIn){int bi=-1;q32 bd=QHUGE;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const q32 d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>QI(9)){bd=d;bi=i;}}
     if(bi>=0){const Plot*p=&plots[bi];const q32 an=wrapA(qatan2(p->x-PL.x,p->z-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
       snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",p->n,(int)QT(jsround(bd)));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}}
   if(sgPlot>=0){const q32 an=wrapA(qatan2(sgX-PL.x,sgZ-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,6*s,M_PI,HEX(0xc8a0ff));
@@ -7972,7 +8655,7 @@ static void drawPeaceHUD(q32 c0,q32 y0,q32 cw,q32 span){
   snprintf(b,sizeof b,"HARVEST %d \xc2\xb7 GIFTS %d \xc2\xb7 DACHAS %d/%d",pHarv,pGifts,nv,nPlots);txt(b,16*s,52*s,HEX(0xe8e4d2),13*s,AL_LEFT);
   txt("P back to war",16*s,70*s,HEX(0xb9b39a),12*s,AL_LEFT);
   /* bars */
-  txt(bRace?"JET SKI":bDance?"DANCING":pRide>=0?(crit[pRide].sp==SP_HORSE?"ON A HORSE":"ON A MAMMOTH"):pSit?"RESTING":"PEACEFUL",16*s,h-78*s,HEX(0x7dff8a),16*s,AL_LEFT);
+  txt(bRace?"JET SKI":mcIn?"F1 CAR":bDance?"DANCING":pRide>=0?(crit[pRide].sp==SP_HORSE?"ON A HORSE":"ON A MAMMOTH"):pSit?"RESTING":"PEACEFUL",16*s,h-78*s,HEX(0x7dff8a),16*s,AL_LEFT);
   bar(16*s,h-62*s,220*s,14*s,PL.hp/100,HEX(0x5fd35f));snprintf(b,sizeof b,"%d",(int)QT(qceil(PL.hp)));txt(b,246*s,h-50*s,HEX(0xe8e4d2),14*s,AL_LEFT);
   bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
   /* basket */
