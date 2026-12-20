@@ -10016,9 +10016,9 @@ static q32 menuLayout(q32 m,int draw){
     y+=bh+6*m;}
   y+=10*m;
   {const q32 fs=QM(QL(125,10),m),lh=QM(fs,QL(175,100));
-    y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch \xc2\xb7 *O* photo mode",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "5* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
-    y+=richText("*P* peace mode: the drones leave, the dachas bloom \xc2\xb7 *F* use \xc2\xb7 *R* eat \xc2\xb7 *O* photo mode",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*P* peace mode: the drones leave, the dachas bloom \xc2\xb7 *F* use \xc2\xb7 *R* eat",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
   y+=10*m;
   {const q32 fs=13*m,lh=QM(fs,QL(16,10));
