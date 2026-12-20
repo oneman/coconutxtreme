@@ -222,9 +222,6 @@ static inline q32 maxd(q32 a,q32 b){return a>b?a:b;}
 static inline q32 mind(q32 a,q32 b){return a<b?a:b;}
 static inline q32 hyp2(q32 a,q32 b){return qsqrt(QM(a,a)+QM(b,b));}
 static inline q32 hyp3(q32 a,q32 b,q32 c){return qsqrt(QM(a,a)+QM(b,b)+QM(c,c));}
-/* bring a vector's largest component to 1 before hyp3: the cross product of a big triangle's edges is thousands of square metres, its square wraps
-   past 2^31, and the "unit" normal came out 65536 long (a white firefly in RAYTRACE, wrong light in LUSH) */
-static inline void nrmScale(q32*x,q32*y,q32*z){const q32 m=qmax(qabs(*x),qmax(qabs(*y),qabs(*z)));if(m>0){*x=QD(*x,m);*y=QD(*y,m);*z=QD(*z,m);}}
 static inline q32 jsround(q32 x){return qfloor(x+QL(5,10));}
 static q32 wrapA(q32 a){a=qmod(a+M_PI,TAU);if(a<0)a+=TAU;return a-M_PI;}
 
@@ -570,6 +567,9 @@ static void setMat(int tex,q32 tr,q32 tg,q32 tb,q32 L,int blend,int two){setMatJ
 static void setWire(q32 r,q32 g,q32 b){WR=r;WG=g;WB=b;}
 static inline int tex5(q32 v){return (int)QT(v)&31;}
 
+/* bring a vector's largest component to 1 before hyp3: the cross product of a big triangle's edges is thousands of square metres, its square wraps
+   past 2^31, and the "unit" normal came out 65536 long (a white firefly in RAYTRACE, wrong light in LUSH) */
+static inline void nrmScale(q32*x,q32*y,q32*z){const q32 m=qmax(qabs(*x),qmax(qabs(*y),qabs(*z)));if(m>0){*x=QD(*x,m);*y=QD(*y,m);*z=QD(*z,m);}}
 static void rasterTri(int a,int b,int c,int mask){
   const q32 x0=PV[a],y0=PV[a+1],x1=PV[b],y1=PV[b+1],x2=PV[c],y2=PV[c+1];
   const q32 e1x=x1-x0,e1y=y1-y0,e2x=x2-x0,e2y=y2-y0,area=QM(e1x,e2y)-QM(e2x,e1y);
