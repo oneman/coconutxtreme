@@ -1131,17 +1131,18 @@ static void wildPlant(MB*mb,int sp,q32 x,q32 y,q32 z){
         mbTri(mb,V(x-QM(cz,QL(2,100)),y,z+QM(ca,QL(2,100))),V(x+QM(cz,QL(2,100)),y,z-QM(ca,QL(2,100))),V(x+QM(ca,l),y+h,z+QM(cz,l)),TX_FLAT,CL(QL(86,100),QL(86,100),QL(72,100)),0,1,NULL,NULL);}break;}
   }
 }
+static int muFoot(q32 x,q32 z);
 static void wildFlowers(void){
   const uint32_t saved=rngState;rngSeed(777123);
-  MB ch[144];for(int i=0;i<144;i++)mbInit(&ch[i],QI(32));
+  MB ch[144],nil;mbInit(&nil,QI(32));for(int i=0;i<144;i++)mbInit(&ch[i],QI(32));
   for(int k=0;k<520;k++){
     const q32 cx=rr(QI(4),QI(WORLD-4)),cz=rr(QI(4),QI(WORLD-4));const int sp=QT(qfloor(RNG()*7));
     const int n=sp==5?1:sp==4?2+QT(qfloor(RNG()*3)):5+QT(qfloor(RNG()*8));
     const int c=cellAt(cx,cz);if(c<0||ctype[c]==T_TRENCH||ctype[c]==T_ROAD||!spotOK(cx,cz,QI(1)))continue;
     for(int i=0;i<n;i++){const q32 x=cx+rr(-QL(14,10),QL(14,10)),z=cz+rr(-QL(14,10),QL(14,10));const int c2=cellAt(x,z);if(c2<0||ctype[c2]==T_TRENCH||ctype[c2]==T_ROAD)continue;
-      const int q=clampi(QT(qfloor(z/16)),0,11)*12+clampi(QT(qfloor(x/16)),0,11);wildPlant(&ch[q],sp,x,terrainH(x,z)-QL(2,100),z);}
+      const int q=clampi(QT(qfloor(z/16)),0,11)*12+clampi(QT(qfloor(x/16)),0,11);wildPlant(muFoot(x,z)?&nil:&ch[q],sp,x,terrainH(x,z)-QL(2,100),z);}   /* none where the museum stands (the RNG runs on, so the rest stay put) */
   }
-  for(int i=0;i<144;i++)addStatic(&ch[i],I3);
+  for(int i=0;i<144;i++)addStatic(&ch[i],I3);mbFree(&nil);
   rngState=saved;
 }
 static void genWorld(void){
@@ -3633,7 +3634,7 @@ static int plotOK(q32 x,q32 z,q32 hx,q32 hz){
   return hi-lo<QL(18,10);
 }
 static void critterSpawn(void);
-static int muTgt;static int muTarget(q32 best);static void muUse(int i);static void muUpdate(q32 dt);static void muDraw(void);
+static int muTgt;static int muCovers(q32 x,q32 z);static int muTarget(q32 best);static void muUse(int i);static void muUpdate(q32 dt);static void muDraw(void);
 static void peaceBuild(void){
   if(peaceBuilt){return;}peaceBuilt=1;
   const uint32_t saved=rngState;rngSeed(19910824);
@@ -4342,7 +4343,7 @@ static void gardenPlant(MB*mb,int k,q32 x,q32 y,q32 z){
 static void pMeadows(void){
   const uint32_t saved=rngState;rngSeed(20260615);
   MB ch[144];for(int i=0;i<144;i++)mbInit(&ch[i],QI(32));
-  #define GP(k,wx,wz) do{const q32 _x=(wx),_z=(wz);gardenPlant(&ch[clampi(QT(qfloor(QD(_z,QI(16)))),0,11)*12+clampi(QT(qfloor(QD(_x,QI(16)))),0,11)],k,_x,terrainH(_x,_z)-QL(3,100),_z);}while(0)
+  #define GP(k,wx,wz) do{const q32 _x=(wx),_z=(wz);if(muCovers(_x,_z))break;gardenPlant(&ch[clampi(QT(qfloor(QD(_z,QI(16)))),0,11)*12+clampi(QT(qfloor(QD(_x,QI(16)))),0,11)],k,_x,terrainH(_x,_z)-QL(3,100),_z);}while(0)
   /* hollyhocks along every front fence, lilacs at the corners, peonies by the gate */
   for(int pi=0;pi<nPlots;pi++){plotFrame(pi);const Plot*p=&plots[pi];q32 wx,wz;
     for(int i=0;i<7;i++){lw(rr(-p->hx+QL(5,10),p->hx-QL(5,10)),-p->hz-QL(55,100),&wx,&wz);if(critOpen(wx,wz,QL(1,10),0))GP(0,wx,wz);}
@@ -8538,16 +8539,70 @@ static void muJames(void){
   muAdd(&mb);
 }
 
+/* ---- the new exhibits: an energy-flow table, the moving charge, the word cabinet; the drill machine, the bouncing ball, the tuning bench ---- */
+static void muAnnex(void){
+  const q32 F=muT;
+  const Col3 OAK=kc(TX_PLANK,QI(150),QI(100),QI(58)),DK=kc(TX_PLANK,QI(84),QI(56),QI(36)),CU=kc(TX_FLAT,QI(200),QI(110),QI(64)),BLK=kc(TX_FLAT,QI(26),QI(26),QI(30)),
+    GILT=kc(TX_FLAT,QI(236),QI(190),QI(78)),GRN=kc(TX_CONC,QI(128),QI(124),QI(120)),ST=kc(TX_FLAT,QI(150),QI(154),QI(160)),CRM=kc(TX_FLAT,QI(232),QI(222),QI(184)),
+    SPK=kc(TX_FLAT,QI(44),QI(40),QI(42)),RED=kc(TX_FLAT,QI(150),QI(32),QI(30));
+  MB mb;mbInit(&mb,QI(32));
+  #define LEGS(x0,z0,x1,z1,h,c) for(int i_=0;i_<4;i_++){const q32 lx=(i_&1)?(x1)-QL(7,100):(x0),lz=(i_>>1)?(z1)-QL(7,100):(z0);muBox(&mb,lx,F,lz,lx+QL(7,100),F+(h),lz+QL(7,100),TX_PLANK,c,KM_PARQ,0);}
+  /* the energy-flow table: a battery, two copper wires, a knife switch, a lamp */
+  muBox(&mb,QL(884,10),F+QL(74,100),QL(1057,10),QL(906,10),F+QL(8,10),QL(1069,10),TX_PLANK,OAK,KM_PARQ,0);LEGS(QL(884,10),QL(1057,10),QL(906,10),QL(1069,10),QL(74,100),DK);
+  muAddCol(QL(884,10),QL(1057,10),QL(906,10),QL(1069,10),F+QL(8,10));
+  muBox(&mb,QL(8855,100),F+QL(8,10),QL(10605,100),QL(8895,100),F+QL(105,100),QL(10655,100),TX_FLAT,BLK,KM_PAINT,0);
+  muBox(&mb,QL(8855,100),F+QL(105,100),QL(10605,100),QL(8895,100),F+QL(108,100),QL(10655,100),TX_FLAT,CU,KM_STEEL,0);
+  kHCyl(&mb,0,QL(8895,100),QL(9015,100),QL(10615,100),F+QL(95,100),QL(9,1000),6,CU,KM_STEEL);kHCyl(&mb,0,QL(8895,100),QL(9015,100),QL(10645,100),F+QL(95,100),QL(9,1000),6,CU,KM_STEEL);
+  for(int k=0;k<4;k++)muBox(&mb,QL(8915,100)+k*QL(33,100)-QL(2,100),F+QL(8,10),QL(10605,100),QL(8915,100)+k*QL(33,100)+QL(2,100),F+QL(95,100),QL(10655,100),TX_FLAT,CRM,0,0);   /* little porcelain posts */
+  muBox(&mb,QL(9005,100),F+QL(8,10),QL(10605,100),QL(9045,100),F+QL(86,100),QL(10655,100),TX_FLAT,BLK,0,0);mbCyl(&mb,QL(9025,100),QL(1063,10),F+QL(86,100),F+QL(108,100),QL(12,1000),QL(12,1000),6,TX_FLAT,ST,0);
+  muBox(&mb,QL(884,10),F+QL(5,10),QL(1057,10),QL(906,10),F+QL(74,100),QL(10575,100),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"S = E x H",QI(895),F+QL(62,100),QL(1057,10),0,QI(-1),QL(2,100),GILT,KM_GILT,0);
+  /* the moving charge: a low bench and a glass-thin rail */
+  muBox(&mb,QI(93),F+QL(64,100),QL(1012,10),QL(964,10),F+QL(7,10),QL(1021,10),TX_PLANK,OAK,KM_PARQ,0);LEGS(QI(93),QL(1012,10),QL(964,10),QL(1021,10),QL(64,100),DK);
+  muAddCol(QI(93),QL(1012,10),QL(964,10),QL(1021,10),F+QL(7,10));
+  for(int e=0;e<2;e++){const q32 x=e?QL(9625,100):QL(9315,100);muBox(&mb,x-QL(3,100),F+QL(7,10),QL(10132,100),x+QL(3,100),F+QL(134,100),QL(10198,100),TX_FLAT,GILT,KM_GILT,0);}
+  kHCyl(&mb,0,QL(9315,100),QL(9625,100),QL(10165,100),F+QL(13,10),QL(6,1000),6,ST,KM_STEEL);
+  muBox(&mb,QI(93),F+QL(3,10),QL(10205,100),QL(964,10),F+QL(64,100),QL(1021,10),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"THE HEAVISIDE ELLIPSOID 1888",QL(947,10),F+QL(47,100),QL(1021,10),0,QI(1),QL(12,1000),GILT,KM_GILT,0);
+  /* the card cabinet of words he coined, against the partition */
+  muBox(&mb,QL(969,10),F,QL(1095,10),QL(9765,100),F+QL(125,100),QL(1107,10),TX_PLANK,DK,KM_PARQ,1);
+  muBox(&mb,QL(9685,100),F+QL(125,100),QL(1094,10),QL(977,10),F+QL(131,100),QL(1108,10),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"WORDS HE COINED",QL(969,10),F+QL(116,100),QL(1101,10),QI(-1),0,QL(85,10000),GILT,KM_GILT,0);
+  /* the drill machine: a table of pads and two speaker stacks */
+  muBox(&mb,QL(1064,10),F+QL(8,10),QL(1043,10),QL(1086,10),F+QL(86,100),QL(1055,10),TX_FLAT,SPK,KM_PAINT,0);LEGS(QL(1064,10),QL(1043,10),QL(1086,10),QL(1055,10),QL(8,10),SPK);
+  muAddCol(QL(1064,10),QL(1043,10),QL(1086,10),QL(1055,10),F+QL(86,100));
+  for(int k=0;k<2;k++){const q32 x0=k?QL(1088,10):QL(1055,10);muBox(&mb,x0,F,QL(1043,10),x0+QL(7,10),F+QL(15,10),QL(1053,10),TX_FLAT,SPK,KM_PAINT,1);}
+  muBox(&mb,QL(1064,10),F+QL(45,100),QL(1043,10),QL(1086,10),F+QL(8,10),QL(10435,100),TX_FLAT,SPK,KM_PAINT,0);
+  muText(&mb,"DRILL MACHINE",QL(1075,10),F+QL(62,100),QL(1043,10),0,QI(-1),QL(14,1000),kc(TX_FLAT,QI(255),QI(140),QI(60)),0,0);
+  /* the bouncing ball under four brass posts */
+  muBox(&mb,QL(1012,10),F,QL(1039,10),QL(1022,10),F+QI(1),QL(1049,10),TX_CONC,GRN,KM_GRANITE,1);
+  muBox(&mb,QL(1013,10),F+QI(1),QL(1040,10),QL(1021,10),F+QL(102,100),QL(1048,10),TX_FLAT,ST,KM_STEEL,0);
+  for(int c=0;c<4;c++){const q32 x=(c&1)?QL(1020,10):QL(1014,10),z=(c&2)?QL(1047,10):QL(1041,10);muBox(&mb,x-QL(15,1000),F+QL(102,100),z-QL(15,1000),x+QL(15,1000),F+QL(25,10),z+QL(15,1000),TX_FLAT,GILT,KM_GILT,0);}
+  muBox(&mb,QL(1013,10),F+QL(25,10),QL(1040,10),QL(1021,10),F+QL(254,100),QL(1048,10),TX_FLAT,GILT,KM_GILT,0);
+  muText(&mb,"BUCEPHALUS",QL(1017,10),F+QL(7,10),QL(1039,10),0,QI(-1),QL(9,1000),GILT,KM_GILT,0);muText(&mb,"BOUNCING BALL",QL(1017,10),F+QL(57,100),QL(1039,10),0,QI(-1),QL(7,1000),GILT,KM_GILT,0);
+  /* the tuning bench: four forks on an oak bench */
+  muBox(&mb,QL(1068,10),F+QL(74,100),QL(1077,10),QL(1086,10),F+QL(8,10),QL(1085,10),TX_PLANK,OAK,KM_PARQ,0);LEGS(QL(1068,10),QL(1077,10),QL(1086,10),QL(1085,10),QL(74,100),DK);
+  muAddCol(QL(1068,10),QL(1077,10),QL(1086,10),QL(1085,10),F+QL(8,10));
+  for(int i=0;i<4;i++){const q32 x=QI(107)+QM(QI(i),QL(45,100));muBox(&mb,x-QL(6,100),F+QL(8,10),QL(1078,10),x+QL(6,100),F+QL(86,100),QL(1084,10),TX_PLANK,DK,KM_PARQ,0);
+    mbCyl(&mb,x,QL(1081,10),F+QL(86,100),F+QL(98,100),QL(9,1000),QL(9,1000),6,TX_FLAT,ST,0);}
+  muBox(&mb,QL(1068,10),F+QL(5,10),QL(1077,10),QL(1086,10),F+QL(74,100),QL(10775,100),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"TUNINGS",QL(1077,10),F+QL(62,100),QL(1077,10),0,QI(-1),QL(14,1000),GILT,KM_GILT,0);
+  (void)RED;
+  #undef LEGS
+  muAdd(&mb);
+}
 /* ---- the exhibits you can use ---- */
-enum{MI_BOARD,MI_KEY,MI_LINE,MI_COAX,MI_GLOBE,MI_STEP,MI_TEA,MI_SEAT1,MI_SEAT2,MI_BIKE,MI_MEDAL,MI_PLAQUE,MI_VAULT,MI_PIANO,MI_BEAR1,MI_BEAR2,MI_SCREEN,MI_CART,MI_PASTY,MI_FERRET,MI_FLAG,MI_N};
+enum{MI_BOARD,MI_KEY,MI_LINE,MI_COAX,MI_GLOBE,MI_STEP,MI_TEA,MI_SEAT1,MI_SEAT2,MI_BIKE,MI_MEDAL,MI_PLAQUE,MI_VAULT,MI_PIANO,MI_BEAR1,MI_BEAR2,MI_SCREEN,MI_CART,MI_PASTY,MI_FERRET,MI_FLAG,MI_POYNT,MI_ELLIP,MI_WORDS,MI_DRILL,MI_BALL,MI_TUNE,MI_N};
 static const struct{q32 x,z,r;int in;const char*p;}MIT[MI_N]={
   {QL(870,10),QL(1065,10),QL(28,10),1,"*F* read the blackboard"},{QL(885,10),QL(1103,10),QL(14,10),1,"*F* tap the Morse key"},{QI(94),QL(1109,10),QL(12,10),1,""},
   {QI(91),QL(1028,10),QL(17,10),1,"*F* look at the coaxial cable"},{QI(92),QL(1077,10),QL(17,10),1,"*F* send a radio signal round the globe"},{QL(952,10),QL(1030,10),QL(15,10),1,"*F* read about the step function"},
   {QL(958,10),QL(1085,10),QL(9,10),1,"*F* pour a cup of tea"},{QL(945,10),QL(1085,10),QL(8,10),1,"*F* sit on the granite block"},{QL(971,10),QL(1085,10),QL(8,10),1,"*F* sit on the granite block"},
   {QL(970,10),QL(1020,10),QL(13,10),1,"*F* spin the bicycle's wheels"},{QL(876,10),QL(1033,10),QL(14,10),1,"*F* look at the Faraday Medal"},{QL(972,10),QL(1045,10),QL(12,10),1,"*F* read the plaque by the vault"},
   {QI(100),QL(1075,10),QL(15,10),1,"*F* spin the vault door's wheel"},{QL(1035,10),QL(1078,10),QL(15,10),1,""},{QL(1006,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},
-  {QL(1066,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},{QL(1085,10),MZC,QL(25,10),1,""},{QL(1005,10),QL(1028,10),QL(14,10),1,"*F* look in the tin cart"},
-  {QL(1093,10),QL(1028,10),QL(13,10),1,""},{QL(1075,10),QL(955,10),QL(28,10),0,"*F* knock on the Ferret's hatch"},{QL(1116,10),QL(984,10),QL(14,10),0,"*F* look up at the flag"}};
+  {QL(1066,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},{QL(1094,10),MZC,QL(16,10),1,""},{QL(1005,10),QL(1028,10),QL(14,10),1,"*F* look in the tin cart"},
+  {QL(1093,10),QL(1028,10),QL(13,10),1,""},{QL(1075,10),QL(955,10),QL(28,10),0,"*F* knock on the Ferret's hatch"},{QL(1116,10),QL(984,10),QL(14,10),0,"*F* look up at the flag"},
+  {QL(895,10),QL(1063,10),QL(11,10),1,""},{QL(947,10),QL(1017,10),QL(17,10),1,""},{QL(9725,100),QL(1101,10),QL(7,10),1,"*F* pull a card: a word he coined"},
+  {QL(1075,10),QL(1049,10),QL(11,10),1,""},{QL(1017,10),QL(1044,10),QL(9,10),1,""},{QL(1077,10),QL(1081,10),QL(9,10),1,""}};
 /* the state of things */
 static q32 muKeyOn[64];static int muKeyN=0;static q32 muKeyT=-1,muKeyEnd=0;static int muMsg=0;static char muMorse[48];
 static int muCoils=0;static q32 muPulse=0;static int muPulseN=0;
@@ -8573,7 +8628,7 @@ static void muBuild(void){
      const V3 p0=SP(a0,b0),p1=SP(a0,b1),p2=SP(a1,b1),p3=SP(a1,b0);const q32 am=(a0+a1)/2,bm=(b0+b1)/2;mbQuadN(&b,p0,p1,p2,p3,TX_FLAT,W1,SP(am,bm),0);
      #undef SP
    }M_MUSPH=mbMesh(&b);}
-  muBuilding();muHeaviside();muJames();
+  muBuilding();muHeaviside();muJames();muAnnex();
   /* bears stand where they dance */
   for(int b=0;b<2;b++)pCirc(MIT[MI_BEAR1+b].x,MIT[MI_BEAR1+b].z+QL(3,10),QL(7,10),muT+QL(24,10)-terrainH(MIT[MI_BEAR1+b].x,MIT[MI_BEAR1+b].z+QL(3,10)));
   /* the RT bounce light inside */
@@ -8585,6 +8640,9 @@ static void muBuild(void){
   rtStaticsBuilt=-1;
 }
 static int muInside(q32 x,q32 z){return x>MX0&&x<MX1&&z>MZ0&&z<MZ1;}
+/* the museum's footprint and its front steps: nothing grows up through the floor */
+static int muFoot(q32 x,q32 z){return x>MX0-QL(5,10)&&x<MX1+QL(5,10)&&z>MZ0-QI(4)&&z<MZ1+QL(5,10);}
+static int muCovers(q32 x,q32 z){return muBuilt&&muFoot(x,z);}
 static q32 muHz(int midi){return QM(QI(440),qpow(QI(2),QD(QI(midi-69),QI(12))));}
 static void muNote(int midi,q32 v,q32 pan){
   const q32 f=muHz(midi);
@@ -8630,6 +8688,76 @@ static void muSpecUpdate(q32 g,q32 pan){
     sndAt=at;sndTone(0,QM(QI(u->c1-u->c0),MU_COLT),OSC_SINE,f,f,QM(QL(4,100),g),pan,0);sndAt=-1;muSRun++;}
   if(muSCol>QI(MU_SC+8))muSpec=0;
 }
+/* ---- the new exhibits' state ---- */
+static uint32_t muStamp=0;static int muStampAll=0;   /* the curator's stamp card: one stamp an exhibit */
+static int muPoy=0;                                   /* the energy-flow lamp */
+static int muBeta=0;static q32 muEllP=0;              /* the moving charge: v/c index, its place on the rail */
+static const q32 MU_BETA[4]={0,QL(6,10),QL(9,10),QL(99,100)};
+static int muWord=-1;static q32 muDrawT=0;            /* the card drawer */
+static const char*MU_WORD[7][2]={
+  {"INDUCTANCE","(1886) The L in R/L = G/C: a circuit's own magnetic field pushing back against any change in its current."},
+  {"IMPEDANCE","(1886) Resistance and reactance together, for alternating current. Speakers, aerials and audio leads are all matched by it."},
+  {"CONDUCTANCE","(1885) The opposite of resistance: how easily the current goes through."},
+  {"RELUCTANCE","(1888) Resistance for a magnetic circuit: how hard it is to push flux round an iron core."},
+  {"ADMITTANCE","(1887) The opposite of impedance."},
+  {"PERMEABILITY","(1885) How readily a material carries magnetic flux. The mu on the blackboard."},
+  {"ELECTRET","(1885) A material that keeps an electric charge the way a magnet keeps its magnetism. Most phone microphones have one."}};
+/* the drill machine: drill'n'bass on the audio clock, a pattern that mutates every two bars */
+#define MU_DBPM QI(168)
+static int muDrill=0;static int64_t muDT0=-1;static long muDStep=0;static uint8_t muDPat[16],muDRoll[16];static int64_t muDHit[16];static int muDGen=0;
+static void muDrillGen(void){
+  for(int s=0;s<16;s++){uint8_t p=0;
+    if(s==0||(s==10&&(muR()&1))||(muR()&255)<28)p|=1;
+    if(s==4||s==12||(muR()&255)<44)p|=2;
+    if((muR()&255)<170)p|=4;
+    if((p&1)&&(p&2)&&s!=4&&s!=12)p&=(uint8_t)~1;
+    muDPat[s]=p;muDRoll[s]=(uint8_t)((muR()&255)<56?2+muR()%3:1);}
+  muDPat[0]|=1;muDRoll[0]=1;muDGen++;}
+static void muDrillStep(long k,q32 g,q32 pan){
+  const int s=(int)(k%16);
+  if(s==0&&k>0&&(k/16)%2==0){for(int m=0;m<4;m++){const int t=1+(int)(muR()%15);muDPat[t]^=(uint8_t)(1<<(muR()%3));muDRoll[t]=(uint8_t)((muR()&255)<64?2+muR()%3:1);}}
+  const q32 sd=QD(QI(60),MU_DBPM)/4,pc=QM(pan,QL(3,10));const int n=muDRoll[s];const int64_t at0=sndAt;muDHit[s]=at0;
+  if(muDPat[s]&1){sndTone(0,QL(2,10),OSC_SINE,QI(165),QI(42),QM(QL(5,10),g),pc,0);sndNoise(0,QL(15,1000),FT_HP,QI(2500),QL(7,10),QM(QL(1,10),g),pc,0);}
+  for(int r=0;r<n;r++){sndAt=at0+QT(QM(QD(sd,QI(n)),QI(r))*SR);
+    if(muDPat[s]&2)sndNoise(0,QL(12,100),FT_BP,QI(1700+r*260),QL(8,10),QM(n>1?QL(2,10):QL(32,100),g),pc,QI(1000));
+    else if(muDPat[s]&4)sndNoise(0,QL(3,100),FT_HP,QI(8500),QL(7,10),QM(QL(6,100),g),clampd(pan+QL(2,10),QI(-1),QI(1)),0);}
+  sndAt=at0;
+  if(s==0||s==8){static const q32 RB[4]={QL(412,10),QI(49),QL(367,10),QL(436,10)};const q32 r=RB[(k/8)%4];
+    sndTone(0,QL(55,100),OSC_SAW,r*2,r*2,QM(QL(45,1000),g),clampd(pan-QL(15,100),QI(-1),QI(1)),0);sndTone(0,QL(55,100),OSC_SAW,QM(r*2,QL(1013,1000)),QM(r*2,QL(1013,1000)),QM(QL(45,1000),g),clampd(pan+QL(15,100),QI(-1),QI(1)),0);
+    sndTone(0,QL(6,10),OSC_SINE,r,r,QM(QL(2,10),g),pc,0);}
+}
+static void muDrillUpdate(q32 g,q32 pan){
+  const q32 sd=QD(QI(60),MU_DBPM)/4;
+  if(!auLive()||muted||!muDrill||g<QL(4,1000)){muDT0=-1;return;}
+  pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);
+  if(muDT0<0){muDT0=now+QT(QL(1,10)*SR);muDStep=0;}
+  #define MDAT(k) (muDT0+QT(qfloor(QM((k),sd)*SR+QL(5,10))))
+  while(MDAT(QI(muDStep))<now)muDStep++;
+  while(MDAT(QI(muDStep))<now+QT(QL(2,10)*SR)){sndAt=MDAT(QI(muDStep));muDrillStep(muDStep,g,pan);sndAt=-1;muDStep++;}
+  #undef MDAT
+}
+/* the bouncing ball: dropped onto a steel plate, each bounce lower and sooner */
+static int muBall=0,muBallN=0;static q32 muBallH=0,muBallV=0;
+#define MU_BALLX QL(1017,10)
+#define MU_BALLZ QL(1044,10)
+static void muBallUpdate(q32 dt){
+  if(!muBall)return;const int sub=8;const q32 h=dt/sub,G=QL(981,100);
+  for(int i=0;i<sub&&muBall;i++){muBallV-=QM(G,h);muBallH+=QM(muBallV,h);
+    if(muBallH<0){muBallH=-QM(muBallH,QL(8,10));const q32 v=-muBallV;muBallV=QM(v,QL(8,10));muBallN++;
+      const q32 gn=clampd(QM(v,QL(28,1000)),QL(4,1000),QL(12,100)),pan=panOf(MU_BALLX,MU_BALLZ),f=QI(700)+QI(muBallN*28);
+      sndTone(0,QL(5,100),OSC_SINE,f,QM(f,QL(85,100)),gn,pan,0);sndNoise(0,QL(15,1000),FT_HP,QI(4500),QL(7,10),gn/2,pan,0);sndTone(0,QL(3,10),OSC_SINE,QI(2350),QI(2350),gn/4,pan,0);
+      if(muBallV<QL(14,100)){muBall=0;muBallH=0;muBallV=0;}}}
+}
+/* the tuning bench: one chord, C E G B-flat, in three tunings */
+static int muTune=-1;static q32 muTuneT=-1;
+static const q32 MU_TRAT[3][4]={{QI(1),QL(12599,10000),QL(14983,10000),QL(17818,10000)},{QI(1),QL(125,100),QL(15,10),QL(18,10)},{QI(1),QL(125,100),QL(15,10),QL(175,100)}};
+static void muTunePlay(int t){
+  const q32 c=QL(26163,100),pan=panOf(QL(1077,10),QL(1081,10));
+  for(int i=0;i<4;i++){const q32 f=QM(c,MU_TRAT[t][i]),d=QM(QI(i),QL(35,100));
+    sndTone(d,QL(9,10),OSC_SINE,f,f,QL(4,100),pan,0);
+    sndTone(QL(15,10),QI(3),OSC_SINE,f,f,QL(35,1000),pan,1);sndTone(QL(15,10),QI(3),OSC_SAW,f,f,QL(12,1000),pan,1);}
+  muTuneT=0;
+}
 static const char*MU_MORSE[36]={".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--..",
   "-----",".----","..---","...--","....-",".....","-....","--...","---..","----."};
 static void muSend(const char*msg){
@@ -8642,6 +8770,9 @@ static void muSend(const char*msg){
   muKeyT=0;muKeyEnd=t;}
 static void muUse(int i){
   char b[260];
+  {const int k=i==MI_SEAT2?MI_SEAT1:i;if(!(muStamp&(1u<<k))){muStamp|=1u<<k;sndNoise(QL(1,10),QL(6,100),FT_LP,QI(600),QI(1),QL(5,100),0,0);
+     if(__builtin_popcount(muStamp)==MI_N-1&&!muStampAll){muStampAll=1;score+=QI(250);toast("CURATOR'S STAMP CARD COMPLETE \xc2\xb7 +250",0xffffd27a,QI(4));
+       for(int n=0;n<4;n++)sndTone(QL(5,10)+QM(QI(n),QL(18,100)),QL(9,10),OSC_SINE,muHz(72+n*4-(n==3?1:0)),muHz(72+n*4-(n==3?1:0)),QL(4,100),0,0);}}}
   switch(i){
   case MI_BOARD:muSayf("In 1884-85 Oliver Heaviside, who left school at 16 and taught himself, cut Maxwell's twenty equations down to these four, written in vectors. Physics has written them his way since.",QI(9));break;
   case MI_KEY:{static const char*M[4]={"WORM","OH","AFX","CQ"};const char*m=M[muMsg++%4];muSend(m);
@@ -8677,6 +8808,26 @@ static void muUse(int i){
   case MI_FERRET:for(int k=0;k<3;k++)sndNoise(k*QL(22,100),QL(1,10),FT_BP,QI(700),QI(6),QL(12,100),0,0);
     muSayf("A Daimler Ferret scout car. Richard D James bought one, and the papers called it his tank. Nobody answers.",QI(7));break;
   case MI_FLAG:muSayf("St Piran's flag, the flag of Cornwall: a white cross on black, said to be white tin running out of the black ore.",QI(7));break;
+  case MI_POYNT:muPoy=!muPoy;sndNoise(0,QL(4,100),FT_BP,QI(2600),QI(2),QL(1,10),0,0);if(muPoy)sndTone(QL(3,100),QL(5,10),OSC_SINE,QI(100),QI(100),QL(2,100),0,1);
+    muSayf(muPoy?"The lamp lights. The energy does not run inside the copper: it flows through the space beside the wires, along E x H, from the battery to the lamp. Poynting found it in 1884 and Heaviside, on his own, the same year. The wires only steer it.":
+                 "Switch off. The field collapses and the flow stops.",QI(10));break;
+  case MI_ELLIP:{muBeta=(muBeta+1)%4;sndTone(0,QL(5,10),OSC_SAW,QI(80+muBeta*90),QI(160+muBeta*240),QL(3,100),0,0);
+    static const char*E[4]={"The charge stops. At rest its field lines spread out evenly in every direction.",
+      "v = 0.6c. In 1888 Heaviside worked out the field of a moving charge: its field lines crowd towards the plane across the motion.",
+      "v = 0.9c. The field is squashed flat, like a pancake. FitzGerald took the idea and guessed that moving bodies shrink too, seventeen years before Einstein.",
+      "v = 0.99c. Nearly all of the field sits in a thin disc. Heaviside got this right before relativity had a name."};muSayf(E[muBeta],QI(9));}break;
+  case MI_WORDS:{muWord=(muWord+1)%7;muDrawT=QL(45,10);sndNoise(0,QL(3,10),FT_LP,QI(900),QI(1),QL(6,100),0,0);
+    snprintf(b,sizeof b,"%s %s Heaviside coined it.",MU_WORD[muWord][0],MU_WORD[muWord][1]);muSayf(b,QI(9));}break;
+  case MI_DRILL:if(!muDrill){muDrillGen();muDrill=1;muDT0=-1;
+      muSayf(muDGen>1?"A new pattern. No two are the same.":"Drill'n'bass: breakbeats cut into 32nd-note shrapnel and reprogrammed by hand, as on the Richard D James Album (1996) and drukqs (2001). The machine writes a new pattern every time you start it.",QI(8));}
+    else{muDrill=0;muSayf("The drill machine stops. Your ears ring a little.",QI(4));}break;
+  case MI_BALL:if(!muBall){muBall=1;muBallN=0;muBallH=QL(125,100);muBallV=0;}
+    muSayf("Bucephalus Bouncing Ball, from the Come to Daddy EP (1997), runs on a ball bouncing faster and faster as it settles. Listen to the gaps shrink: each bounce is 0.8 of the one before.",QI(8));break;
+  case MI_TUNE:{muTune=(muTune+1)%3;muTunePlay(muTune);
+    static const char*T[3]={"Equal temperament, the piano's tuning. Every semitone is the same size so every key works, but the major third is 14 cents sharp of a pure 5/4. Listen to the chord shimmer.",
+      "Just intonation: 5/4, 3/2, 9/5. Whole-number ratios, so the harmonics line up and the chord goes still.",
+      "Harmonics 4:5:6:7. The 7/4 seventh is 31 cents flat of the piano's, a note no piano has. Richard D James made microtuning presets for the Korg Monologue (2016) and helped ODDSound make the MTS-ESP tuning plug-in (2021)."};
+    muSayf(T[muTune],QI(10));}break;
   }
 }
 static int muTarget(q32 best){
@@ -8694,6 +8845,11 @@ static int muTarget(q32 best){
   else if(bk==MI_PASTY)p=muPastyCd>0?"the next tray is in the oven":"*F* eat a Cornish pasty";
   else if(bk==MI_TEA&&muTeaCd>0)p="*F* look at the tea set";
   else if(bk==MI_KEY&&muKeyT>=0)p="dit dah...";
+  else if(bk==MI_POYNT)p=muPoy?"*F* open the switch":"*F* close the switch and light the lamp";
+  else if(bk==MI_ELLIP){static const char*P[4]={"*F* push the charge to 0.6c","*F* push the charge to 0.9c","*F* push the charge to 0.99c","*F* stop the charge"};p=P[muBeta];}
+  else if(bk==MI_DRILL)p=muDrill?"*F* stop the drill machine":"*F* start the drill machine";
+  else if(bk==MI_BALL)p=muBall?"bounce... bounce...":"*F* drop the ball";
+  else if(bk==MI_TUNE){static const char*P[3]={"*F* strike the forks: equal temperament","*F* strike the forks: just intonation","*F* strike the forks: harmonics 4:5:6:7"};p=P[(muTune+1)%3];}
   snprintf(pPrompt,sizeof pPrompt,"%s",p);
   return 1;
 }
@@ -8715,6 +8871,10 @@ static void muUpdate(q32 dt){
   const q32 dp=hyp2(PL.x-QL(1035,10),PL.z-QI(110)),dsc=hyp2(PL.x-QL(1098,10),PL.z-MZC);
   q32 gp=clampd(QI(1)-(dp-QI(4))/30,0,QI(1)),gs=clampd(QI(1)-(dsc-QI(4))/26,0,QI(1));if(!muIn){gp=QM(gp,QL(4,10));gs=QM(gs,QL(4,10));}
   muPianoUpdate(gp,panOf(QL(1035,10),QI(110)));muSpecUpdate(gs,panOf(QL(1098,10),MZC));
+  /* the new exhibits */
+  muDrawT=maxd(0,muDrawT-dt);if(muTuneT>=0){muTuneT+=dt;if(muTuneT>QI(5))muTuneT=-1;}
+  muEllP+=QM(dt,QM(MU_BETA[muBeta],QL(16,10)));muBallUpdate(dt);
+  {const q32 dd=hyp2(PL.x-QL(1075,10),PL.z-QL(1049,10));q32 gd=clampd(QI(1)-(dd-QI(4))/30,0,QI(1));if(!muIn)gd=QM(gd,QL(4,10));muDrillUpdate(gd,panOf(QL(1075,10),QL(1049,10)));}
   if(auLive()){pthread_mutex_lock(&AU.mu);muNow=QD(QI((int)(AU.t%(int64_t)(SR*600))),QI(SR));pthread_mutex_unlock(&AU.mu);}
 }
 /* ---- drawing the moving parts ---- */
@@ -8799,6 +8959,47 @@ static void muDraw(void){
      if(lit)e=QL(75,100)+QM(QL(25,100),qsin(QM(muNow,QI(3))+c));else{e=QM(hash2(c,r,(int)QT(qfloor(QM(muNow,QI(8))))),QL(16,100));if(c==upto)e+=QL(35,100);if(e<QL(12,100))continue;}
      const q32 col[3]={qmin(QI(1),QM(e,QL(13,10))),QM(QM(QM(e,e),e),QI(1)),QM(QM(QI(1)-e,QL(9,10)),e)+QM(QL(15,100),e)};
      glowBox(x,F+QL(36,10)-QM(QI(r)+QL(5,10),rh),QL(1105,10)-QM(QI(c)+QL(5,10),cw),QL(2,100),QM(rh,QL(9,10)),QM(cw,QL(9,10)),I3,col);}}
+  /* ---- the new exhibits ---- */
+  {static const q32 GOLD[3]={QI(1),QL(82,100),QL(35,100)},LAMPON[3]={QI(1),QL(92,100),QL(6,10)},GLASS[3]={QL(8,10),QL(82,100),QL(78,100)},SWB[3]={QL(7,10),QL(7,10),QL(72,100)};
+   /* the energy-flow table: switch, lamp, and the flow in the field beside the wires */
+   {const q32 hx=QL(8955,100),hy=F+QL(97,100),hz=QL(10615,100),a=muPoy?0:QL(9,10);kCylP(hx,hy,hz,hx+QM(qcos(a),QL(22,100)),hy+QM(qsin(a),QL(22,100)),hz,QL(7,1000),0,SWB,0);
+    if(muPoy)glowBox(QL(9025,100),F+QL(117,100),QL(1063,10),QL(9,100),QL(11,100),QL(9,100),I3,LAMPON);else kBoxD(QL(9007,100),F+QL(108,100),QL(10595,100),QL(9043,100),F+QL(126,100),QL(10665,100),GLASS);
+    if(muPoy){static const q32 LZ[5]={QL(1063,10),QL(1063,10),QL(1063,10),QL(10595,100),QL(10665,100)},LY[5]={QL(95,100),QL(104,100),QL(87,100),QL(95,100),QL(95,100)},LW[5]={QI(1),QL(55,100),QL(55,100),QL(4,10),QL(4,10)};
+      for(int l=0;l<5;l++)for(int k=0;k<7;k++){const q32 u=qmod(QM(muNow,QL(35,100))+QD(QI(k),QI(7)),QI(1)),x=lerp(QL(8905,100),QL(9005,100),u),e=QM(LW[l],qsin(QM(u,M_PI)));
+        const q32 c[3]={QM(GOLD[0],e),QM(GOLD[1],e),QM(GOLD[2],e)};glowBox(x,F+LY[l],LZ[l],QL(4,100),QL(18,1000),QL(18,1000),I3,c);}
+      /* the magnetic field circling each wire, the two the opposite way */
+      static const q32 BL[3]={QL(3,10),QL(55,100),QI(1)};for(int w=0;w<2;w++)for(int p=0;p<3;p++)for(int k=0;k<8;k++){const q32 a=QD(QM(QI(k),TAU),QI(8))+(w?-muNow:muNow)*2,x=QL(8935,100)+QM(QI(p),QL(4,10));
+        glowBox(x,F+QL(95,100)+QM(qsin(a),QL(5,100)),(w?QL(10645,100):QL(10615,100))+QM(qcos(a),QL(5,100)),QL(8,1000),QL(8,1000),QL(8,1000),I3,BL);}}}
+   /* the moving charge and its squashed field */
+   {const q32 b=MU_BETA[muBeta],gam=QD(QI(1),qsqrt(QI(1)-QM(b,b))),xc=QL(947,10)+QM(QL(14,10),qsin(muEllP)),yc=F+QL(13,10),zc=QL(10165,100);static const q32 CH[3]={QI(1),QL(3,10),QL(25,100)};
+    drawMeshO(&M_MUSPH,mC(2,mT(xc,yc,zc),mS(QL(55,1000),QL(55,1000),QL(55,1000))),DO(.lit=1,.tint=CH));
+    for(int p=0;p<3;p++){const q32 ph=QD(QM(QI(p),M_PI),QI(3)),cp=qcos(ph),sp=qsin(ph);
+      for(int k=0;k<16;k++){const q32 t0=QD(QM(QI(2*k+1),M_PI),QI(16)),c0=qcos(t0),s0=QM(qsin(t0),gam),m=hyp2(c0,s0),dx=QD(c0,m),dp=QD(s0,m);
+        for(int j=1;j<=5;j++){const q32 r=QL(7,100)+QM(QI(j),QL(8,100)),e=QM(QI(1)-QM(QI(j),QL(15,100)),QL(55,100)+QM(QL(45,100),qabs(dp)));const q32 c[3]={QM(QL(55,100),e),QM(QL(75,100),e),e};
+          glowBox(xc+QM(dx,r),yc+QM(QM(dp,r),cp),zc+QM(QM(dp,r),sp),QL(18,1000),QL(18,1000),QL(18,1000),I3,c);}}}}
+   /* the card drawers; the one you pulled slides out with its card up */
+   {const q32 o=QM(QL(32,100),clampd(qmin(QI(4)+QL(5,10)-muDrawT,muDrawT)*4,0,QI(1)));static const q32 DF[3]={QL(5,10),QL(34,100),QL(2,10)},HN[3]={QL(93,100),QL(75,100),QL(3,10)},CRD[3]={QL(96,100),QL(94,100),QL(86,100)};
+    for(int d=0;d<8;d++){const q32 z0=QL(10955,100)+QM(QI(d&1),QL(56,100)),y0=F+QL(8,100)+QM(QI(d>>1),QL(25,100)),out=d==muWord&&muDrawT>0?o:0;
+      kBoxD(QL(969,10)-QL(3,100)-out,y0,z0,QL(969,10)-out+(out>0?QL(4,10):0),y0+QL(22,100),z0+QL(5,10),DF);
+      kBoxD(QL(969,10)-QL(5,100)-out,y0+QL(9,100),z0+QL(2,10),QL(969,10)-QL(3,100)-out,y0+QL(13,100),z0+QL(3,10),HN);
+      if(out>QL(1,10))kBoxD(QL(969,10)-out+QL(4,100),y0+QL(12,100),z0+QL(8,100),QL(969,10)-out+QL(6,100),y0+QL(34,100),z0+QL(42,100),CRD);}}
+   /* the drill machine's pads and speaker cones */
+   {pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);int64_t lk=-1;
+    for(int s=0;s<16;s++){const q32 x=QL(1069,10)+QM(QI(s%4),QL(31,100)),z=QL(1045,10)+QM(QI(s/4),QL(22,100));const int p=muDPat[s],hit=muDrill&&muDHit[s]>0&&now>=muDHit[s]&&now<muDHit[s]+(int64_t)(SR/9);
+      if(muDrill&&(p&1)&&muDHit[s]>lk&&muDHit[s]<=now)lk=muDHit[s];
+      const q32 e=hit?QI(1):muDrill&&p?QL(22,100):QL(8,100);const q32 c[3]={(p&1)?e:QM(e,QL(9,10)),(p&2)?QM(e,QL(85,100)):QM(e,QL(4,10)),(p&4)&&!(p&3)?e:QM(e,QL(2,10))};
+      if(hit||(muDrill&&p))glowBox(x+QL(13,100),F+QL(875,1000),z+QL(9,100),QL(25,100),QL(25,1000),QL(16,100),I3,c);else kBoxD(x+QL(1,100),F+QL(86,100),z+QL(1,100),x+QL(25,100),F+QL(88,100),z+QL(17,100),c);}
+    const q32 pu=lk>0?clampd(QI(1)-QD(QI((int)(now-lk)),QI(SR/8)),0,QI(1)):0;static const q32 CN[3]={QL(12,100),QL(12,100),QL(13,100)},DC[3]={QL(9,10),QL(45,100),QL(2,10)};
+    for(int k=0;k<2;k++)for(int c=0;c<2;c++){const q32 x=k?QL(10915,100):QL(10585,100),y=F+QL(4,10)+QM(QI(c),QL(65,100)),r=c?QL(16,100):QL(26,100),d=QL(2,100)+QM(pu,QL(5,100));
+      kCylP(x,y,QL(1043,10)-QL(5,1000),x,y,QL(1043,10)-d,r,0,CN,0);if(muDrill)glowBox(x,y,QL(1043,10)-d-QL(1,100),QM(r,QL(5,10)),QM(r,QL(5,10)),QL(1,100),I3,DC);}}
+   /* the bouncing ball */
+   {static const q32 BL[3]={QL(88,100),QL(9,10),QL(95,100)};drawMeshO(&M_MUSPH,mC(2,mT(MU_BALLX,F+QL(102,100)+QL(55,1000)+muBallH,MU_BALLZ),mS(QL(55,1000),QL(55,1000),QL(55,1000))),DO(.tint=BL));}
+   /* the tuning forks: the tines spread and glow while they ring */
+   {static const q32 FK[3]={QL(78,100),QL(8,10),QL(84,100)};
+    for(int i=0;i<4;i++){const q32 x=QI(107)+QM(QI(i),QL(45,100)),t=muTuneT,d=QM(QI(i),QL(35,100));const int ring=t>=0&&((t>=d&&t<d+QL(9,10))||(t>=QL(15,10)&&t<QL(45,10)));
+      const q32 v=ring?QM(QL(6,1000),qsin(QM(muNow,QI(90))+QI(i))):0;const q32*c=ring?GOLD:FK;
+      for(int s=-1;s<=1;s+=2){const q32 tx=x+s*(QL(2,100)+v);if(ring)glowBox(tx,F+QL(117,100),QL(1081,10),QL(1,100),QL(38,100),QL(1,100),I3,c);else kBoxD(tx-QL(5,1000),F+QL(98,100),QL(10805,100),tx+QL(5,1000),F+QL(136,100),QL(10815,100),c);}}}
+  }
   }
   /* St Piran's flag, flying */
   {static const q32 PB[3]={QL(6,100),QL(6,100),QL(7,100)},PW[3]={QL(96,100),QL(96,100),QL(94,100)};const q32 px=QL(1116,10),pz=QL(984,10),g=terrainH(px,pz)+QL(74,10);
@@ -9751,7 +9952,9 @@ static void muHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[128];
   if(!muIn){const q32 an=wrapA(qatan2(MXP-PL.x,MZC-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,6*s,M_PI,HEX(0xffd27a));
     const q32 d=hyp2(MXP-PL.x,MZC-PL.z);if(d<QI(90)){snprintf(b,sizeof b,"MUSEUM %dm",(int)QT(jsround(d)));txt(b,x,y0-28*s,HEX(0xffd27a),11*s,AL_CENTER);}}
-  else{txt("THE HEAVISIDE AND JAMES MUSEUM",16*s,90*s,HEX(0xffd27a),14*s,AL_LEFT);txt(PL.x<MXP?"Oliver Heaviside's hall":"Richard D James's hall",16*s,108*s,HEX(0xe8e4d2),12*s,AL_LEFT);}
+  else{txt("THE HEAVISIDE AND JAMES MUSEUM",16*s,90*s,HEX(0xffd27a),14*s,AL_LEFT);txt(PL.x<MXP?"Oliver Heaviside's hall":"Richard D James's hall",16*s,108*s,HEX(0xe8e4d2),12*s,AL_LEFT);
+    if(muStampAll)txt("STAMP CARD COMPLETE \xc2\xb7 CURATOR",16*s,126*s,HEX(0xffd27a),12*s,AL_LEFT);
+    else{snprintf(b,sizeof b,"STAMPS %d/%d",__builtin_popcount(muStamp),MI_N-1);txt(b,16*s,126*s,HEX(0xc8c4b2),12*s,AL_LEFT);}}
   if(muKeyT>=0&&muMorse[0]){txt(muMorse,w/2,QM(h,QL(5,10)),HEX(0xffd27a),20*s,AL_CENTER);}
   if(muSayT>0){
     /* wrap at about 64 characters a line */
