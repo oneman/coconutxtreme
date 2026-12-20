@@ -17,7 +17,7 @@
  * Controls are the browser version's: WASD move, mouse look, Shift sprint,
  * Space jump / climb out, C crouch, click or F shotgun, R reload, V 1st/3rd
  * person, 1-5 renderer (4 = LUSH, 5 = RAYTRACE), [ ] resolution, M mute, Esc pause. Native extras:
- * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
+ * F11 fullscreen, F12 screenshot (Shift+F12 without the HUD), Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
  *
  * P switches to PEACE: the drones fly home and overgrown dachas appear across the
  * steppe, with fruit trees, berry bushes, vegetable beds, bees, hens, a cat, wells
@@ -69,7 +69,7 @@ typedef int64_t q32;
 #define QONE ((q32)1<<32)
 #define QI(x) ((q32)(x)*QONE)
 #define QT(x) ((int64_t)((x)/QONE))
-#define QL(n,d) ((q32)((((__int128)(n)<<32)+(d)/2)/(d)))
+#define QL(n,d) ((q32)((((__int128)(n)*((__int128)1<<32))+(d)/2)/(d)))   /* a multiply, not a shift: n is often negative */
 #define QM(a,b) ((q32)(((__int128)(a)*(__int128)(b))>>32))
 #define QEPS ((q32)1)
 #define QHUGE ((q32)1<<61)      /* stands in for 1e9, 1e18, 1e30 ...: about 5.4e8, and three of them still add up */
@@ -225,6 +225,9 @@ static inline q32 mind(q32 a,q32 b){return a<b?a:b;}
 static q32 hypBig(q32 a,q32 b,q32 c){const q32 m=qmax(qabs(a),qmax(qabs(b),qabs(c)));const q32 x=QD(a,m),y=QD(b,m),z=QD(c,m);return QM(qsqrt(QM(x,x)+QM(y,y)+QM(z,z)),m);}
 static inline q32 hyp3(q32 a,q32 b,q32 c){const __int128 t=(((__int128)a*a)>>32)+(((__int128)b*b)>>32)+(((__int128)c*c)>>32);return t<=INT64_MAX?qsqrt((q32)t):hypBig(a,b,c);}
 static inline q32 hyp2(q32 a,q32 b){return hyp3(a,b,0);}
+/* bring a vector's largest component to 1 before hyp3: the cross product of a big triangle's edges is thousands of square metres, its square wraps
+   past 2^31, and the "unit" normal came out 65536 long (a white firefly in RAYTRACE, wrong light in LUSH) */
+static inline void nrmScale(q32*x,q32*y,q32*z){const q32 m=qmax(qabs(*x),qmax(qabs(*y),qabs(*z)));if(m>0){*x=QD(*x,m);*y=QD(*y,m);*z=QD(*z,m);}}
 static inline q32 jsround(q32 x){return qfloor(x+QL(5,10));}
 static q32 wrapA(q32 a){a=qmod(a+M_PI,TAU);if(a<0)a+=TAU;return a-M_PI;}
 
@@ -717,7 +720,7 @@ static void tri3(int mask){
     }
     if(lCl==LC_FRUIT&&MODE==M_LUSH){ /* a glossy glint: the sun mirrored off the face */
       const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
-      if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
+      if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}nrmScale(&nx,&ny,&nzz);q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
       const q32 cx=(x0+x1+x2)/3,cy=(y0+y1+y2)/3,cz=(z0+z1+z2)/3;q32 e=hyp3(cx,cy,cz);if(e==0)e=QI(1);const q32 dx=QD(cx,e),dy=QD(cy,e),dz=QD(cz,e),dn=QM(dx,nx)+QM(dy,ny)+QM(dz,nzz);
       const q32 rx=dx-QM(2*dn,nx),ry=dy-QM(2*dn,ny),rz=dz-QM(2*dn,nzz),sx=QM(M00,LX)+QM(M02,LZ),sy=QM(M10,LX)+QM(M11,LY)+QM(M12,LZ),sz=QM(M20,LX)+QM(M21,LY)+QM(M22,LZ);
       const q32 sp=QM(rx,sx)+QM(ry,sy)+QM(rz,sz),g=sp>QL(5,10)?QM(qpow(sp,QI(12)),QI(150)):0;
@@ -725,7 +728,7 @@ static void tri3(int mask){
   }
   if(MODE==RTM){ /* face normal in camera space, facing the eye, rotated back to world */
     const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
-    if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
+    if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}nrmScale(&nx,&ny,&nzz);q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
     RNX=QM(M00,nx)+QM(M10,ny)+QM(M20,nzz);RNY=QM(M11,ny)+QM(M21,nzz);RNZ=QM(M02,nx)+QM(M12,ny)+QM(M22,nzz);
     if(MTWO&&MBL==0&&LUSHY){RNY=qabs(RNY)+QL(13,10);l=hyp3(RNX,RNY,RNZ);RNX=QD(RNX,l);RNY=QD(RNY,l);RNZ=QD(RNZ,l);}} /* thin leaves and blades: light them like the ground they grow from */
   const int i0=z0>=NEAR,i1=z1>=NEAR,i2=z2>=NEAR;
@@ -1139,17 +1142,18 @@ static void wildPlant(MB*mb,int sp,q32 x,q32 y,q32 z){
         mbTri(mb,V(x-QM(cz,QL(2,100)),y,z+QM(ca,QL(2,100))),V(x+QM(cz,QL(2,100)),y,z-QM(ca,QL(2,100))),V(x+QM(ca,l),y+h,z+QM(cz,l)),TX_FLAT,CL(QL(86,100),QL(86,100),QL(72,100)),0,1,NULL,NULL);}break;}
   }
 }
+static int muFoot(q32 x,q32 z);
 static void wildFlowers(void){
   const uint32_t saved=rngState;rngSeed(777123);
-  MB ch[144];for(int i=0;i<144;i++)mbInit(&ch[i],QI(32));
+  MB ch[144],nil;mbInit(&nil,QI(32));for(int i=0;i<144;i++)mbInit(&ch[i],QI(32));
   for(int k=0;k<520;k++){
     const q32 cx=rr(QI(4),QI(WORLD-4)),cz=rr(QI(4),QI(WORLD-4));const int sp=QT(qfloor(RNG()*7));
     const int n=sp==5?1:sp==4?2+QT(qfloor(RNG()*3)):5+QT(qfloor(RNG()*8));
     const int c=cellAt(cx,cz);if(c<0||ctype[c]==T_TRENCH||ctype[c]==T_ROAD||!spotOK(cx,cz,QI(1)))continue;
     for(int i=0;i<n;i++){const q32 x=cx+rr(-QL(14,10),QL(14,10)),z=cz+rr(-QL(14,10),QL(14,10));const int c2=cellAt(x,z);if(c2<0||ctype[c2]==T_TRENCH||ctype[c2]==T_ROAD)continue;
-      const int q=clampi(QT(qfloor(z/16)),0,11)*12+clampi(QT(qfloor(x/16)),0,11);wildPlant(&ch[q],sp,x,terrainH(x,z)-QL(2,100),z);}
+      const int q=clampi(QT(qfloor(z/16)),0,11)*12+clampi(QT(qfloor(x/16)),0,11);wildPlant(muFoot(x,z)?&nil:&ch[q],sp,x,terrainH(x,z)-QL(2,100),z);}   /* none where the museum stands (the RNG runs on, so the rest stay put) */
   }
-  for(int i=0;i<144;i++)addStatic(&ch[i],I3);
+  for(int i=0;i<144;i++)addStatic(&ch[i],I3);mbFree(&nil);
   rngState=saved;
 }
 static void genWorld(void){
@@ -2714,7 +2718,7 @@ static void bvSplit(BVH*b,int ni,int s,int e){
   const int cnt=e-s;if(cnt<=2){n->l=s;n->cnt=cnt;return;}
   q32 clo[3]={QHUGE,QHUGE,QHUGE},chi[3]={-QHUGE,-QHUGE,-QHUGE};
   for(int i=s;i<e;i++)for(int k=0;k<3;k++){const q32 c=b->cen[b->idx[i]*3+k];if(c<clo[k])clo[k]=c;if(c>chi[k])chi[k]=c;}
-  q32 best=QHUGE;int bax=-1,bk=0;
+  __int128 best=(__int128)1<<120;int bax=-1,bk=0;   /* SAH costs are area x count: a world-sized box times 300k triangles is past 64 bits */
   for(int ax=0;ax<3;ax++){
     const q32 ext=chi[ax]-clo[ax];if(ext<QL(1,1000000))continue;
     int bc[BV_BINS]={0};q32 blo[BV_BINS][3],bhi[BV_BINS][3];
@@ -2726,9 +2730,9 @@ static void bvSplit(BVH*b,int ni,int s,int e){
     for(int q=BV_BINS-1;q>0;q--){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}rn[q]=m;ra[q]=m?boxArea(lo,hi):0;}
     for(int k=0;k<3;k++){lo[k]=QHUGE;hi[k]=-QHUGE;}m=0;
     for(int q=0;q<BV_BINS-1;q++){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}
-      if(m&&rn[q+1]){const q32 c=boxArea(lo,hi)*m+ra[q+1]*rn[q+1];if(c<best){best=c;bax=ax;bk=q+1;}}}
+      if(m&&rn[q+1]){const __int128 c=(__int128)boxArea(lo,hi)*m+(__int128)ra[q+1]*rn[q+1];if(c<best){best=c;bax=ax;bk=q+1;}}}
   }
-  if(bax<0||(cnt<=6&&best>=boxArea(n->lo,n->hi)*cnt)){
+  if(bax<0||(cnt<=6&&best>=(__int128)boxArea(n->lo,n->hi)*cnt)){
     if(cnt<=6){n->l=s;n->cnt=cnt;return;}
     bax=0;for(int k=1;k<3;k++)if(chi[k]-clo[k]>chi[bax]-clo[bax])bax=k;
     sortCen=b->cen;sortAx=bax;qsort(b->idx+s,(size_t)cnt,sizeof(int),cenCmp);bk=-1;
@@ -2824,7 +2828,10 @@ static int bvTrace(const BVH*b,Ray*r,int any){
     for(;;){if(!sp)return found;--sp;if(sd[sp]<=r->t){ni=st[sp];break;}} /* skip stacked nodes now behind the nearest hit */
   }
 }
-static void rayInit(Ray*r,const q32*o,const q32*d,q32 tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=QD(QI(1),(qabs(d[k])>QEPS?d[k]:QEPS));r->oid[k]=QM(o[k],r->id[k]);}r->t=tmax;r->hit=-1;r->hb=NULL;}
+/* |1/d| is capped so o*id and box*id stay inside 64 bits for any point within 8 km: an axis-aligned ray (d = 0)
+   gave id = 2^30 and wrapped in boxT, so the slab test missed or hit at random down that row or column */
+#define RT_IDMAX QI(1<<16)
+static void rayInit(Ray*r,const q32*o,const q32*d,q32 tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=clampd(QD(QI(1),(qabs(d[k])>QEPS?d[k]:QEPS)),-RT_IDMAX,RT_IDMAX);r->oid[k]=QM(o[k],r->id[k]);}r->t=tmax;r->hit=-1;r->hb=NULL;}
 /* dynamic occluders (drones, player), refreshed every frame, shadow rays only */
 #define RT_MAXOCC 96
 static q32 occ[RT_MAXOCC][4];static int nOcc=0;
@@ -3348,6 +3355,7 @@ static Plot plots[PMAXP];static int nPlots=0;
 static int peaceBuilt=0,pWater=0,pHarv=0,pGifts=0,basket[IT_COUNT],pTgt=-1,pTgtG=-1;
 static q32 birdT=QI(1),peaceT=0,swingT=0;
 static char pPrompt[120];
+static int obTgt,obView;static void obBuild(void);static void obUse(void);static void obNext(void);static int obTarget(q32 best);static void obUpdate(q32 dt);static void obDraw(void);
 static Mesh M_PSUN,M_PCONE,M_PJAR,M_PCAN,M_PHOE;
 static const char*PLOTN[PMAXP]={"VYSHNYA","YABLUNKA","SONIASHNYK","KALYNA","BARVINOK","MALVA","CHORNOBRYVTSI","LYPA","HRUSHKA","VERBA","MAK","RUTA"};
 static const char*GNAME[16]={"KAVUN","SHAMAN","BORSCH","DIDO","TOPOL","VARENYK","OSA","HRIB","BOTSMAN","KUM","LIS","BAMBUK","DOC","ZHUK","FERMER","SOVA"};
@@ -3641,7 +3649,7 @@ static int plotOK(q32 x,q32 z,q32 hx,q32 hz){
   return hi-lo<QL(18,10);
 }
 static void critterSpawn(void);
-static int muTgt;static int muTarget(q32 best);static void muUse(int i);static void muUpdate(q32 dt);static void muDraw(void);
+static int muTgt;static int muCovers(q32 x,q32 z);static int muTarget(q32 best);static void muUse(int i);static void muUpdate(q32 dt);static void muDraw(void);
 static void peaceBuild(void){
   if(peaceBuilt){return;}peaceBuilt=1;
   const uint32_t saved=rngState;rngSeed(19910824);
@@ -4032,10 +4040,12 @@ static void gWant(Gard*g){
 static void peaceUse(void){
   if(afUse())return;
   if(pRide>=0){critDismount();return;}
+  if(obView){obNext();return;}
   if(pSit){pSit=0;PL.crouch=0;return;}
   if(mcIn||mcTgt>=0){mcUse();return;}
   if(pTgtB>=0){beachUse(pTgtB);return;}
   if(muTgt>=0){muUse(muTgt);return;}
+  if(obTgt>=0){obUse();return;}
   if(pTgtC>=0){critUse(pTgtC);return;}
   if(pTgtG>=0){Gard*g=&gard[pTgtG];g->st=3;g->t=0;g->talkYaw=qatan2(PL.x-g->x,PL.z-g->z);char b[160];
     if(!g->met){g->met=1;snprintf(b,sizeof b,"They call me \"%s\". %s",GNAME[g->name],GLINES[(int)QT(qfloor(frand()*NGL))]);pSay(g,b);if(g->want<0)gWant(g);return;}
@@ -4094,6 +4104,7 @@ static void peaceTarget(void){
   if(mcTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;pTgtB=-1;return;}
   if(beachTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;return;}
   if(muTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;return;}
+  if(obTarget(best)){pTgt=-1;pTgtG=-1;pTgtC=-1;return;}
   if(pTgtC>=0){critPrompt(&crit[pTgtC]);return;}
   if(pTgtG>=0){const Gard*g=&gard[pTgtG];
     if(g->want>=0&&basket[g->want]>=g->wantN)snprintf(pPrompt,sizeof pPrompt,"*F* give \"%s\" %d %s",GNAME[g->name],g->wantN,g->wantN>1?ITM[g->want].many:ITM[g->want].one);
@@ -4350,7 +4361,7 @@ static void gardenPlant(MB*mb,int k,q32 x,q32 y,q32 z){
 static void pMeadows(void){
   const uint32_t saved=rngState;rngSeed(20260615);
   MB ch[144];for(int i=0;i<144;i++)mbInit(&ch[i],QI(32));
-  #define GP(k,wx,wz) do{const q32 _x=(wx),_z=(wz);gardenPlant(&ch[clampi(QT(qfloor(QD(_z,QI(16)))),0,11)*12+clampi(QT(qfloor(QD(_x,QI(16)))),0,11)],k,_x,terrainH(_x,_z)-QL(3,100),_z);}while(0)
+  #define GP(k,wx,wz) do{const q32 _x=(wx),_z=(wz);if(muCovers(_x,_z))break;gardenPlant(&ch[clampi(QT(qfloor(QD(_z,QI(16)))),0,11)*12+clampi(QT(qfloor(QD(_x,QI(16)))),0,11)],k,_x,terrainH(_x,_z)-QL(3,100),_z);}while(0)
   /* hollyhocks along every front fence, lilacs at the corners, peonies by the gate */
   for(int pi=0;pi<nPlots;pi++){plotFrame(pi);const Plot*p=&plots[pi];q32 wx,wz;
     for(int i=0;i<7;i++){lw(rr(-p->hx+QL(5,10),p->hx-QL(5,10)),-p->hz-QL(55,100),&wx,&wz);if(critOpen(wx,wz,QL(1,10),0))GP(0,wx,wz);}
@@ -5084,7 +5095,7 @@ static void updatePeace(q32 dt){
   beachUpdate(dt);
   afUpdate(dt);
   mcUpdate(dt);
-  muUpdate(dt);
+  muUpdate(dt);obUpdate(dt);
   peaceTarget();
 }
 
@@ -5169,7 +5180,7 @@ static void drawPeace(void){
   lushFur(LC_FUR);setWire(QI(255),QI(240),QI(200));for(int i=0;i<nHens;i++)if(hyp2(hens[i].x-CX,hens[i].z-CZ)<QI(50))drawHen(&hens[i]);lushFur(0);
   drawBeach();afDraw();
   mcDraw();
-  muDraw();
+  muDraw();obDraw();
   sgDraw();tgDraw();
 }
 
@@ -8546,16 +8557,70 @@ static void muJames(void){
   muAdd(&mb);
 }
 
+/* ---- the new exhibits: an energy-flow table, the moving charge, the word cabinet; the drill machine, the bouncing ball, the tuning bench ---- */
+static void muAnnex(void){
+  const q32 F=muT;
+  const Col3 OAK=kc(TX_PLANK,QI(150),QI(100),QI(58)),DK=kc(TX_PLANK,QI(84),QI(56),QI(36)),CU=kc(TX_FLAT,QI(200),QI(110),QI(64)),BLK=kc(TX_FLAT,QI(26),QI(26),QI(30)),
+    GILT=kc(TX_FLAT,QI(236),QI(190),QI(78)),GRN=kc(TX_CONC,QI(128),QI(124),QI(120)),ST=kc(TX_FLAT,QI(150),QI(154),QI(160)),CRM=kc(TX_FLAT,QI(232),QI(222),QI(184)),
+    SPK=kc(TX_FLAT,QI(44),QI(40),QI(42)),RED=kc(TX_FLAT,QI(150),QI(32),QI(30));
+  MB mb;mbInit(&mb,QI(32));
+  #define LEGS(x0,z0,x1,z1,h,c) for(int i_=0;i_<4;i_++){const q32 lx=(i_&1)?(x1)-QL(7,100):(x0),lz=(i_>>1)?(z1)-QL(7,100):(z0);muBox(&mb,lx,F,lz,lx+QL(7,100),F+(h),lz+QL(7,100),TX_PLANK,c,KM_PARQ,0);}
+  /* the energy-flow table: a battery, two copper wires, a knife switch, a lamp */
+  muBox(&mb,QL(884,10),F+QL(74,100),QL(1057,10),QL(906,10),F+QL(8,10),QL(1069,10),TX_PLANK,OAK,KM_PARQ,0);LEGS(QL(884,10),QL(1057,10),QL(906,10),QL(1069,10),QL(74,100),DK);
+  muAddCol(QL(884,10),QL(1057,10),QL(906,10),QL(1069,10),F+QL(8,10));
+  muBox(&mb,QL(8855,100),F+QL(8,10),QL(10605,100),QL(8895,100),F+QL(105,100),QL(10655,100),TX_FLAT,BLK,KM_PAINT,0);
+  muBox(&mb,QL(8855,100),F+QL(105,100),QL(10605,100),QL(8895,100),F+QL(108,100),QL(10655,100),TX_FLAT,CU,KM_STEEL,0);
+  kHCyl(&mb,0,QL(8895,100),QL(9015,100),QL(10615,100),F+QL(95,100),QL(9,1000),6,CU,KM_STEEL);kHCyl(&mb,0,QL(8895,100),QL(9015,100),QL(10645,100),F+QL(95,100),QL(9,1000),6,CU,KM_STEEL);
+  for(int k=0;k<4;k++)muBox(&mb,QL(8915,100)+k*QL(33,100)-QL(2,100),F+QL(8,10),QL(10605,100),QL(8915,100)+k*QL(33,100)+QL(2,100),F+QL(95,100),QL(10655,100),TX_FLAT,CRM,0,0);   /* little porcelain posts */
+  muBox(&mb,QL(9005,100),F+QL(8,10),QL(10605,100),QL(9045,100),F+QL(86,100),QL(10655,100),TX_FLAT,BLK,0,0);mbCyl(&mb,QL(9025,100),QL(1063,10),F+QL(86,100),F+QL(108,100),QL(12,1000),QL(12,1000),6,TX_FLAT,ST,0);
+  muBox(&mb,QL(884,10),F+QL(5,10),QL(1057,10),QL(906,10),F+QL(74,100),QL(10575,100),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"S = E x H",QI(895),F+QL(62,100),QL(1057,10),0,QI(-1),QL(2,100),GILT,KM_GILT,0);
+  /* the moving charge: a low bench and a glass-thin rail */
+  muBox(&mb,QI(93),F+QL(64,100),QL(1012,10),QL(964,10),F+QL(7,10),QL(1021,10),TX_PLANK,OAK,KM_PARQ,0);LEGS(QI(93),QL(1012,10),QL(964,10),QL(1021,10),QL(64,100),DK);
+  muAddCol(QI(93),QL(1012,10),QL(964,10),QL(1021,10),F+QL(7,10));
+  for(int e=0;e<2;e++){const q32 x=e?QL(9625,100):QL(9315,100);muBox(&mb,x-QL(3,100),F+QL(7,10),QL(10132,100),x+QL(3,100),F+QL(134,100),QL(10198,100),TX_FLAT,GILT,KM_GILT,0);}
+  kHCyl(&mb,0,QL(9315,100),QL(9625,100),QL(10165,100),F+QL(13,10),QL(6,1000),6,ST,KM_STEEL);
+  muBox(&mb,QI(93),F+QL(3,10),QL(10205,100),QL(964,10),F+QL(64,100),QL(1021,10),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"THE HEAVISIDE ELLIPSOID 1888",QL(947,10),F+QL(47,100),QL(1021,10),0,QI(1),QL(12,1000),GILT,KM_GILT,0);
+  /* the card cabinet of words he coined, against the partition */
+  muBox(&mb,QL(969,10),F,QL(1095,10),QL(9765,100),F+QL(125,100),QL(1107,10),TX_PLANK,DK,KM_PARQ,1);
+  muBox(&mb,QL(9685,100),F+QL(125,100),QL(1094,10),QL(977,10),F+QL(131,100),QL(1108,10),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"WORDS HE COINED",QL(969,10),F+QL(116,100),QL(1101,10),QI(-1),0,QL(85,10000),GILT,KM_GILT,0);
+  /* the drill machine: a table of pads and two speaker stacks */
+  muBox(&mb,QL(1064,10),F+QL(8,10),QL(1043,10),QL(1086,10),F+QL(86,100),QL(1055,10),TX_FLAT,SPK,KM_PAINT,0);LEGS(QL(1064,10),QL(1043,10),QL(1086,10),QL(1055,10),QL(8,10),SPK);
+  muAddCol(QL(1064,10),QL(1043,10),QL(1086,10),QL(1055,10),F+QL(86,100));
+  for(int k=0;k<2;k++){const q32 x0=k?QL(1088,10):QL(1055,10);muBox(&mb,x0,F,QL(1043,10),x0+QL(7,10),F+QL(15,10),QL(1053,10),TX_FLAT,SPK,KM_PAINT,1);}
+  muBox(&mb,QL(1064,10),F+QL(45,100),QL(1043,10),QL(1086,10),F+QL(8,10),QL(10435,100),TX_FLAT,SPK,KM_PAINT,0);
+  muText(&mb,"DRILL MACHINE",QL(1075,10),F+QL(62,100),QL(1043,10),0,QI(-1),QL(14,1000),kc(TX_FLAT,QI(255),QI(140),QI(60)),0,0);
+  /* the bouncing ball under four brass posts */
+  muBox(&mb,QL(1012,10),F,QL(1039,10),QL(1022,10),F+QI(1),QL(1049,10),TX_CONC,GRN,KM_GRANITE,1);
+  muBox(&mb,QL(1013,10),F+QI(1),QL(1040,10),QL(1021,10),F+QL(102,100),QL(1048,10),TX_FLAT,ST,KM_STEEL,0);
+  for(int c=0;c<4;c++){const q32 x=(c&1)?QL(1020,10):QL(1014,10),z=(c&2)?QL(1047,10):QL(1041,10);muBox(&mb,x-QL(15,1000),F+QL(102,100),z-QL(15,1000),x+QL(15,1000),F+QL(25,10),z+QL(15,1000),TX_FLAT,GILT,KM_GILT,0);}
+  muBox(&mb,QL(1013,10),F+QL(25,10),QL(1040,10),QL(1021,10),F+QL(254,100),QL(1048,10),TX_FLAT,GILT,KM_GILT,0);
+  muText(&mb,"BUCEPHALUS",QL(1017,10),F+QL(7,10),QL(1039,10),0,QI(-1),QL(9,1000),GILT,KM_GILT,0);muText(&mb,"BOUNCING BALL",QL(1017,10),F+QL(57,100),QL(1039,10),0,QI(-1),QL(7,1000),GILT,KM_GILT,0);
+  /* the tuning bench: four forks on an oak bench */
+  muBox(&mb,QL(1068,10),F+QL(74,100),QL(1077,10),QL(1086,10),F+QL(8,10),QL(1085,10),TX_PLANK,OAK,KM_PARQ,0);LEGS(QL(1068,10),QL(1077,10),QL(1086,10),QL(1085,10),QL(74,100),DK);
+  muAddCol(QL(1068,10),QL(1077,10),QL(1086,10),QL(1085,10),F+QL(8,10));
+  for(int i=0;i<4;i++){const q32 x=QI(107)+QM(QI(i),QL(45,100));muBox(&mb,x-QL(6,100),F+QL(8,10),QL(1078,10),x+QL(6,100),F+QL(86,100),QL(1084,10),TX_PLANK,DK,KM_PARQ,0);
+    mbCyl(&mb,x,QL(1081,10),F+QL(86,100),F+QL(98,100),QL(9,1000),QL(9,1000),6,TX_FLAT,ST,0);}
+  muBox(&mb,QL(1068,10),F+QL(5,10),QL(1077,10),QL(1086,10),F+QL(74,100),QL(10775,100),TX_PLANK,OAK,KM_PARQ,0);
+  muText(&mb,"TUNINGS",QL(1077,10),F+QL(62,100),QL(1077,10),0,QI(-1),QL(14,1000),GILT,KM_GILT,0);
+  (void)RED;
+  #undef LEGS
+  muAdd(&mb);
+}
 /* ---- the exhibits you can use ---- */
-enum{MI_BOARD,MI_KEY,MI_LINE,MI_COAX,MI_GLOBE,MI_STEP,MI_TEA,MI_SEAT1,MI_SEAT2,MI_BIKE,MI_MEDAL,MI_PLAQUE,MI_VAULT,MI_PIANO,MI_BEAR1,MI_BEAR2,MI_SCREEN,MI_CART,MI_PASTY,MI_FERRET,MI_FLAG,MI_N};
+enum{MI_BOARD,MI_KEY,MI_LINE,MI_COAX,MI_GLOBE,MI_STEP,MI_TEA,MI_SEAT1,MI_SEAT2,MI_BIKE,MI_MEDAL,MI_PLAQUE,MI_VAULT,MI_PIANO,MI_BEAR1,MI_BEAR2,MI_SCREEN,MI_CART,MI_PASTY,MI_FERRET,MI_FLAG,MI_POYNT,MI_ELLIP,MI_WORDS,MI_DRILL,MI_BALL,MI_TUNE,MI_N};
 static const struct{q32 x,z,r;int in;const char*p;}MIT[MI_N]={
   {QL(870,10),QL(1065,10),QL(28,10),1,"*F* read the blackboard"},{QL(885,10),QL(1103,10),QL(14,10),1,"*F* tap the Morse key"},{QI(94),QL(1109,10),QL(12,10),1,""},
   {QI(91),QL(1028,10),QL(17,10),1,"*F* look at the coaxial cable"},{QI(92),QL(1077,10),QL(17,10),1,"*F* send a radio signal round the globe"},{QL(952,10),QL(1030,10),QL(15,10),1,"*F* read about the step function"},
   {QL(958,10),QL(1085,10),QL(9,10),1,"*F* pour a cup of tea"},{QL(945,10),QL(1085,10),QL(8,10),1,"*F* sit on the granite block"},{QL(971,10),QL(1085,10),QL(8,10),1,"*F* sit on the granite block"},
   {QL(970,10),QL(1020,10),QL(13,10),1,"*F* spin the bicycle's wheels"},{QL(876,10),QL(1033,10),QL(14,10),1,"*F* look at the Faraday Medal"},{QL(972,10),QL(1045,10),QL(12,10),1,"*F* read the plaque by the vault"},
   {QI(100),QL(1075,10),QL(15,10),1,"*F* spin the vault door's wheel"},{QL(1035,10),QL(1078,10),QL(15,10),1,""},{QL(1006,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},
-  {QL(1066,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},{QL(1085,10),MZC,QL(25,10),1,""},{QL(1005,10),QL(1028,10),QL(14,10),1,"*F* look in the tin cart"},
-  {QL(1093,10),QL(1028,10),QL(13,10),1,""},{QL(1075,10),QL(955,10),QL(28,10),0,"*F* knock on the Ferret's hatch"},{QL(1116,10),QL(984,10),QL(14,10),0,"*F* look up at the flag"}};
+  {QL(1066,10),QL(1112,10),QL(16,10),1,"*F* hug the giant teddy bear"},{QL(1094,10),MZC,QL(16,10),1,""},{QL(1005,10),QL(1028,10),QL(14,10),1,"*F* look in the tin cart"},
+  {QL(1093,10),QL(1028,10),QL(13,10),1,""},{QL(1075,10),QL(955,10),QL(28,10),0,"*F* knock on the Ferret's hatch"},{QL(1116,10),QL(984,10),QL(14,10),0,"*F* look up at the flag"},
+  {QL(895,10),QL(1063,10),QL(11,10),1,""},{QL(947,10),QL(1017,10),QL(17,10),1,""},{QL(9725,100),QL(1101,10),QL(7,10),1,"*F* pull a card: a word he coined"},
+  {QL(1075,10),QL(1049,10),QL(11,10),1,""},{QL(1017,10),QL(1044,10),QL(9,10),1,""},{QL(1077,10),QL(1081,10),QL(9,10),1,""}};
 /* the state of things */
 static q32 muKeyOn[64];static int muKeyN=0;static q32 muKeyT=-1,muKeyEnd=0;static int muMsg=0;static char muMorse[48];
 static int muCoils=0;static q32 muPulse=0;static int muPulseN=0;
@@ -8581,7 +8646,7 @@ static void muBuild(void){
      const V3 p0=SP(a0,b0),p1=SP(a0,b1),p2=SP(a1,b1),p3=SP(a1,b0);const q32 am=(a0+a1)/2,bm=(b0+b1)/2;mbQuadN(&b,p0,p1,p2,p3,TX_FLAT,W1,SP(am,bm),0);
      #undef SP
    }M_MUSPH=mbMesh(&b);}
-  muBuilding();muHeaviside();muJames();
+  muBuilding();muHeaviside();muJames();muAnnex();
   /* bears stand where they dance */
   for(int b=0;b<2;b++)pCirc(MIT[MI_BEAR1+b].x,MIT[MI_BEAR1+b].z+QL(3,10),QL(7,10),muT+QL(24,10)-terrainH(MIT[MI_BEAR1+b].x,MIT[MI_BEAR1+b].z+QL(3,10)));
   /* the RT bounce light inside */
@@ -8593,6 +8658,9 @@ static void muBuild(void){
   rtStaticsBuilt=-1;
 }
 static int muInside(q32 x,q32 z){return x>MX0&&x<MX1&&z>MZ0&&z<MZ1;}
+/* the museum's footprint and its front steps: nothing grows up through the floor */
+static int muFoot(q32 x,q32 z){return x>MX0-QL(5,10)&&x<MX1+QL(5,10)&&z>MZ0-QI(4)&&z<MZ1+QL(5,10);}
+static int muCovers(q32 x,q32 z){return muBuilt&&muFoot(x,z);}
 static q32 muHz(int midi){return QM(QI(440),qpow(QI(2),QD(QI(midi-69),QI(12))));}
 static void muNote(int midi,q32 v,q32 pan){
   const q32 f=muHz(midi);
@@ -8638,6 +8706,76 @@ static void muSpecUpdate(q32 g,q32 pan){
     sndAt=at;sndTone(0,QM(QI(u->c1-u->c0),MU_COLT),OSC_SINE,f,f,QM(QL(4,100),g),pan,0);sndAt=-1;muSRun++;}
   if(muSCol>QI(MU_SC+8))muSpec=0;
 }
+/* ---- the new exhibits' state ---- */
+static uint32_t muStamp=0;static int muStampAll=0;   /* the curator's stamp card: one stamp an exhibit */
+static int muPoy=0;                                   /* the energy-flow lamp */
+static int muBeta=0;static q32 muEllP=0;              /* the moving charge: v/c index, its place on the rail */
+static const q32 MU_BETA[4]={0,QL(6,10),QL(9,10),QL(99,100)};
+static int muWord=-1;static q32 muDrawT=0;            /* the card drawer */
+static const char*MU_WORD[7][2]={
+  {"INDUCTANCE","(1886) The L in R/L = G/C: a circuit's own magnetic field pushing back against any change in its current."},
+  {"IMPEDANCE","(1886) Resistance and reactance together, for alternating current. Speakers, aerials and audio leads are all matched by it."},
+  {"CONDUCTANCE","(1885) The opposite of resistance: how easily the current goes through."},
+  {"RELUCTANCE","(1888) Resistance for a magnetic circuit: how hard it is to push flux round an iron core."},
+  {"ADMITTANCE","(1887) The opposite of impedance."},
+  {"PERMEABILITY","(1885) How readily a material carries magnetic flux. The mu on the blackboard."},
+  {"ELECTRET","(1885) A material that keeps an electric charge the way a magnet keeps its magnetism. Most phone microphones have one."}};
+/* the drill machine: drill'n'bass on the audio clock, a pattern that mutates every two bars */
+#define MU_DBPM QI(168)
+static int muDrill=0;static int64_t muDT0=-1;static long muDStep=0;static uint8_t muDPat[16],muDRoll[16];static int64_t muDHit[16];static int muDGen=0;
+static void muDrillGen(void){
+  for(int s=0;s<16;s++){uint8_t p=0;
+    if(s==0||(s==10&&(muR()&1))||(muR()&255)<28)p|=1;
+    if(s==4||s==12||(muR()&255)<44)p|=2;
+    if((muR()&255)<170)p|=4;
+    if((p&1)&&(p&2)&&s!=4&&s!=12)p&=(uint8_t)~1;
+    muDPat[s]=p;muDRoll[s]=(uint8_t)((muR()&255)<56?2+muR()%3:1);}
+  muDPat[0]|=1;muDRoll[0]=1;muDGen++;}
+static void muDrillStep(long k,q32 g,q32 pan){
+  const int s=(int)(k%16);
+  if(s==0&&k>0&&(k/16)%2==0){for(int m=0;m<4;m++){const int t=1+(int)(muR()%15);muDPat[t]^=(uint8_t)(1<<(muR()%3));muDRoll[t]=(uint8_t)((muR()&255)<64?2+muR()%3:1);}}
+  const q32 sd=QD(QI(60),MU_DBPM)/4,pc=QM(pan,QL(3,10));const int n=muDRoll[s];const int64_t at0=sndAt;muDHit[s]=at0;
+  if(muDPat[s]&1){sndTone(0,QL(2,10),OSC_SINE,QI(165),QI(42),QM(QL(5,10),g),pc,0);sndNoise(0,QL(15,1000),FT_HP,QI(2500),QL(7,10),QM(QL(1,10),g),pc,0);}
+  for(int r=0;r<n;r++){sndAt=at0+QT(QM(QD(sd,QI(n)),QI(r))*SR);
+    if(muDPat[s]&2)sndNoise(0,QL(12,100),FT_BP,QI(1700+r*260),QL(8,10),QM(n>1?QL(2,10):QL(32,100),g),pc,QI(1000));
+    else if(muDPat[s]&4)sndNoise(0,QL(3,100),FT_HP,QI(8500),QL(7,10),QM(QL(6,100),g),clampd(pan+QL(2,10),QI(-1),QI(1)),0);}
+  sndAt=at0;
+  if(s==0||s==8){static const q32 RB[4]={QL(412,10),QI(49),QL(367,10),QL(436,10)};const q32 r=RB[(k/8)%4];
+    sndTone(0,QL(55,100),OSC_SAW,r*2,r*2,QM(QL(45,1000),g),clampd(pan-QL(15,100),QI(-1),QI(1)),0);sndTone(0,QL(55,100),OSC_SAW,QM(r*2,QL(1013,1000)),QM(r*2,QL(1013,1000)),QM(QL(45,1000),g),clampd(pan+QL(15,100),QI(-1),QI(1)),0);
+    sndTone(0,QL(6,10),OSC_SINE,r,r,QM(QL(2,10),g),pc,0);}
+}
+static void muDrillUpdate(q32 g,q32 pan){
+  const q32 sd=QD(QI(60),MU_DBPM)/4;
+  if(!auLive()||muted||!muDrill||g<QL(4,1000)){muDT0=-1;return;}
+  pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);
+  if(muDT0<0){muDT0=now+QT(QL(1,10)*SR);muDStep=0;}
+  #define MDAT(k) (muDT0+QT(qfloor(QM((k),sd)*SR+QL(5,10))))
+  while(MDAT(QI(muDStep))<now)muDStep++;
+  while(MDAT(QI(muDStep))<now+QT(QL(2,10)*SR)){sndAt=MDAT(QI(muDStep));muDrillStep(muDStep,g,pan);sndAt=-1;muDStep++;}
+  #undef MDAT
+}
+/* the bouncing ball: dropped onto a steel plate, each bounce lower and sooner */
+static int muBall=0,muBallN=0;static q32 muBallH=0,muBallV=0;
+#define MU_BALLX QL(1017,10)
+#define MU_BALLZ QL(1044,10)
+static void muBallUpdate(q32 dt){
+  if(!muBall)return;const int sub=8;const q32 h=dt/sub,G=QL(981,100);
+  for(int i=0;i<sub&&muBall;i++){muBallV-=QM(G,h);muBallH+=QM(muBallV,h);
+    if(muBallH<0){muBallH=-QM(muBallH,QL(8,10));const q32 v=-muBallV;muBallV=QM(v,QL(8,10));muBallN++;
+      const q32 gn=clampd(QM(v,QL(28,1000)),QL(4,1000),QL(12,100)),pan=panOf(MU_BALLX,MU_BALLZ),f=QI(700)+QI(muBallN*28);
+      sndTone(0,QL(5,100),OSC_SINE,f,QM(f,QL(85,100)),gn,pan,0);sndNoise(0,QL(15,1000),FT_HP,QI(4500),QL(7,10),gn/2,pan,0);sndTone(0,QL(3,10),OSC_SINE,QI(2350),QI(2350),gn/4,pan,0);
+      if(muBallV<QL(14,100)){muBall=0;muBallH=0;muBallV=0;}}}
+}
+/* the tuning bench: one chord, C E G B-flat, in three tunings */
+static int muTune=-1;static q32 muTuneT=-1;
+static const q32 MU_TRAT[3][4]={{QI(1),QL(12599,10000),QL(14983,10000),QL(17818,10000)},{QI(1),QL(125,100),QL(15,10),QL(18,10)},{QI(1),QL(125,100),QL(15,10),QL(175,100)}};
+static void muTunePlay(int t){
+  const q32 c=QL(26163,100),pan=panOf(QL(1077,10),QL(1081,10));
+  for(int i=0;i<4;i++){const q32 f=QM(c,MU_TRAT[t][i]),d=QM(QI(i),QL(35,100));
+    sndTone(d,QL(9,10),OSC_SINE,f,f,QL(4,100),pan,0);
+    sndTone(QL(15,10),QI(3),OSC_SINE,f,f,QL(35,1000),pan,1);sndTone(QL(15,10),QI(3),OSC_SAW,f,f,QL(12,1000),pan,1);}
+  muTuneT=0;
+}
 static const char*MU_MORSE[36]={".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..","--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--..",
   "-----",".----","..---","...--","....-",".....","-....","--...","---..","----."};
 static void muSend(const char*msg){
@@ -8650,6 +8788,9 @@ static void muSend(const char*msg){
   muKeyT=0;muKeyEnd=t;}
 static void muUse(int i){
   char b[260];
+  {const int k=i==MI_SEAT2?MI_SEAT1:i;if(!(muStamp&(1u<<k))){muStamp|=1u<<k;sndNoise(QL(1,10),QL(6,100),FT_LP,QI(600),QI(1),QL(5,100),0,0);
+     if(__builtin_popcount(muStamp)==MI_N-1&&!muStampAll){muStampAll=1;score+=QI(250);toast("CURATOR'S STAMP CARD COMPLETE \xc2\xb7 +250",0xffffd27a,QI(4));
+       for(int n=0;n<4;n++)sndTone(QL(5,10)+QM(QI(n),QL(18,100)),QL(9,10),OSC_SINE,muHz(72+n*4-(n==3?1:0)),muHz(72+n*4-(n==3?1:0)),QL(4,100),0,0);}}}
   switch(i){
   case MI_BOARD:muSayf("In 1884-85 Oliver Heaviside, who left school at 16 and taught himself, cut Maxwell's twenty equations down to these four, written in vectors. Physics has written them his way since.",QI(9));break;
   case MI_KEY:{static const char*M[4]={"WORM","OH","AFX","CQ"};const char*m=M[muMsg++%4];muSend(m);
@@ -8685,6 +8826,26 @@ static void muUse(int i){
   case MI_FERRET:for(int k=0;k<3;k++)sndNoise(k*QL(22,100),QL(1,10),FT_BP,QI(700),QI(6),QL(12,100),0,0);
     muSayf("A Daimler Ferret scout car. Richard D James bought one, and the papers called it his tank. Nobody answers.",QI(7));break;
   case MI_FLAG:muSayf("St Piran's flag, the flag of Cornwall: a white cross on black, said to be white tin running out of the black ore.",QI(7));break;
+  case MI_POYNT:muPoy=!muPoy;sndNoise(0,QL(4,100),FT_BP,QI(2600),QI(2),QL(1,10),0,0);if(muPoy)sndTone(QL(3,100),QL(5,10),OSC_SINE,QI(100),QI(100),QL(2,100),0,1);
+    muSayf(muPoy?"The lamp lights. The energy does not run inside the copper: it flows through the space beside the wires, along E x H, from the battery to the lamp. Poynting found it in 1884 and Heaviside, on his own, the same year. The wires only steer it.":
+                 "Switch off. The field collapses and the flow stops.",QI(10));break;
+  case MI_ELLIP:{muBeta=(muBeta+1)%4;sndTone(0,QL(5,10),OSC_SAW,QI(80+muBeta*90),QI(160+muBeta*240),QL(3,100),0,0);
+    static const char*E[4]={"The charge stops. At rest its field lines spread out evenly in every direction.",
+      "v = 0.6c. In 1888 Heaviside worked out the field of a moving charge: its field lines crowd towards the plane across the motion.",
+      "v = 0.9c. The field is squashed flat, like a pancake. FitzGerald took the idea and guessed that moving bodies shrink too, seventeen years before Einstein.",
+      "v = 0.99c. Nearly all of the field sits in a thin disc. Heaviside got this right before relativity had a name."};muSayf(E[muBeta],QI(9));}break;
+  case MI_WORDS:{muWord=(muWord+1)%7;muDrawT=QL(45,10);sndNoise(0,QL(3,10),FT_LP,QI(900),QI(1),QL(6,100),0,0);
+    snprintf(b,sizeof b,"%s %s Heaviside coined it.",MU_WORD[muWord][0],MU_WORD[muWord][1]);muSayf(b,QI(9));}break;
+  case MI_DRILL:if(!muDrill){muDrillGen();muDrill=1;muDT0=-1;
+      muSayf(muDGen>1?"A new pattern. No two are the same.":"Drill'n'bass: breakbeats cut into 32nd-note shrapnel and reprogrammed by hand, as on the Richard D James Album (1996) and drukqs (2001). The machine writes a new pattern every time you start it.",QI(8));}
+    else{muDrill=0;muSayf("The drill machine stops. Your ears ring a little.",QI(4));}break;
+  case MI_BALL:if(!muBall){muBall=1;muBallN=0;muBallH=QL(125,100);muBallV=0;}
+    muSayf("Bucephalus Bouncing Ball, from the Come to Daddy EP (1997), runs on a ball bouncing faster and faster as it settles. Listen to the gaps shrink: each bounce is 0.8 of the one before.",QI(8));break;
+  case MI_TUNE:{muTune=(muTune+1)%3;muTunePlay(muTune);
+    static const char*T[3]={"Equal temperament, the piano's tuning. Every semitone is the same size so every key works, but the major third is 14 cents sharp of a pure 5/4. Listen to the chord shimmer.",
+      "Just intonation: 5/4, 3/2, 9/5. Whole-number ratios, so the harmonics line up and the chord goes still.",
+      "Harmonics 4:5:6:7. The 7/4 seventh is 31 cents flat of the piano's, a note no piano has. Richard D James made microtuning presets for the Korg Monologue (2016) and helped ODDSound make the MTS-ESP tuning plug-in (2021)."};
+    muSayf(T[muTune],QI(10));}break;
   }
 }
 static int muTarget(q32 best){
@@ -8702,6 +8863,11 @@ static int muTarget(q32 best){
   else if(bk==MI_PASTY)p=muPastyCd>0?"the next tray is in the oven":"*F* eat a Cornish pasty";
   else if(bk==MI_TEA&&muTeaCd>0)p="*F* look at the tea set";
   else if(bk==MI_KEY&&muKeyT>=0)p="dit dah...";
+  else if(bk==MI_POYNT)p=muPoy?"*F* open the switch":"*F* close the switch and light the lamp";
+  else if(bk==MI_ELLIP){static const char*P[4]={"*F* push the charge to 0.6c","*F* push the charge to 0.9c","*F* push the charge to 0.99c","*F* stop the charge"};p=P[muBeta];}
+  else if(bk==MI_DRILL)p=muDrill?"*F* stop the drill machine":"*F* start the drill machine";
+  else if(bk==MI_BALL)p=muBall?"bounce... bounce...":"*F* drop the ball";
+  else if(bk==MI_TUNE){static const char*P[3]={"*F* strike the forks: equal temperament","*F* strike the forks: just intonation","*F* strike the forks: harmonics 4:5:6:7"};p=P[(muTune+1)%3];}
   snprintf(pPrompt,sizeof pPrompt,"%s",p);
   return 1;
 }
@@ -8723,6 +8889,10 @@ static void muUpdate(q32 dt){
   const q32 dp=hyp2(PL.x-QL(1035,10),PL.z-QI(110)),dsc=hyp2(PL.x-QL(1098,10),PL.z-MZC);
   q32 gp=clampd(QI(1)-(dp-QI(4))/30,0,QI(1)),gs=clampd(QI(1)-(dsc-QI(4))/26,0,QI(1));if(!muIn){gp=QM(gp,QL(4,10));gs=QM(gs,QL(4,10));}
   muPianoUpdate(gp,panOf(QL(1035,10),QI(110)));muSpecUpdate(gs,panOf(QL(1098,10),MZC));
+  /* the new exhibits */
+  muDrawT=maxd(0,muDrawT-dt);if(muTuneT>=0){muTuneT+=dt;if(muTuneT>QI(5))muTuneT=-1;}
+  muEllP+=QM(dt,QM(MU_BETA[muBeta],QL(16,10)));muBallUpdate(dt);
+  {const q32 dd=hyp2(PL.x-QL(1075,10),PL.z-QL(1049,10));q32 gd=clampd(QI(1)-(dd-QI(4))/30,0,QI(1));if(!muIn)gd=QM(gd,QL(4,10));muDrillUpdate(gd,panOf(QL(1075,10),QL(1049,10)));}
   if(auLive()){pthread_mutex_lock(&AU.mu);muNow=QD(QI((int)(AU.t%(int64_t)(SR*600))),QI(SR));pthread_mutex_unlock(&AU.mu);}
 }
 /* ---- drawing the moving parts ---- */
@@ -8807,6 +8977,47 @@ static void muDraw(void){
      if(lit)e=QL(75,100)+QM(QL(25,100),qsin(QM(muNow,QI(3))+c));else{e=QM(hash2(c,r,(int)QT(qfloor(QM(muNow,QI(8))))),QL(16,100));if(c==upto)e+=QL(35,100);if(e<QL(12,100))continue;}
      const q32 col[3]={qmin(QI(1),QM(e,QL(13,10))),QM(QM(QM(e,e),e),QI(1)),QM(QM(QI(1)-e,QL(9,10)),e)+QM(QL(15,100),e)};
      glowBox(x,F+QL(36,10)-QM(QI(r)+QL(5,10),rh),QL(1105,10)-QM(QI(c)+QL(5,10),cw),QL(2,100),QM(rh,QL(9,10)),QM(cw,QL(9,10)),I3,col);}}
+  /* ---- the new exhibits ---- */
+  {static const q32 GOLD[3]={QI(1),QL(82,100),QL(35,100)},LAMPON[3]={QI(1),QL(92,100),QL(6,10)},GLASS[3]={QL(8,10),QL(82,100),QL(78,100)},SWB[3]={QL(7,10),QL(7,10),QL(72,100)};
+   /* the energy-flow table: switch, lamp, and the flow in the field beside the wires */
+   {const q32 hx=QL(8955,100),hy=F+QL(97,100),hz=QL(10615,100),a=muPoy?0:QL(9,10);kCylP(hx,hy,hz,hx+QM(qcos(a),QL(22,100)),hy+QM(qsin(a),QL(22,100)),hz,QL(7,1000),0,SWB,0);
+    if(muPoy)glowBox(QL(9025,100),F+QL(117,100),QL(1063,10),QL(9,100),QL(11,100),QL(9,100),I3,LAMPON);else kBoxD(QL(9007,100),F+QL(108,100),QL(10595,100),QL(9043,100),F+QL(126,100),QL(10665,100),GLASS);
+    if(muPoy){static const q32 LZ[5]={QL(1063,10),QL(1063,10),QL(1063,10),QL(10595,100),QL(10665,100)},LY[5]={QL(95,100),QL(104,100),QL(87,100),QL(95,100),QL(95,100)},LW[5]={QI(1),QL(55,100),QL(55,100),QL(4,10),QL(4,10)};
+      for(int l=0;l<5;l++)for(int k=0;k<7;k++){const q32 u=qmod(QM(muNow,QL(35,100))+QD(QI(k),QI(7)),QI(1)),x=lerp(QL(8905,100),QL(9005,100),u),e=QM(LW[l],qsin(QM(u,M_PI)));
+        const q32 c[3]={QM(GOLD[0],e),QM(GOLD[1],e),QM(GOLD[2],e)};glowBox(x,F+LY[l],LZ[l],QL(4,100),QL(18,1000),QL(18,1000),I3,c);}
+      /* the magnetic field circling each wire, the two the opposite way */
+      static const q32 BL[3]={QL(3,10),QL(55,100),QI(1)};for(int w=0;w<2;w++)for(int p=0;p<3;p++)for(int k=0;k<8;k++){const q32 a=QD(QM(QI(k),TAU),QI(8))+(w?-muNow:muNow)*2,x=QL(8935,100)+QM(QI(p),QL(4,10));
+        glowBox(x,F+QL(95,100)+QM(qsin(a),QL(5,100)),(w?QL(10645,100):QL(10615,100))+QM(qcos(a),QL(5,100)),QL(8,1000),QL(8,1000),QL(8,1000),I3,BL);}}}
+   /* the moving charge and its squashed field */
+   {const q32 b=MU_BETA[muBeta],gam=QD(QI(1),qsqrt(QI(1)-QM(b,b))),xc=QL(947,10)+QM(QL(14,10),qsin(muEllP)),yc=F+QL(13,10),zc=QL(10165,100);static const q32 CH[3]={QI(1),QL(3,10),QL(25,100)};
+    drawMeshO(&M_MUSPH,mC(2,mT(xc,yc,zc),mS(QL(55,1000),QL(55,1000),QL(55,1000))),DO(.lit=1,.tint=CH));
+    for(int p=0;p<3;p++){const q32 ph=QD(QM(QI(p),M_PI),QI(3)),cp=qcos(ph),sp=qsin(ph);
+      for(int k=0;k<16;k++){const q32 t0=QD(QM(QI(2*k+1),M_PI),QI(16)),c0=qcos(t0),s0=QM(qsin(t0),gam),m=hyp2(c0,s0),dx=QD(c0,m),dp=QD(s0,m);
+        for(int j=1;j<=5;j++){const q32 r=QL(7,100)+QM(QI(j),QL(8,100)),e=QM(QI(1)-QM(QI(j),QL(15,100)),QL(55,100)+QM(QL(45,100),qabs(dp)));const q32 c[3]={QM(QL(55,100),e),QM(QL(75,100),e),e};
+          glowBox(xc+QM(dx,r),yc+QM(QM(dp,r),cp),zc+QM(QM(dp,r),sp),QL(18,1000),QL(18,1000),QL(18,1000),I3,c);}}}}
+   /* the card drawers; the one you pulled slides out with its card up */
+   {const q32 o=QM(QL(32,100),clampd(qmin(QI(4)+QL(5,10)-muDrawT,muDrawT)*4,0,QI(1)));static const q32 DF[3]={QL(5,10),QL(34,100),QL(2,10)},HN[3]={QL(93,100),QL(75,100),QL(3,10)},CRD[3]={QL(96,100),QL(94,100),QL(86,100)};
+    for(int d=0;d<8;d++){const q32 z0=QL(10955,100)+QM(QI(d&1),QL(56,100)),y0=F+QL(8,100)+QM(QI(d>>1),QL(25,100)),out=d==muWord&&muDrawT>0?o:0;
+      kBoxD(QL(969,10)-QL(3,100)-out,y0,z0,QL(969,10)-out+(out>0?QL(4,10):0),y0+QL(22,100),z0+QL(5,10),DF);
+      kBoxD(QL(969,10)-QL(5,100)-out,y0+QL(9,100),z0+QL(2,10),QL(969,10)-QL(3,100)-out,y0+QL(13,100),z0+QL(3,10),HN);
+      if(out>QL(1,10))kBoxD(QL(969,10)-out+QL(4,100),y0+QL(12,100),z0+QL(8,100),QL(969,10)-out+QL(6,100),y0+QL(34,100),z0+QL(42,100),CRD);}}
+   /* the drill machine's pads and speaker cones */
+   {pthread_mutex_lock(&AU.mu);const int64_t now=AU.t;pthread_mutex_unlock(&AU.mu);int64_t lk=-1;
+    for(int s=0;s<16;s++){const q32 x=QL(1069,10)+QM(QI(s%4),QL(31,100)),z=QL(1045,10)+QM(QI(s/4),QL(22,100));const int p=muDPat[s],hit=muDrill&&muDHit[s]>0&&now>=muDHit[s]&&now<muDHit[s]+(int64_t)(SR/9);
+      if(muDrill&&(p&1)&&muDHit[s]>lk&&muDHit[s]<=now)lk=muDHit[s];
+      const q32 e=hit?QI(1):muDrill&&p?QL(22,100):QL(8,100);const q32 c[3]={(p&1)?e:QM(e,QL(9,10)),(p&2)?QM(e,QL(85,100)):QM(e,QL(4,10)),(p&4)&&!(p&3)?e:QM(e,QL(2,10))};
+      if(hit||(muDrill&&p))glowBox(x+QL(13,100),F+QL(875,1000),z+QL(9,100),QL(25,100),QL(25,1000),QL(16,100),I3,c);else kBoxD(x+QL(1,100),F+QL(86,100),z+QL(1,100),x+QL(25,100),F+QL(88,100),z+QL(17,100),c);}
+    const q32 pu=lk>0?clampd(QI(1)-QD(QI((int)(now-lk)),QI(SR/8)),0,QI(1)):0;static const q32 CN[3]={QL(12,100),QL(12,100),QL(13,100)},DC[3]={QL(9,10),QL(45,100),QL(2,10)};
+    for(int k=0;k<2;k++)for(int c=0;c<2;c++){const q32 x=k?QL(10915,100):QL(10585,100),y=F+QL(4,10)+QM(QI(c),QL(65,100)),r=c?QL(16,100):QL(26,100),d=QL(2,100)+QM(pu,QL(5,100));
+      kCylP(x,y,QL(1043,10)-QL(5,1000),x,y,QL(1043,10)-d,r,0,CN,0);if(muDrill)glowBox(x,y,QL(1043,10)-d-QL(1,100),QM(r,QL(5,10)),QM(r,QL(5,10)),QL(1,100),I3,DC);}}
+   /* the bouncing ball */
+   {static const q32 BL[3]={QL(88,100),QL(9,10),QL(95,100)};drawMeshO(&M_MUSPH,mC(2,mT(MU_BALLX,F+QL(102,100)+QL(55,1000)+muBallH,MU_BALLZ),mS(QL(55,1000),QL(55,1000),QL(55,1000))),DO(.tint=BL));}
+   /* the tuning forks: the tines spread and glow while they ring */
+   {static const q32 FK[3]={QL(78,100),QL(8,10),QL(84,100)};
+    for(int i=0;i<4;i++){const q32 x=QI(107)+QM(QI(i),QL(45,100)),t=muTuneT,d=QM(QI(i),QL(35,100));const int ring=t>=0&&((t>=d&&t<d+QL(9,10))||(t>=QL(15,10)&&t<QL(45,10)));
+      const q32 v=ring?QM(QL(6,1000),qsin(QM(muNow,QI(90))+QI(i))):0;const q32*c=ring?GOLD:FK;
+      for(int s=-1;s<=1;s+=2){const q32 tx=x+s*(QL(2,100)+v);if(ring)glowBox(tx,F+QL(117,100),QL(1081,10),QL(1,100),QL(38,100),QL(1,100),I3,c);else kBoxD(tx-QL(5,1000),F+QL(98,100),QL(10805,100),tx+QL(5,1000),F+QL(136,100),QL(10815,100),c);}}}
+  }
   }
   /* St Piran's flag, flying */
   {static const q32 PB[3]={QL(6,100),QL(6,100),QL(7,100)},PW[3]={QL(96,100),QL(96,100),QL(94,100)};const q32 px=QL(1116,10),pz=QL(984,10),g=terrainH(px,pz)+QL(74,10);
@@ -9280,7 +9491,7 @@ static void togglePeace(void){
   if(inCh){toast("THE SLIPGATE IS THE WAY HOME",0xffc8a0ff,QI(2));return;}
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();pMeadows();}beachBuild();mcBuild();afBuild();sgSetup();tgSetup();
+    if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();obBuild();pMeadows();}beachBuild();mcBuild();afBuild();sgSetup();tgSetup();
     nMunis=0;OBJ.on=0;PL.reload=0;birdT=QL(5,10);pSit=0;
     toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));toast("F1 STREET CIRCUIT ON THE SOUTH COAST \xc2\xb7 SOFT TYRES \xc2\xb7 THE MONACO GRAND PRIX",0xffff3b30,QI(4));toast("A MUSEUM OF OLIVER HEAVISIDE AND RICHARD D JAMES STANDS IN THE MIDDLE OF THE STEPPE",0xffffd27a,QI(4));
     if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,QI(4));}
@@ -9292,7 +9503,7 @@ static void togglePeace(void){
   }
 }
 
-static void peaceReset(void){trReset();afReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){trReset();afReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;obView=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 static void render3D(void){
   q32 cx,cy,cz,yaw,pit;
@@ -9759,7 +9970,9 @@ static void muHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[128];
   if(!muIn){const q32 an=wrapA(qatan2(MXP-PL.x,MZC-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,6*s,M_PI,HEX(0xffd27a));
     const q32 d=hyp2(MXP-PL.x,MZC-PL.z);if(d<QI(90)){snprintf(b,sizeof b,"MUSEUM %dm",(int)QT(jsround(d)));txt(b,x,y0-28*s,HEX(0xffd27a),11*s,AL_CENTER);}}
-  else{txt("THE HEAVISIDE AND JAMES MUSEUM",16*s,90*s,HEX(0xffd27a),14*s,AL_LEFT);txt(PL.x<MXP?"Oliver Heaviside's hall":"Richard D James's hall",16*s,108*s,HEX(0xe8e4d2),12*s,AL_LEFT);}
+  else{txt("THE HEAVISIDE AND JAMES MUSEUM",16*s,90*s,HEX(0xffd27a),14*s,AL_LEFT);txt(PL.x<MXP?"Oliver Heaviside's hall":"Richard D James's hall",16*s,108*s,HEX(0xe8e4d2),12*s,AL_LEFT);
+    if(muStampAll)txt("STAMP CARD COMPLETE \xc2\xb7 CURATOR",16*s,126*s,HEX(0xffd27a),12*s,AL_LEFT);
+    else{snprintf(b,sizeof b,"STAMPS %d/%d",__builtin_popcount(muStamp),MI_N-1);txt(b,16*s,126*s,HEX(0xc8c4b2),12*s,AL_LEFT);}}
   if(muKeyT>=0&&muMorse[0]){txt(muMorse,w/2,QM(h,QL(5,10)),HEX(0xffd27a),20*s,AL_CENTER);}
   if(muSayT>0){
     /* wrap at about 64 characters a line */
@@ -9772,12 +9985,277 @@ static void muHUD(q32 c0,q32 y0,q32 cw,q32 span){
     for(int i=0;i<n;i++)txt(ln[i],w/2,Y+8*s+(i+1)*lh-4*s,HEX(0xf2efe4),fs,AL_CENTER);
     gAlpha=QI(1);}
 }
+static q32 richText(const char*src,q32 cx,q32 y,q32 size,q32 lh,q32 maxW,uint32_t col,uint32_t hi,int draw);
+/* =====================================================================
+ *  THE STEPPE OBSERVATORY (PEACE, C only). On the east edge of the
+ *  steppe, a white drum under a silver dome with a slit, a refractor on a
+ *  pier inside. F at the eyepiece looks through it; F again changes the
+ *  eyepiece or the object. What you see is the sky as it is right now (the
+ *  computer's clock): the Moon's real phase and age, the four Galilean moons
+ *  where they are tonight (Meeus, Astronomical Algorithms ch. 44, low
+ *  accuracy: a few hundredths of a Jupiter radius), the Great Red Spot
+ *  turning with System II, and Saturn's rings at their real tilt (Earth and
+ *  Saturn on Keplerian orbits, the ring pole of Meeus ch. 45: within about
+ *  half a degree of the almanac). The dome turns to each object's bearing
+ *  and the tube slews to it. All fixed point, like the rest of the file.
+ * ===================================================================== */
+#define OBX QI(176)
+#define OBZ QI(144)
+#define OB_R QL(42,10)      /* drum radius, outside */
+#define OB_WT QL(3,10)      /* drum wall thickness */
+#define OB_WH QL(32,10)     /* drum wall height above the floor */
+#define OB_DR QL(44,10)     /* dome radius */
+#define OB_DOORA (-M_PI/2)  /* the door faces west, back toward the steppe */
+static int obBuilt=0,obIn=0,obTgt=-1,obView=0,obT=0,obSeen=0;
+static q32 obF=0,obLo=0,obAz=QI(3),obAlt=QL(5,10),obCd=0,obImgT=-1,obSlewS=0;
+static Mesh M_OBDOME;
+enum{OT_MOON,OT_JUPLO,OT_JUPHI,OT_SAT,OT_N};
+/* where the telescope pretends each one is (bearing from north, height above the horizon) */
+static const q32 OTAZ[OT_N]={QL(2793,1000),QL(3316,1000),QL(3316,1000),QL(4014,1000)},OTALT[OT_N]={QL(524,1000),QL(785,1000),QL(785,1000),QL(436,1000)};
+#define OB_IS 256
+static uint32_t obImg[OB_IS*OB_IS];
+static q32 obMoonX[4];static int obMoonPx[4],obMoonPy[4],obMoonVis[4];
+static q32 obAge,obIllum,obB;
+static char obCap[2][160];
+static q32 obW360(q32 x){x=qmod(x,QI(360));return x<0?x+QI(360):x;}
+static q32 obDG(void){return QD(M_PI,QI(180));}
+static q32 obSin(q32 deg){return qsin(QM(obW360(deg),obDG()));}
+static q32 obCos(q32 deg){return qcos(QM(obW360(deg),obDG()));}
+/* days since J2000.0 (2000-01-01 12:00 UTC) as q32 */
+static q32 obDays(time_t t){const int64_t s=(int64_t)t-946728000;int64_t dd=s/86400,rs=s%86400;if(rs<0){rs+=86400;dd--;}return QI(dd)+QD(QI(rs),QI(86400));}
+/* the Galilean moons: X in Jupiter radii, + is west (to the right with north up) */
+static void obGalilean(q32 d,q32*X){
+  const q32 V=QL(17274,100)+QM(QL(111588,100000000),d),M=QL(357529,1000)+QM(QL(9856003,10000000),d);
+  const q32 Nj=QL(2002,100)+QM(QL(830853,10000000),d)+QM(QL(329,1000),obSin(V)),J=QL(66115,1000)+QM(QL(9025179,10000000),d)-QM(QL(329,1000),obSin(V));
+  const q32 A=QM(QL(1915,1000),obSin(M))+QM(QL(2,100),obSin(2*M)),B=QM(QL(5555,1000),obSin(Nj))+QM(QL(168,1000),obSin(2*Nj)),K=J+A-B;
+  const q32 R=QL(100014,100000)-QM(QL(1671,100000),obCos(M))-QM(QL(14,100000),obCos(2*M)),r=QL(520872,100000)-QM(QL(25208,100000),obCos(Nj))-QM(QL(611,100000),obCos(2*Nj));
+  const q32 De=qsqrt(QM(r,r)+QM(R,R)-2*QM(QM(r,R),obCos(K))),psi=QD(qasin(clampd(QD(QM(R,obSin(K)),De),-QI(1),QI(1))),obDG()),t=d-QD(De,QI(173));
+  const q32 u1=QL(1638069,10000)+QM(QL(2034058646,10000000),t)+psi-B,u2=QL(358414,1000)+QM(QL(1012916335,10000000),t)+psi-B,
+    u3=QL(57176,10000)+QM(QL(50234518,1000000),t)+psi-B,u4=QL(2248092,10000)+QM(QL(214879800,10000000),t)+psi-B;
+  const q32 G=QL(33118,100)+QM(QL(50310482,1000000),t),H=QL(8745,100)+QM(QL(21569231,1000000),t);
+  const q32 r1=QL(59057,10000)-QM(QL(244,10000),obCos(2*(u1-u2))),r2=QL(93966,10000)-QM(QL(882,10000),obCos(2*(u2-u3))),r3=QL(149883,10000)-QM(QL(216,10000),obCos(G)),r4=QL(263627,10000)-QM(QL(1939,10000),obCos(H));
+  X[0]=QM(r1,obSin(u1+QM(QL(473,1000),obSin(2*(u1-u2)))));X[1]=QM(r2,obSin(u2+QM(QL(1065,1000),obSin(2*(u2-u3)))));
+  X[2]=QM(r3,obSin(u3+QM(QL(165,1000),obSin(G))));X[3]=QM(r4,obSin(u4+QM(QL(843,1000),obSin(H))));}
+/* Saturn's ring tilt seen from Earth (radians; + = the north face) */
+static q32 obRingB(q32 d){
+  const q32 DG=obDG();
+  const q32 Me=QL(357529,1000)+QM(QL(98560028,100000000),d),nue=Me+QM(QL(19148,10000),obSin(Me))+QM(QL(2,100),obSin(2*Me)),re=QL(100014,100000)-QM(QL(1671,100000),obCos(Me))-QM(QL(14,100000),obCos(2*Me)),le=nue+QL(102937,1000);
+  const q32 E[3]={QM(re,obCos(le)),QM(re,obSin(le)),0};
+  const q32 e=QL(539,10000),a=QL(9537,1000),Ms=QL(49954,1000)+QM(QL(334597,10000000),d)-QL(92599,1000),R2D=QD(QI(180),M_PI);
+  const q32 nus=Ms+QM(QM(2*e-QM(QM(e,e),e)/4,obSin(Ms)),R2D)+QM(QM(QM(QL(125,100),QM(e,e)),obSin(2*Ms)),R2D);
+  const q32 rs=QD(QM(a,QI(1)-QM(e,e)),QI(1)+QM(e,obCos(nus))),u=nus+QL(92599,1000)-QL(11366,100),Om=QL(11366,100),inc=QL(2485,1000);
+  const q32 S[3]={QM(rs,QM(obCos(Om),obCos(u))-QM(QM(obSin(Om),obSin(u)),obCos(inc))),QM(rs,QM(obSin(Om),obCos(u))+QM(QM(obCos(Om),obSin(u)),obCos(inc))),QM(rs,QM(obSin(u),obSin(inc)))};
+  const q32 T=QD(d,QI(36525)),ip=QL(28075216,1000000)-QM(QL(12998,1000000),T),Op=QL(169508470,1000000)+QM(QL(1394681,1000000),T);
+  const q32 p[3]={QM(obSin(ip),obSin(Op)),-QM(obSin(ip),obCos(Op)),obCos(ip)};
+  q32 v[3];for(int k=0;k<3;k++)v[k]=S[k]-E[k];const q32 n=hyp3(v[0],v[1],v[2]);
+  (void)DG;return qasin(clampd(-QD(QM(p[0],v[0])+QM(p[1],v[1])+QM(p[2],v[2]),n),-QI(1),QI(1)));}
+static void obSky(void){
+  const time_t now=time(NULL);const q32 d=obDays(now);
+  obGalilean(d,obMoonX);obB=obRingB(d);
+  const q32 P=QL(29530588853LL,1000000000);obAge=qmod(d-QL(52597,10000),P);if(obAge<0)obAge+=P;obIllum=(QI(1)-qcos(QM(QD(obAge,P),TAU)))/2;}
+
+/* ---- the building ---- */
+static void obBuild(void){
+  if(obBuilt)return;obBuilt=1;
+  q32 lo=QHUGE,hi=-QHUGE;for(q32 z=OBZ-OB_R-QI(2);z<=OBZ+OB_R;z+=QL(5,10))for(q32 x=OBX-OB_R-QI(2);x<=OBX+OB_R;x+=QL(5,10)){const q32 h=terrainH(x,z);lo=mind(lo,h);hi=maxd(hi,h);}
+  obLo=lo-QL(4,10);obF=hi+QL(2,10);const q32 F=obF;
+  const Col3 PLA=kc(TX_PLASTER,QI(236),QI(232),QI(222)),PLD=kc(TX_PLASTER,QI(204),QI(198),QI(186)),FL=kc(TX_CONC,QI(150),QI(146),QI(140)),
+    STN=kc(TX_CONC,QI(170),QI(164),QI(152)),DK=kc(TX_PLANK,QI(90),QI(60),QI(40)),IRON=kc(TX_FLAT,QI(46),QI(48),QI(54)),BRASS=kc(TX_FLAT,QI(204),QI(160),QI(80));
+  MB mb;mbInit(&mb,QI(32));
+  /* the floor, a solid disc that also fills the plinth down to the ground */
+  mbCyl(&mb,OBX,OBZ,obLo,F,OB_R-OB_WT/2,OB_R-OB_WT/2,32,TX_CONC,FL,1);
+  addCol((Coll){.k=0,.pc=1,.x=OBX,.z=OBZ,.r=OB_R,.top=F});
+  /* the drum: 32 panels, two left out for the door (with a lintel over it) */
+  const int SEG=32;const q32 ri=OB_R-OB_WT,DOORH=F+QL(23,10);
+  for(int i=0;i<SEG;i++){
+    const q32 a0=QM(QD(QI(i),QI(SEG)),TAU),a1=QM(QD(QI(i+1),QI(SEG)),TAU),am=(a0+a1)/2,s0=qsin(a0),c0=qcos(a0),s1=qsin(a1),c1=qcos(a1),sm=qsin(am),cm=qcos(am);
+    const int door=qabs(wrapA(am-OB_DOORA))<QL(2,10);const q32 yb=door?DOORH:obLo,yt=F+OB_WH;
+    const V3 o0b=V(OBX+QM(s0,OB_R),yb,OBZ+QM(c0,OB_R)),o1b=V(OBX+QM(s1,OB_R),yb,OBZ+QM(c1,OB_R)),o1t=V(OBX+QM(s1,OB_R),yt,OBZ+QM(c1,OB_R)),o0t=V(OBX+QM(s0,OB_R),yt,OBZ+QM(c0,OB_R));
+    const V3 i0b=V(OBX+QM(s0,ri),door?DOORH:F,OBZ+QM(c0,ri)),i1b=V(OBX+QM(s1,ri),door?DOORH:F,OBZ+QM(c1,ri)),i1t=V(OBX+QM(s1,ri),yt,OBZ+QM(c1,ri)),i0t=V(OBX+QM(s0,ri),yt,OBZ+QM(c0,ri));
+    mbQuadN(&mb,o0b,o1b,o1t,o0t,TX_PLASTER,i&1?PLA:PLD,V(sm,0,cm),0);
+    mbQuadN(&mb,i0b,i1b,i1t,i0t,TX_PLASTER,PLA,V(-sm,0,-cm),0);
+    mbQuadN(&mb,o0t,o1t,i1t,i0t,TX_CONC,STN,V(0,QI(1),0),0);
+    if(door){mbQuadN(&mb,o0b,o1b,i1b,i0b,TX_PLASTER,PLD,V(0,QI(-1),0),0);continue;}
+    /* jambs where the door gap begins and ends */
+    const int dn0=qabs(wrapA(am-QM(QD(QI(1),QI(SEG)),TAU)-OB_DOORA))<QL(2,10),dn1=qabs(wrapA(am+QM(QD(QI(1),QI(SEG)),TAU)-OB_DOORA))<QL(2,10);
+    if(dn0)mbQuadN(&mb,V(o0b.v[0],F,o0b.v[2]),i0b,i0t,o0t,TX_PLASTER,PLD,V(cm,0,-sm),0);
+    if(dn1)mbQuadN(&mb,V(o1b.v[0],F,o1b.v[2]),i1b,i1t,o1t,TX_PLASTER,PLD,V(-cm,0,sm),0);
+    addCol((Coll){.k=1,.pc=1,.x=OBX+QM(sm,OB_R-OB_WT/2),.z=OBZ+QM(cm,OB_R-OB_WT/2),.hx=QM(OB_R,QD(TAU,QI(SEG)))/2+QL(6,100),.hz=OB_WT/2+QL(4,100),.c=cm,.s=sm,.top=F+OB_WH});}
+  /* steps up to the door, down to the ground outside it */
+  {const q32 g=terrainH(OBX-OB_R-QL(15,10),OBZ),rise=maxd(0,F-g);
+   for(int k=0;k<3;k++){const q32 x1=OBX-OB_R+QL(2,10)-QM(QI(k),QL(45,100)),x0=x1-QL(45,100)-(k==0?QL(2,10):0),top=F-QM(rise,QD(QI(k+1),QI(4)));
+     mbBox(&mb,x0,obLo,OBZ-QL(9,10),x1,top,OBZ+QL(9,10),TX_CONC,STN,NULL);addCol((Coll){.k=1,.pc=1,.x=(x0+x1)/2,.z=OBZ,.hx=(x1-x0)/2,.hz=QL(9,10),.c=QI(1),.s=0,.top=top});}
+   /* the threshold */
+   mbBox(&mb,OBX-OB_R-QL(1,10),F-QL(1,10),OBZ-QL(85,100),OBX-ri+QL(1,10),F,OBZ+QL(85,100),TX_CONC,STN,NULL);}
+  /* the pier, its foot, a bench, a chart table and a lamp shelf */
+  mbCyl(&mb,OBX,OBZ,F,F+QL(118,100),QL(34,100),QL(26,100),12,TX_CONC,STN,1);mbCyl(&mb,OBX,OBZ,F,F+QL(12,100),QL(5,10),QL(5,10),12,TX_CONC,STN,0);
+  addCol((Coll){.k=0,.pc=1,.x=OBX,.z=OBZ,.r=QL(36,100),.top=F+QL(16,10)});
+  mbBox(&mb,OBX+QL(22,10),F,OBZ-QL(13,10),OBX+QL(34,10),F+QL(78,100),OBZ+QL(3,10),TX_PLANK,DK,NULL);addCol((Coll){.k=1,.pc=1,.x=OBX+QL(28,10),.z=OBZ-QL(5,10),.hx=QL(6,10),.hz=QL(8,10),.c=QI(1),.s=0,.top=F+QL(78,100)});
+  mbBox(&mb,OBX+QL(22,10),F+QL(78,100),OBZ-QL(13,10),OBX+QL(34,10),F+QL(8,10),OBZ+QL(3,10),TX_FLAT,kc(TX_FLAT,QI(40),QI(52),QI(86)),NULL);   /* a star atlas open on the table */
+  mbBox(&mb,OBX-QL(5,10),F,OBZ+QL(26,10),OBX+QL(9,10),F+QL(45,100),OBZ+QL(32,10),TX_PLANK,DK,NULL);addCol((Coll){.k=1,.pc=1,.x=OBX+QL(2,10),.z=OBZ+QL(29,10),.hx=QL(7,10),.hz=QL(3,10),.c=QI(1),.s=0,.top=F+QL(45,100)});
+  /* the dome's track: an iron ring on top of the drum */
+  mbCyl(&mb,OBX,OBZ,F+OB_WH,F+OB_WH+QL(12,100),OB_R+QL(5,100),OB_R+QL(5,100),32,TX_FLAT,IRON,0);
+  /* a brass plate by the door */
+  mbBox(&mb,OBX-OB_R-QL(3,100),F+QL(14,10),OBZ+QL(11,10),OBX-OB_R+QL(1,100),F+QL(17,10),OBZ+QL(15,10),TX_FLAT,BRASS,NULL);
+  muAdd(&mb);
+  /* the dome: a hemisphere with a slit from the horizon to just past the top (drawn turning, so it is a mesh) */
+  {MB b;mbInit(&b,QI(32));const int NL=8,NA=32;const q32 sw=QL(55,100);
+   for(int la=0;la<NL;la++)for(int lo2=0;lo2<NA;lo2++){
+     const q32 e0=QM(QD(QI(la),QI(NL)),M_PI/2),e1=QM(QD(QI(la+1),QI(NL)),M_PI/2),f0=QM(QD(QI(lo2),QI(NA)),TAU),f1=QM(QD(QI(lo2+1),QI(NA)),TAU),em=(e0+e1)/2,fm=(f0+f1)/2;
+     const q32 cx=QM(QM(qcos(em),qsin(fm)),OB_DR),cz=QM(QM(qcos(em),qcos(fm)),OB_DR);if(qabs(cx)<sw&&cz>-QL(5,10))continue;
+     #define DP(e,f) V(QM(QM(qcos(e),qsin(f)),OB_DR),QM(qsin(e),OB_DR),QM(QM(qcos(e),qcos(f)),OB_DR))
+     const V3 nn=V(QM(qcos(em),qsin(fm)),qsin(em),QM(qcos(em),qcos(fm)));if(la==NL-1)mbTri(&b,DP(e0,f0),DP(e0,f1),DP(e1,f1),TX_FLAT,W1,7,1,&nn,NULL);else mbQuad(&b,DP(e0,f0),DP(e0,f1),DP(e1,f1),DP(e1,f0),TX_FLAT,W1,&nn,1);   /* the top row meets at the pole: one triangle, not a quad with a zero-area half */
+     #undef DP
+   }
+   /* the shutter rails along the slit */
+   for(int sd=-1;sd<=1;sd+=2)for(int la=0;la<NL;la++){const q32 e0=QM(QD(QI(la),QI(NL)),M_PI/2+QL(2,10)),e1=QM(QD(QI(la+1),QI(NL)),M_PI/2+QL(2,10));
+     const q32 x=sd*sw,r0=OB_DR+QL(4,100);const q32 z0=qsqrt(maxd(0,QM(QM(qcos(e0),r0),QM(qcos(e0),r0))-QM(x,x))),z1=qsqrt(maxd(0,QM(QM(qcos(e1),r0),QM(qcos(e1),r0))-QM(x,x)));
+     const q32 za=e0>M_PI/2?-z0:z0,zb=e1>M_PI/2?-z1:z1;const V3 nn=V(QI(sd),0,0);
+     mbQuad(&b,V(x,QM(qsin(e0),r0),za),V(x,QM(qsin(e1),r0),zb),V(x+sd*QL(12,100),QM(qsin(e1),r0),zb),V(x+sd*QL(12,100),QM(qsin(e0),r0),za),TX_FLAT,W1,&nn,1);}
+   M_OBDOME=mbMesh(&b);}
+  /* animals grazing on the spot step out of the way */
+  for(int i=0;i<nCrit;i++){Critter*c=&crit[i];q32 dx=c->x-OBX,dz=c->z-OBZ,d=hyp2(dx,dz);if(d<OB_R+QI(2)){if(d<QL(1,10)){dx=QI(1);dz=0;d=QI(1);}c->x=c->tx=OBX+QM(QD(dx,d),OB_R+QI(4));c->z=c->tz=OBZ+QM(QD(dz,d),OB_R+QI(4));c->y=terrainH(c->x,c->z);}
+    dx=c->hx-OBX;dz=c->hz-OBZ;d=hyp2(dx,dz);if(d<OB_R+QI(3)){if(d<QL(1,10)){dx=QI(1);dz=0;d=QI(1);}c->hx=OBX+QM(QD(dx,d),OB_R+QI(6));c->hz=OBZ+QM(QD(dz,d),OB_R+QI(6));}}
+  rtStaticsBuilt=-1;
+  obSky();
+}
+static int obInside(q32 x,q32 z){return hyp2(x-OBX,z-OBZ)<OB_R-OB_WT;}
+/* the tube's direction from where it is pointing now */
+static void obTube(q32*u){u[0]=QM(qcos(obAlt),qsin(obAz));u[1]=qsin(obAlt);u[2]=QM(qcos(obAlt),qcos(obAz));}
+static void obUpdate(q32 dt){
+  if(!obBuilt)return;
+  obIn=obInside(PL.x,PL.z)&&PL.y>obF-QL(3,10);
+  if(obIn&&!obSeen){obSeen=1;score+=QI(15);toast("THE STEPPE OBSERVATORY \xc2\xb7 THE SKY AS IT IS RIGHT NOW",0xffb8d4ff,QI(3));}
+  if(obView&&!pSit)obView=0;
+  if(obCd>0)obCd-=dt;
+  /* the dome and the tube slew to the object (about 30 degrees a second) */
+  const q32 da=wrapA(OTAZ[obT]-obAz),st=QM(dt,QL(52,100));obAz=wrapA(obAz+clampd(da,-st,st));obAlt+=clampd(OTALT[obT]-obAlt,-st,st);
+  const q32 sl=qabs(da)>QL(2,100);if(sl&&obSlewS<=0&&hyp2(PL.x-OBX,PL.z-OBZ)<QI(20)){sndNoise(0,QL(14,10),FT_LP,QI(160),QI(1),QL(5,100),0,0);obSlewS=QL(15,10);}
+  if(obSlewS>0)obSlewS-=dt;
+  if(obView){obImgT-=dt;}
+}
+static void obDraw(void){
+  if(!obBuilt)return;const q32 dc=hyp2(OBX-CX,OBZ-CZ);if(dc>QI(80))return;
+  static const q32 DOME[3]={QL(84,100),QL(86,100),QL(9,10)},WH[3]={QL(94,100),QL(93,100),QL(9,10)},BLK[3]={QL(1,10),QL(1,10),QL(11,100)},BR[3]={QL(85,100),QL(66,100),QL(3,10)},IRN[3]={QL(2,10),QL(2,10),QL(22,100)};
+  const q32 F=obF;
+  drawMeshO(&M_OBDOME,mC(2,mT(OBX,F+OB_WH+QL(12,100),OBZ),mRY(obAz)),DO(.tint=DOME,.two=1));
+  if(dc>QI(40))return;
+  /* the mount head on the pier, the tube, its dew shield, finder, focuser and eyepiece, the counterweight */
+  const q32 px=OBX,py=F+QL(138,100),pz=OBZ;q32 u[3];obTube(u);
+  kBoxD(px-QL(16,100),F+QL(118,100),pz-QL(16,100),px+QL(16,100),py-QL(6,100),pz+QL(16,100),IRN);
+  const q32 bx=px-QM(u[0],QL(95,100)),by=py-QM(u[1],QL(95,100)),bz=pz-QM(u[2],QL(95,100)),fx=px+QM(u[0],QL(18,10)),fy=py+QM(u[1],QL(18,10)),fz=pz+QM(u[2],QL(18,10));
+  kCylP(bx,by,bz,fx,fy,fz,QL(16,100),0,WH,0);
+  kCylP(fx,fy,fz,fx+QM(u[0],QL(45,100)),fy+QM(u[1],QL(45,100)),fz+QM(u[2],QL(45,100)),QL(185,1000),0,BLK,0);
+  {const q32 sx=qsin(obAz+M_PI/2)/5,sz=qcos(obAz+M_PI/2)/5;kCylP(px+sx,py+QL(18,100),pz+sz,px+sx+QM(u[0],QL(5,10)),py+QL(18,100)+QM(u[1],QL(5,10)),pz+sz+QM(u[2],QL(5,10)),QL(35,1000),0,BLK,0);}
+  kCylP(bx,by,bz,bx-QM(u[0],QL(18,100)),by-QM(u[1],QL(18,100)),bz-QM(u[2],QL(18,100)),QL(6,100),0,BR,0);
+  {const q32 ex=bx-QM(u[0],QL(18,100)),ey=by-QM(u[1],QL(18,100)),ez=bz-QM(u[2],QL(18,100));kCylP(ex,ey,ez,ex,ey-QL(12,100),ez,QL(25,1000),0,BLK,0);}
+  {const q32 cx=-qsin(obAz),cz=-qcos(obAz);kCylP(px,py,pz,px+QM(cx,QL(5,10)),py-QL(25,100),pz+QM(cz,QL(5,10)),QL(2,100),0,IRN,0);
+   kCylP(px+QM(cx,QL(42,100)),py-QL(21,100),pz+QM(cz,QL(42,100)),px+QM(cx,QL(55,100)),py-QL(27,100),pz+QM(cz,QL(55,100)),QL(1,10),0,IRN,0);}
+  /* a red lamp on the shelf, as observers use to keep their night eyes */
+  static const q32 RED[3]={QI(1),QL(18,100),QL(12,100)};glowBox(OBX+QL(2,10),F+QL(55,100),OBZ+QL(29,10),QL(14,100),QL(14,100),QL(14,100),I3,RED);
+}
+static int obTarget(q32 best){
+  obTgt=-1;if(!obBuilt||pSit||!obIn)return 0;(void)best;
+  const q32 dx=OBX-PL.x,dz=OBZ-PL.z,d=hyp2(dx,dz);if(d>QL(2,1)+QL(2,10))return 0;
+  const q32 fx=qsin(PL.yaw),fz=qcos(PL.yaw),al=d>QL(1,100)?QD(QM(dx,fx)+QM(dz,fz),d):QI(1);if(al<QL(2,10))return 0;
+  obTgt=0;snprintf(pPrompt,sizeof pPrompt,"*F* look through the telescope");return 1;}
+static void obUse(void){
+  obView=1;pSit=1;PL.crouch=0;PL.vx=PL.vz=0;obImgT=-1;obSky();
+  sndNoise(QL(5,100),QL(5,100),FT_BP,QI(1800),QI(2),QL(5,100),0,0);}
+static void obNext(void){
+  if(obCd>0)return;obCd=QL(25,100);obT=(obT+1)%OT_N;obImgT=-1;obSky();
+  sndNoise(0,QL(4,100),FT_BP,QI(2400),QI(3),QL(6,100),0,0);sndNoise(QL(6,100),QL(4,100),FT_BP,QI(1600),QI(3),QL(5,100),0,0);}
+
+/* ---- what you see in the eyepiece: drawn into a 256x256 picture, north up ---- */
+static uint32_t obRGB(q32 r,q32 g,q32 b){const int R=clampi(QT(r),0,255),G=clampi(QT(g),0,255),B=clampi(QT(b),0,255);return 0xff000000u|(uint32_t)R<<16|(uint32_t)G<<8|(uint32_t)B;}
+static q32 obEllK(q32 x,q32 y,q32 cx,q32 cy,q32 rx,q32 ry,q32 k){const q32 a=QD(x-cx,rx),b=QD(y-cy,ry);return clampd(QM(QI(1)-QM(a,a)-QM(b,b),k),0,QI(1));}
+static q32 obEll(q32 x,q32 y,q32 cx,q32 cy,q32 rx,q32 ry){return obEllK(x,y,cx,cy,rx,ry,QI(4));}
+static void obRender(void){
+  const q32 H=QI(OB_IS)/2;const time_t now=time(NULL);
+  static const q32 MARE[][4]={{-QL(30,100),QL(45,100),QL(22,100),QL(18,100)},{QL(16,100),QL(38,100),QL(13,100),QL(12,100)},{QL(30,100),QL(12,100),QL(17,100),QL(14,100)},
+    {QL(63,100),QL(30,100),QL(9,100),QL(8,100)},{QL(55,100),-QL(12,100),QL(11,100),QL(14,100)},{QL(35,100),-QL(30,100),QL(8,100),QL(8,100)},{-QL(22,100),-QL(38,100),QL(14,100),QL(10,100)},
+    {-QL(56,100),QL(12,100),QL(22,100),QL(38,100)},{-QL(45,100),-QL(42,100),QL(8,100),QL(8,100)},{QL(2,100),QL(70,100),QL(38,100),QL(5,100)}};
+  const q32 phi=QM(QD(obAge,QL(29530588853LL,1000000000)),TAU),sp=qsin(phi),cp=qcos(phi);
+  const q32 Rj=obT==OT_JUPLO?QL(36,1000):QL(38,100),Rs=QL(32,100);
+  const q32 grs=-QM(QD(QI((int64_t)(now%35733)),QI(35733)),TAU);   /* System II turns in 9 h 55 m 33 s */
+  q32 sb=qsin(obB);if(qabs(sb)<QL(4,1000))sb=sb<0?-QL(4,1000):QL(4,1000);const q32 cb=qcos(obB);
+  for(int py=0;py<OB_IS;py++){const q32 v=QD(QI(OB_IS-1-2*py),QI(OB_IS));
+    for(int px=0;px<OB_IS;px++){const q32 u=QD(QI(2*px+1-OB_IS),QI(OB_IS));const q32 rr=QM(u,u)+QM(v,v);uint32_t c=0xff000000u;
+      if(rr<QI(1)){q32 R=QI(6),G=QI(8),B=QI(16);
+        if(obT==OT_MOON){const q32 mr=QL(8,10),x=QD(u,mr),y=QD(v,mr),d2=QM(x,x)+QM(y,y);
+          if(d2<QI(1)){const q32 z=qsqrt(QI(1)-d2),mu0=QM(x,sp)-QM(z,cp);q32 m=0;const q32 wx=x+QM(QL(4,100),qsin(QM(y,QI(13)))+qsin(QM(x+y,QI(29)))/2),wy=y+QM(QL(4,100),qsin(QM(x,QI(11)))+qsin(QM(x-y,QI(23)))/2);
+            for(int k=0;k<10;k++)m=maxd(m,obEllK(wx,wy,MARE[k][0],MARE[k][1],MARE[k][2]+QL(3,100),MARE[k][3]+QL(3,100),QL(15,10)));
+            q32 al=QL(8,10)-QM(m,QL(26,100))+QM(hash2(px,py,77)-QL(5,10),QL(7,100))+QM(hash2(px/3,py/3,78)-QL(5,10),QL(6,100));
+            {static const q32 CR[5][3]={{-QL(12,100),-QL(72,100),QL(5,100)},{-QL(26,100),QL(16,100),QL(4,100)},{-QL(42,100),QL(14,100),QL(25,1000)},{-QL(60,100),QL(36,100),QL(25,1000)},{QL(70,100),-QL(30,100),QL(2,100)}};   /* Tycho, Copernicus, Kepler, Aristarchus, Langrenus */
+             for(int k=0;k<5;k++){const q32 tx=x-CR[k][0],ty=y-CR[k][1],td=hyp2(tx,ty);if(td<CR[k][2])al+=QL(28,100);else if(td<CR[k][2]*4)al+=QM(QL(7,100),QI(1)-QD(td,CR[k][2]*4));}}
+            q32 b=mu0>0?QD(2*mu0,mu0+z):0;b=mind(b,QI(1));b=maxd(b,QL(35,1000));b=QM(b,al);
+            R=QM(QI(250),b);G=QM(QI(246),b);B=QM(QI(236),b);}}
+        else if(obT==OT_JUPLO||obT==OT_JUPHI){const q32 x=QD(u,Rj),y=QD(QD(v,Rj),QL(935,1000)),d2=QM(x,x)+QM(y,y);
+          if(d2<QI(1)){const q32 z=qsqrt(QI(1)-d2),lat=y,lon=qatan2(x,z),al=qabs(lat);q32 r0,g0,b0;
+            if(al<QL(8,100)){r0=QI(234);g0=QI(224);b0=QI(196);}else if(al<QL(30,100)){r0=lat>0?QI(168):QI(182);g0=lat>0?QI(116):QI(132);b0=lat>0?QI(80):QI(96);}
+            else if(al<QL(40,100)){r0=QI(226);g0=QI(212);b0=QI(180);}else if(al<QL(5,10)){r0=QI(188);g0=QI(150);b0=QI(112);}else if(al<QL(7,10)){r0=QI(212);g0=QI(198);b0=QI(170);}else{r0=QI(164);g0=QI(154);b0=QI(144);}
+            const q32 tw=QI(1)+QM(QL(5,100),qsin(QM(lon,QI(9))+QM(lat,QI(47))));r0=QM(r0,tw);g0=QM(g0,tw);b0=QM(b0,tw);
+            const q32 dl=wrapA(lon-grs);if(obT==OT_JUPHI&&obEll(dl,lat,0,-QL(36,100),QL(2,10),QL(7,100))>QL(3,10)){r0=QI(200);g0=QI(112);b0=QI(84);}
+            const q32 ld=QL(42,100)+QM(QL(58,100),z);R=QM(r0,ld);G=QM(g0,ld);B=QM(b0,ld);}
+          if(obT==OT_JUPLO)for(int k=0;k<4;k++){const q32 mx=QM(obMoonX[k],Rj);if(qabs(obMoonX[k])<QL(105,100))continue;if(qabs(u-mx)<QL(9,1000)&&qabs(v)<QL(9,1000)){R=QI(236);G=QI(230);B=QI(214);}}}
+        else{/* Saturn: a ring point under this pixel lies at depth zp in the ring plane */
+          const q32 x=QD(u,Rs),y=QD(QD(v,Rs),QL(902,1000)),d2=QM(x,x)+QM(y,y);const q32 zp=-QD(QD(v,Rs),sb),zr=QM(zp,cb),rho=qsqrt(QM(x,x)+QM(zp,zp));
+          q32 op=0;   /* the ring here, and how much of what is behind it shows through */
+          static const q32 RC[3]={QI(228),QI(208),QI(170)};
+          if(rho>QL(124,100)&&rho<QL(227,100)){if(rho<QL(153,100))op=QL(28,100);else if(rho<QL(195,100))op=QL(95,100);else if(rho<QL(203,100))op=QL(8,100);else if(qabs(rho-QL(2214,1000))<QL(8,1000))op=QL(15,100);else op=QL(8,10);
+            if(rho>=QL(195,100)&&rho<QL(203,100)){}else if(rho>=QL(153,100)&&rho<QL(195,100))op=QM(op,QL(92,100)+QM(QL(8,100),qsin(QM(rho,QI(90)))));}
+          const int onDisc=d2<QI(1);const q32 zs=onDisc?qsqrt(QI(1)-d2):0;
+          if(onDisc){const q32 lat=y,al=qabs(lat);q32 r0=QI(222),g0=QI(198),b0=QI(144);if(al>QL(24,100)&&al<QL(34,100)){r0=QI(198);g0=QI(170);b0=QI(120);}if(al>QL(8,10)){r0=QI(178);g0=QI(172);b0=QI(146);}
+            /* the rings' shadow on the globe, a thin dark band beside them */
+            if(qabs(lat+QM(QL(14,100),obB>0?QI(1):-QI(1)))<QL(3,100))r0=r0/2,g0=g0/2,b0=b0/2;
+            const q32 ld=QL(45,100)+QM(QL(55,100),zs);R=QM(r0,ld);G=QM(g0,ld);B=QM(b0,ld);}
+          if(op>0&&(!onDisc||zr>zs)){R=QM(RC[0],op)+QM(R,QI(1)-op);G=QM(RC[1],op)+QM(G,QI(1)-op);B=QM(RC[2],op)+QM(B,QI(1)-op);}
+        }
+        /* the field stop: a soft dark rim */
+        if(rr>QL(9,10)){const q32 f=QD(QI(1)-rr,QL(1,10));R=QM(R,f);G=QM(G,f);B=QM(B,f);}
+        c=obRGB(R,G,B);}
+      obImg[py*OB_IS+px]=c;}}
+  /* where the moons fall on the picture, for their labels */
+  for(int k=0;k<4;k++){const q32 mx=QM(obMoonX[k],Rj);obMoonVis[k]=obT==OT_JUPLO&&qabs(obMoonX[k])>=QL(105,100)&&qabs(mx)<QL(97,100);obMoonPx[k]=QT(QM(mx+QI(1),H));obMoonPy[k]=OB_IS/2;}
+  /* the captions */
+  static const char*PH[8]={"new","waxing crescent","first quarter","waxing gibbous","full","waning gibbous","last quarter","waning crescent"};
+  char ds[40];{struct tm tm;gmtime_r(&now,&tm);strftime(ds,sizeof ds,"%Y-%m-%d %H:%M UTC",&tm);}
+  if(obT==OT_MOON){const int ph=QT(qfloor(QM(QD(obAge,QL(29530588853LL,1000000000)),QI(8))+QL(5,10)))%8;
+    snprintf(obCap[0],sizeof obCap[0],"THE MOON \xc2\xb7 %s, %d%% lit, %d.%d days old",PH[ph],(int)QT(jsround(obIllum*100)),(int)QT(obAge),(int)QT((obAge-qfloor(obAge))*10));}
+  else if(obT==OT_JUPLO){static const char*MN[4]={"Io","Europa","Ganymede","Callisto"};char hid[64]="";int nh=0;
+    for(int k=0;k<4;k++)if(!obMoonVis[k]){if(nh)strncat(hid," and ",sizeof hid-strlen(hid)-1);strncat(hid,MN[k],sizeof hid-strlen(hid)-1);nh++;}
+    if(!nh)snprintf(obCap[0],sizeof obCap[0],"JUPITER \xc2\xb7 32 mm eyepiece, 60x \xc2\xb7 all four Galilean moons");
+    else snprintf(obCap[0],sizeof obCap[0],"JUPITER \xc2\xb7 32 mm eyepiece, 60x \xc2\xb7 %s %s in front of or behind the disc",hid,nh>1?"are":"is");}
+  else if(obT==OT_JUPHI)snprintf(obCap[0],sizeof obCap[0],"JUPITER \xc2\xb7 6 mm eyepiece, 320x \xc2\xb7 its belts, and the Great Red Spot every 9 h 56 m");
+  else{const q32 bd=QD(QM(obB,QI(1800)),M_PI);const int t10=(int)QT(jsround(qabs(bd)));
+    snprintf(obCap[0],sizeof obCap[0],"SATURN \xc2\xb7 the rings are tilted %d.%d degrees toward us, %s face",t10/10,t10%10,obB>=0?"north":"south");}
+  snprintf(obCap[1],sizeof obCap[1],"The sky right now, %s, north up",ds);
+}
+static void obHUD(void){
+  const q32 s=UI,w=QI(CW);
+  if(obImgT<=0){obRender();obImgT=QL(6,10);}
+  const int cx=CW/2,cy=(int)(CH*43/100),R=CH*36/100;
+  for(int y=0;y<CH;y++){uint32_t*row=fb+(size_t)y*CW;const int dy=y-cy;
+    for(int x=0;x<CW;x++){const int dx=x-cx;if(dx*dx+dy*dy>=R*R){row[x]=0xff040404u;continue;}
+      const int ix=(dx+R)*OB_IS/(2*R),iy=(dy+R)*OB_IS/(2*R);row[x]=obImg[clampi(iy,0,OB_IS-1)*OB_IS+clampi(ix,0,OB_IS-1)];}}
+  static const char*MN[4]={"Io","Europa","Ganymede","Callisto"};
+  for(int k=0;k<4;k++)if(obMoonVis[k]){const q32 X=QI(cx-R)+QD(QI(obMoonPx[k]*2*R),QI(OB_IS)),Y=QI(cy)+(k&1?-16:22)*s;txt(MN[k],X,Y,HEX(0xb8c8e8),11*s,AL_CENTER);}
+  txt(obCap[0],w/2,QI(cy+R)+26*s,HEX(0xe8e4d2),14*s,AL_CENTER);
+  txt(obCap[1],w/2,QI(cy+R)+44*s,HEX(0x9fb0c8),11*s,AL_CENTER);
+  static const char*NX[OT_N]={"Jupiter","a stronger eyepiece","Saturn","the Moon"};
+  char b[96];snprintf(b,sizeof b,"*F* %s \xc2\xb7 *W* step back",NX[obT]);richText(b,w/2,QI(cy+R)+70*s,14*s,18*s,w,HEX(0xc8c4b2),HEX(0xffd400),1);
+}
+static void obCompass(q32 c0,q32 y0,q32 cw,q32 span){
+  if(!obBuilt||obIn||bRace||mcIn)return;const q32 s=UI;char b[64];
+  const q32 d=hyp2(OBX-PL.x,OBZ-PL.z);if(d>QI(90))return;
+  const q32 an=wrapA(qatan2(OBX-PL.x,OBZ-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,6*s,M_PI,HEX(0xb8d4ff));
+  snprintf(b,sizeof b,"OBSERVATORY %dm",(int)QT(jsround(d)));txt(b,x,y0-28*s,HEX(0xb8d4ff),11*s,AL_CENTER);}
 static void drawPeaceHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
   hudPtr=0;
   if(afHUD(c0,y0,cw,span))return;
   beachHUD(c0,y0,cw,span);mcHUD(c0,y0,cw,span);
-  muHUD(c0,y0,cw,span);
+  muHUD(c0,y0,cw,span);obCompass(c0,y0,cw,span);
   /* nearest dacha you haven't visited (or the nearest one once you've seen them all) */
   if(!bRace&&!mcIn){int bi=-1;q32 bd=QHUGE;for(int pass=0;pass<2&&bi<0;pass++)for(int i=0;i<nPlots;i++){if(!pass&&plots[i].visited)continue;const q32 d=hyp2(plots[i].x-PL.x,plots[i].z-PL.z);if(d<bd&&d>QI(9)){bd=d;bi=i;}}
     if(bi>=0){const Plot*p=&plots[bi];const q32 an=wrapA(qatan2(p->x-PL.x,p->z-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
@@ -9891,7 +10369,7 @@ static void drawHUD(void){
   if(OBJ.on){const q32 an=wrapA(qatan2(OBJ.x-PL.x,OBJ.z-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
     snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",OBJ.n,(int)QT(jsround(hyp2(OBJ.x-PL.x,OBJ.z-PL.z))));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}
   if(inCh){chHUD(c0,y0,cw,span);goto toasts;}
-  if(peace){drawPeaceHUD(c0,y0,cw,span);goto toasts;}
+  if(peace){if(obView){obHUD();goto toasts;}drawPeaceHUD(c0,y0,cw,span);goto toasts;}
   /* stats */
   snprintf(b,sizeof b,"SCORE %d",(int)QT(qfloor(score)));txt(b,16*s,30*s,HEX(0xffd400),20*s,AL_LEFT);
   {char t[16];fmtTime(t,sizeof t,gameT);snprintf(b,sizeof b,"WAVE %d   %s",wave,t);txt(b,16*s,52*s,HEX(0xe8e4d2),14*s,AL_LEFT);}
@@ -10004,7 +10482,7 @@ static q32 menuLayout(q32 m,int draw){
     y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "5* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*P* peace mode: the drones leave, the dachas bloom \xc2\xb7 *F* use \xc2\xb7 *R* eat",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
-    y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
+    y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *F12* screenshot \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
   y+=10*m;
   {const q32 fs=13*m,lh=QM(fs,QL(16,10));
     y+=richText("Listen for the buzz. When a drone parks overhead and a red ring hits the dirt, *change direction* \xe2\x80\x94 it leads your run.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);
@@ -10055,6 +10533,8 @@ static xcb_keysym_t keysymOf(xcb_keycode_t kc){if(!keysyms||kc<kmMin||kc-kmMin>=
 #define XK_Control_L 0xffe3
 #define XK_Control_R 0xffe4
 #define XK_F11 0xffc8
+#define XK_F12 0xffc9
+static int shotReq;   /* 1: F12 pressed, 2: Shift+F12 (no HUD); shotSave below */
 
 /* ---- frame buffer ---- */
 static void shmFree(void){if(shmOK){xcb_shm_detach(xc,shmSeg);shmdt(shmPtr);shmOK=0;shmPtr=NULL;}}
@@ -10146,6 +10626,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case 'g':if(!rep&&gstate==GS_PLAY&&PL.alive)ruleToggle();break;
     case XK_Escape:if(gstate==GS_PLAY)pauseGame();break;
     case XK_F11:if(!rep)toggleFullscreen();break;
+    case XK_F12:if(!rep)shotReq=(K[KC_LSHIFT]||K[KC_RSHIFT])?2:1;break;   /* screenshot: F12 as you see it, Shift+F12 without the HUD */
   }
 }
 static void mouseMotion(int x,int y,uint16_t seq){
@@ -10236,6 +10717,41 @@ static int initX(void){
 /* =====================================================================
  *  LOOP
  * ===================================================================== */
+/* ---- screenshots (F12): an uncompressed PNG of the window, written with no library ----
+ * stored deflate blocks, so the file is about 3 bytes a pixel; ~/Pictures if it exists, else the current directory */
+static uint32_t shotCrcT[256];
+static uint32_t shotCrc(uint32_t c,const uint8_t*b,size_t n){
+  if(!shotCrcT[1])for(uint32_t i=0;i<256;i++){uint32_t v=i;for(int k=0;k<8;k++)v=v&1?0xedb88320u^(v>>1):v>>1;shotCrcT[i]=v;}
+  c=~c;for(size_t i=0;i<n;i++)c=shotCrcT[(c^b[i])&255]^(c>>8);return ~c;}
+static void shotBE(uint8_t*o,uint32_t v){o[0]=(uint8_t)(v>>24);o[1]=(uint8_t)(v>>16);o[2]=(uint8_t)(v>>8);o[3]=(uint8_t)v;}
+static int shotChunk(FILE*f,const char*type,const uint8_t*d,uint32_t n){
+  uint8_t h[8];shotBE(h,n);memcpy(h+4,type,4);uint32_t c=shotCrc(0,h+4,4);if(n)c=shotCrc(c,d,n);uint8_t t[4];shotBE(t,c);
+  return fwrite(h,1,8,f)==8&&(!n||fwrite(d,1,n,f)==n)&&fwrite(t,1,4,f)==4;}
+static int shotPNG(const char*path,const uint32_t*px,int w,int h){
+  const size_t row=(size_t)w*3+1,raw=row*(size_t)h,nb=(raw+65534)/65535,zn=2+raw+nb*5+4;
+  uint8_t*z=malloc(zn);if(!z)return 0;
+  size_t o=0;z[o++]=0x78;z[o++]=0x01;uint32_t s1=1,s2=0;size_t left=raw,blk=0;int y=0,x=-1;   /* x=-1: the row's filter byte (0, none) */
+  while(left){const size_t n=left<65535?left:65535;left-=n;
+    z[o++]=left?0:1;z[o++]=(uint8_t)n;z[o++]=(uint8_t)(n>>8);z[o++]=(uint8_t)~n;z[o++]=(uint8_t)(~n>>8);
+    for(size_t i=0;i<n;i++){uint8_t b;
+      if(x<0){b=0;x=0;blk=0;}
+      else{const uint32_t p=px[(size_t)y*w+x];b=(uint8_t)(blk==0?p>>16:blk==1?p>>8:p);if(++blk==3){blk=0;if(++x==w){x=-1;y++;}}}
+      z[o++]=b;s1=(s1+b)%65521;s2=(s2+s1)%65521;}}
+  shotBE(z+o,(s2<<16)|s1);o+=4;
+  FILE*f=fopen(path,"wb");if(!f){free(z);return 0;}
+  static const uint8_t sig[8]={137,80,78,71,13,10,26,10};uint8_t ih[13];shotBE(ih,(uint32_t)w);shotBE(ih+4,(uint32_t)h);ih[8]=8;ih[9]=2;ih[10]=ih[11]=ih[12]=0;
+  int ok=fwrite(sig,1,8,f)==8&&shotChunk(f,"IHDR",ih,13)&&shotChunk(f,"IDAT",z,(uint32_t)o)&&shotChunk(f,"IEND",NULL,0);
+  ok=fclose(f)==0&&ok;free(z);return ok;}
+static void shotSave(void){
+  const int clean=shotReq==2;shotReq=0;
+  const char*home=getenv("HOME");char dir[400];snprintf(dir,sizeof dir,"%s/Pictures",home?home:".");if(!home||access(dir,W_OK))snprintf(dir,sizeof dir,".");
+  const time_t now=time(NULL);struct tm tm;localtime_r(&now,&tm);char stamp[32];strftime(stamp,sizeof stamp,"%Y-%m-%d-%H%M%S",&tm);
+  char path[512];snprintf(path,sizeof path,"%s/badaboom-%s.png",dir,stamp);
+  for(int i=2;i<100&&!access(path,F_OK);i++)snprintf(path,sizeof path,"%s/badaboom-%s-%d.png",dir,stamp,i);
+  char b[600];
+  if(shotPNG(path,fb,CW,CH)){const size_t hl=home?strlen(home):0;const int tilde=hl&&!strncmp(path,home,hl);snprintf(b,sizeof b,"%s SAVED: %s%s",clean?"SCREENSHOT (NO HUD)":"SCREENSHOT",tilde?"~":"",path+(tilde?hl:0));toast(b,0xffe8e4d2,QI(3));}
+  else{snprintf(b,sizeof b,"COULDN'T SAVE THE SCREENSHOT: %s",strerror(errno));toast(b,0xffff6a5a,QI(3));}}
+
 static void bestPath(char*o,size_t n,int alt){
   const char*home=getenv("HOME");if(!home)home=".";const char*xdg=getenv("XDG_DATA_HOME");
   if(alt)snprintf(o,n,"%s/.badaboom_best",home);
@@ -10286,8 +10802,10 @@ int main(int argc,char**argv){
     render3D();
     waitShm();
     for(int y=0;y<CH;y++){const uint32_t*src=pix+(size_t)upY[y]*W;uint32_t*dst=fb+(size_t)y*CW;for(int x=0;x<CW;x++)dst[x]=src[upX[x]];}
+    if(shotReq==2)shotSave();
     drawHUD();
     if(ovVisible)drawOverlay();
+    if(shotReq)shotSave();
     present();
     if(fpsCap>0){next+=QD(QI(1),fpsCap);const q32 now=nowS();if(next<now-QL(1,10))next=now;
       if(next>now){struct timespec ts;q32 d=next-now;ts.tv_sec=QT(d);ts.tv_nsec=QT((QM((d-QI(ts.tv_sec)),QHUGE)));nanosleep(&ts,NULL);}}
