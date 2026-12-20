@@ -222,6 +222,9 @@ static inline q32 maxd(q32 a,q32 b){return a>b?a:b;}
 static inline q32 mind(q32 a,q32 b){return a<b?a:b;}
 static inline q32 hyp2(q32 a,q32 b){return qsqrt(QM(a,a)+QM(b,b));}
 static inline q32 hyp3(q32 a,q32 b,q32 c){return qsqrt(QM(a,a)+QM(b,b)+QM(c,c));}
+/* bring a vector's largest component to 1 before hyp3: the cross product of a big triangle's edges is thousands of square metres, its square wraps
+   past 2^31, and the "unit" normal came out 65536 long (a white firefly in RAYTRACE, wrong light in LUSH) */
+static inline void nrmScale(q32*x,q32*y,q32*z){const q32 m=qmax(qabs(*x),qmax(qabs(*y),qabs(*z)));if(m>0){*x=QD(*x,m);*y=QD(*y,m);*z=QD(*z,m);}}
 static inline q32 jsround(q32 x){return qfloor(x+QL(5,10));}
 static q32 wrapA(q32 a){a=qmod(a+M_PI,TAU);if(a<0)a+=TAU;return a-M_PI;}
 
@@ -709,7 +712,7 @@ static void tri3(int mask){
     }
     if(lCl==LC_FRUIT&&MODE==M_LUSH){ /* a glossy glint: the sun mirrored off the face */
       const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
-      if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
+      if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}nrmScale(&nx,&ny,&nzz);q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
       const q32 cx=(x0+x1+x2)/3,cy=(y0+y1+y2)/3,cz=(z0+z1+z2)/3;q32 e=hyp3(cx,cy,cz);if(e==0)e=QI(1);const q32 dx=QD(cx,e),dy=QD(cy,e),dz=QD(cz,e),dn=QM(dx,nx)+QM(dy,ny)+QM(dz,nzz);
       const q32 rx=dx-QM(2*dn,nx),ry=dy-QM(2*dn,ny),rz=dz-QM(2*dn,nzz),sx=QM(M00,LX)+QM(M02,LZ),sy=QM(M10,LX)+QM(M11,LY)+QM(M12,LZ),sz=QM(M20,LX)+QM(M21,LY)+QM(M22,LZ);
       const q32 sp=QM(rx,sx)+QM(ry,sy)+QM(rz,sz),g=sp>QL(5,10)?QM(qpow(sp,QI(12)),QI(150)):0;
@@ -717,7 +720,7 @@ static void tri3(int mask){
   }
   if(MODE==RTM){ /* face normal in camera space, facing the eye, rotated back to world */
     const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
-    if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
+    if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}nrmScale(&nx,&ny,&nzz);q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
     RNX=QM(M00,nx)+QM(M10,ny)+QM(M20,nzz);RNY=QM(M11,ny)+QM(M21,nzz);RNZ=QM(M02,nx)+QM(M12,ny)+QM(M22,nzz);
     if(MTWO&&MBL==0&&LUSHY){RNY=qabs(RNY)+QL(13,10);l=hyp3(RNX,RNY,RNZ);RNX=QD(RNX,l);RNY=QD(RNY,l);RNZ=QD(RNZ,l);}} /* thin leaves and blades: light them like the ground they grow from */
   const int i0=z0>=NEAR,i1=z1>=NEAR,i2=z2>=NEAR;
