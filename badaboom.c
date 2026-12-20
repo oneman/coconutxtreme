@@ -2706,7 +2706,7 @@ static void bvSplit(BVH*b,int ni,int s,int e){
   const int cnt=e-s;if(cnt<=2){n->l=s;n->cnt=cnt;return;}
   q32 clo[3]={QHUGE,QHUGE,QHUGE},chi[3]={-QHUGE,-QHUGE,-QHUGE};
   for(int i=s;i<e;i++)for(int k=0;k<3;k++){const q32 c=b->cen[b->idx[i]*3+k];if(c<clo[k])clo[k]=c;if(c>chi[k])chi[k]=c;}
-  q32 best=QHUGE;int bax=-1,bk=0;
+  __int128 best=(__int128)1<<120;int bax=-1,bk=0;   /* SAH costs are area x count: a world-sized box times 300k triangles is past 64 bits */
   for(int ax=0;ax<3;ax++){
     const q32 ext=chi[ax]-clo[ax];if(ext<QL(1,1000000))continue;
     int bc[BV_BINS]={0};q32 blo[BV_BINS][3],bhi[BV_BINS][3];
@@ -2718,9 +2718,9 @@ static void bvSplit(BVH*b,int ni,int s,int e){
     for(int q=BV_BINS-1;q>0;q--){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}rn[q]=m;ra[q]=m?boxArea(lo,hi):0;}
     for(int k=0;k<3;k++){lo[k]=QHUGE;hi[k]=-QHUGE;}m=0;
     for(int q=0;q<BV_BINS-1;q++){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}
-      if(m&&rn[q+1]){const q32 c=boxArea(lo,hi)*m+ra[q+1]*rn[q+1];if(c<best){best=c;bax=ax;bk=q+1;}}}
+      if(m&&rn[q+1]){const __int128 c=(__int128)boxArea(lo,hi)*m+(__int128)ra[q+1]*rn[q+1];if(c<best){best=c;bax=ax;bk=q+1;}}}
   }
-  if(bax<0||(cnt<=6&&best>=boxArea(n->lo,n->hi)*cnt)){
+  if(bax<0||(cnt<=6&&best>=(__int128)boxArea(n->lo,n->hi)*cnt)){
     if(cnt<=6){n->l=s;n->cnt=cnt;return;}
     bax=0;for(int k=1;k<3;k++)if(chi[k]-clo[k]>chi[bax]-clo[bax])bax=k;
     sortCen=b->cen;sortAx=bax;qsort(b->idx+s,(size_t)cnt,sizeof(int),cenCmp);bk=-1;
