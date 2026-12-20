@@ -16,9 +16,10 @@
  *
  * Controls are the browser version's: WASD move, mouse look, Shift sprint,
  * Space jump / climb out, C crouch, click or F shotgun, R reload, V 1st/3rd
- * person, 1-5 renderer (4 = LUSH, 5 = RAYTRACE), [ ] resolution, M mute, Esc pause, O photo mode
- * (the world stops and the camera flies free; O or Esc comes back). Native extras:
+ * person, 1-5 renderer (4 = LUSH, 5 = RAYTRACE), [ ] resolution, M mute, Esc pause. Native extras:
  * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
+ *
+ * O is photo mode: the world stops and the camera flies free (O or Esc comes back).
  *
  * P switches to PEACE: the drones fly home and overgrown dachas appear across the
  * steppe, with fruit trees, berry bushes, vegetable beds, bees, hens, a cat, wells
