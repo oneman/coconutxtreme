@@ -1,0 +1,235 @@
+// badaboom_rtx.comp: the RAYTRACE trace pass of badaboom.c (rtTracePixel + rtWaterPixel) on the GPU, with
+// hardware ray queries (VK_KHR_ray_query: the RT cores on an RTX 2080). Built twice by `make badaboom_rtx_spv`:
+// plain, the per-pixel trace; with -DUNPACK, the kernel that turns the game's Q32.32 triangles into float
+// vertices for the acceleration structure builds. The host never does float maths: everything crosses the bus
+// as Q32.32 (int64) in the same layout as badaboom.c's own arrays, and is converted here.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct RTri { int64_t a[3], e1[3], e2[3], n[3], c[3], sv, em; };   // badaboom.c's RTri, byte for byte
+
+float q(int64_t v) { return float(v) * (1.0 / 4294967296.0); }
+int64_t Q(float f) { return int64_t(f * 4294967296.0); }
+
+#ifdef UNPACK
+layout(binding = 0) readonly buffer TI { RTri t[]; } tin;
+layout(binding = 1) writeonly buffer VO { float v[]; } vout;
+layout(push_constant) uniform PC { uint n; } pc;
+void main() {
+  uint i = (gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
+  if (i >= pc.n) return;
+  RTri t = tin.t[i];
+  for (int k = 0; k < 3; k++) {
+    vout.v[i * 9 + k]     = q(t.a[k]);
+    vout.v[i * 9 + 3 + k] = q(t.a[k] + t.e1[k]);
+    vout.v[i * 9 + 6 + k] = q(t.a[k] + t.e2[k]);
+  }
+}
+#else
+
+// one frame's camera, sun, fog and switches, every field Q32.32 (see RtxP in badaboom_rtx.c)
+layout(binding = 0) readonly buffer PB {
+  int64_t cx, cy, cz, m00, m02, m10, m11, m12, m20, m21, m22, hw, hh, foc;
+  int64_t pcx, pcy, pcz, pm[9], phw, phh, pfoc;
+  int64_t lx, ly, lz, fr, fg, fb, fog0, fogk, amb[3], mux0, mux1, muz0, muz1, muyt;
+  int64_t w, h, frame, inCh, mu, histOK, nOcc, spp, sunExact;
+  int64_t occ[96][4];
+} P;
+layout(binding = 1) uniform accelerationStructureEXT tlas;
+layout(binding = 2) readonly buffer T0 { RTri t[]; } triT;   // instance 0: terrain + trenches (mask 1)
+layout(binding = 3) readonly buffer T1 { RTri t[]; } triS;   // instance 1: every static (mask 2)
+layout(binding = 4) readonly buffer T2 { RTri t[]; } triK;   // instance 2: Chambord / Tallwood (mask 4)
+layout(binding = 5) readonly buffer SK { uint p[]; } sky;    // LSKY, 2048 x 384
+layout(binding = 6) readonly buffer GF { uint d[]; } gFlg;   // bytes
+layout(binding = 7) readonly buffer ZB { int64_t d[]; } zb;
+layout(binding = 8) readonly buffer GN { int64_t d[]; } gNrm;
+layout(binding = 9) readonly buffer GM { uint d[]; } gMat;   // bytes
+layout(binding = 10) readonly buffer WZ { int64_t d[]; } gWz;
+layout(binding = 11) readonly buffer WN { int64_t d[]; } gWn;
+layout(binding = 12) readonly buffer WC { uint d[]; } gWc;
+layout(binding = 13) readonly buffer WA { uint d[]; } gWa;  // bytes
+layout(binding = 14) buffer OL { int64_t d[]; } rtL;
+layout(binding = 15) buffer OZ { int64_t d[]; } rtZ;
+layout(binding = 16) buffer OS { int64_t d[]; } rtSv;
+layout(binding = 17) buffer OC { uint d[]; } rtCnt;
+layout(binding = 18) buffer OW { int64_t d[]; } rtW;
+layout(binding = 19) readonly buffer HL { int64_t d[]; } rtLp;
+layout(binding = 20) readonly buffer HZ { int64_t d[]; } rtZp;
+layout(binding = 21) readonly buffer HS { int64_t d[]; } rtSvp;
+layout(binding = 22) readonly buffer HC { uint d[]; } rtCntp;
+layout(binding = 23) readonly buffer HF { uint d[]; } rtFp;  // bytes
+layout(binding = 24) readonly buffer HN { int64_t d[]; } rtNp;
+
+const float TAU = 6.28318530718;
+const vec3 SUNC = vec3(1.16, 1.02, 0.84);
+const vec3 RT_SKYC = vec3(0.86, 0.96, 1.14);
+const vec3 CH_GLOW = vec3(0.30, 0.22, 0.12);
+const vec3 MU_GLOW = vec3(0.34, 0.28, 0.20);
+const float RT_SKYK = 0.62, RT_SUNR = 0.035, RT_AMBQ = 0.26, NEAR = 0.06;
+const uint RT_HIST = 20u;
+const float SKE0 = -0.12, SKE1 = 1.55;
+const int LSKW = 2048, LSKH = 384;
+
+uint byteAt(uint w, int i) { return (w >> ((i & 3) * 8)) & 255u; }
+uint flg(int i) { return byteAt(gFlg.d[i >> 2], i); }
+uint fpv(int i) { return byteAt(rtFp.d[i >> 2], i); }
+vec3 v3(int64_t a, int64_t b, int64_t c) { return vec3(q(a), q(b), q(c)); }
+vec3 nrm(int i) { return v3(gNrm.d[i * 3], gNrm.d[i * 3 + 1], gNrm.d[i * 3 + 2]); }
+vec3 ld() { return v3(P.lx, P.ly, P.lz); }
+
+uint rs;
+uint rnd() { uint x = rs; x ^= x << 13; x ^= x >> 17; x ^= x << 5; rs = x; return x; }
+float rf() { return float(rnd() >> 8) * (1.0 / 16777216.0); }
+void onb(vec3 n, out vec3 t, out vec3 b) {
+  float s = n.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n.z), bb = n.x * n.y * a;
+  t = vec3(1.0 + s * n.x * n.x * a, s * bb, -s * n.x); b = vec3(bb, s + n.y * n.y * a, -n.y);
+}
+
+uint mask() { return P.inCh != 0 ? 4u : 3u; }
+bool occHit(vec3 o, vec3 d, float tmax) {
+  int n = int(P.nOcc);
+  for (int i = 0; i < n; i++) {
+    vec3 c = v3(P.occ[i][0], P.occ[i][1], P.occ[i][2]); float r = q(P.occ[i][3]);
+    vec3 l = c - o; float tc = dot(l, d); if (tc < 0.0 || tc > tmax + r) continue;
+    if (dot(l, l) - tc * tc < r * r) return true;
+  }
+  return false;
+}
+bool shadowed(vec3 o, vec3 d, float tmax, bool dyn) {
+  if (dyn && occHit(o, d, tmax)) return true;
+  rayQueryEXT rq;
+  rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, mask(), o, 1e-4, d, tmax);
+  while (rayQueryProceedEXT(rq)) {}
+  return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+struct Hit { float t; vec3 n, c; };
+bool closest(vec3 o, vec3 d, float tmax, uint m, out Hit h) {
+  rayQueryEXT rq;
+  rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, m, o, 1e-4, d, tmax);
+  while (rayQueryProceedEXT(rq)) {}
+  if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+  int id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true), p = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+  RTri t = id == 0 ? triT.t[p] : id == 1 ? triS.t[p] : triK.t[p];
+  h.t = rayQueryGetIntersectionTEXT(rq, true);
+  h.n = v3(t.n[0], t.n[1], t.n[2]); h.c = v3(t.c[0], t.c[1], t.c[2]);
+  if (dot(h.n, d) > 0.0) h.n = -h.n;
+  return true;
+}
+// sun on a bounce or mirror hit. badaboom.c traces this once per triangle, at its centre, and caches it;
+// on the GPU it is cheap enough to trace from the hit point itself, so bounce shadows keep their shape.
+float sunAt(vec3 p, Hit h) {
+  float ndl = dot(h.n, ld()); if (ndl <= 0.0) return 0.0;
+  return shadowed(p + h.n * 0.05, ld(), 60.0, false) ? 0.0 : ndl;
+}
+vec3 skyTex(vec3 d) {
+  float e = asin(clamp(d.y, -1.0, 1.0)), a = atan(d.x, d.z);
+  int u = int(floor(a / TAU * float(LSKW))) & (LSKW - 1), r = clamp(int(floor((SKE1 - e) / (SKE1 - SKE0) * float(LSKH))), 0, LSKH - 1);
+  uint p = sky.p[r * LSKW + u];
+  return vec3((p >> 16) & 255u, (p >> 8) & 255u, p & 255u) / 255.0;
+}
+vec3 fogged(vec3 c, float t) {
+  float f = clamp((t - q(P.fog0)) * q(P.fogk), 0.0, 1.0);
+  return mix(c, v3(P.fr, P.fg, P.fb) / 255.0, f);
+}
+vec3 world(int x, int y, float z) {
+  float xc = (float(x) + 0.5 - q(P.hw)) * z / q(P.foc), yc = (q(P.hh) - (float(y) + 0.5)) * z / q(P.foc);
+  return vec3(q(P.m00) * xc + q(P.m10) * yc + q(P.m20) * z + q(P.cx),
+              q(P.m11) * yc + q(P.m21) * z + q(P.cy),
+              q(P.m02) * xc + q(P.m12) * yc + q(P.m22) * z + q(P.cz));
+}
+
+void tracePixel(int x, int y, int W, int H) {
+  int i = y * W + x; uint fl = flg(i);
+  if ((fl & 1u) == 0u) { rtL.d[i * 3] = rtL.d[i * 3 + 1] = rtL.d[i * 3 + 2] = Q(1.0); rtZ.d[i] = 0; rtCnt.d[i] = 0u; rtSv.d[i] = 0; return; }
+  float z = ((fl & 4u) != 0u ? 60.0 : 1.0) / q(zb.d[i]);
+  rtZ.d[i] = Q(z);
+  vec3 p = world(x, y, z), nr = nrm(i);
+  bool det = byteAt(gMat.d[i >> 2], i) != 0u, vm = (fl & 4u) != 0u;
+  // reproject into last frame's history
+  int hj = -1; uint cnt = 0u;
+  if (P.histOK != 0) {
+    int j = -1; float pzc = z;
+    if (vm) j = i;
+    else {
+      vec3 d = p - v3(P.pcx, P.pcy, P.pcz);
+      float qx = q(P.pm[0]) * d.x + q(P.pm[2]) * d.z, qy = q(P.pm[3]) * d.x + q(P.pm[4]) * d.y + q(P.pm[5]) * d.z, qz = q(P.pm[6]) * d.x + q(P.pm[7]) * d.y + q(P.pm[8]) * d.z;
+      if (qz > NEAR) {
+        int sx = int(floor(q(P.phw) + qx * q(P.pfoc) / qz)), sy = int(floor(q(P.phh) - qy * q(P.pfoc) / qz));
+        if (sx >= 0 && sy >= 0 && sx < W && sy < H) { j = sy * W + sx; pzc = qz; }
+      }
+    }
+    if (j >= 0 && (fpv(j) & 5u) == (fl & 5u) && abs(q(rtZp.d[j]) - pzc) < 0.04 * pzc + 0.05 &&
+        dot(v3(rtNp.d[j * 3], rtNp.d[j * 3 + 1], rtNp.d[j * 3 + 2]), nr) > 0.85) { cnt = rtCntp.d[j]; hj = j; }
+  }
+  float eps = 0.03 + z * 0.0015;
+  vec3 o = p + nr * eps;
+  if (!vm && P.inCh == 0) { // LUSH bumps dip under the traced ground: lift onto the terrain mesh (ray down, terrain only)
+    Hit g; if (closest(vec3(p.x, p.y + 3.0, p.z), vec3(0, -1, 0), 6.0, 1u, g)) o.y = max(o.y, p.y + 3.0 - g.t + 0.04);
+  }
+  rs = uint(i) * 2654435761u ^ (uint(P.frame) * 0x9E3779B9u) ^ 0x68bc21ebu; if (rs == 0u) rs = 1u; rnd();
+  vec3 L = vec3(0); float sv = 0.0; int spp = int(P.spp);
+  vec3 st, sb; onb(ld(), st, sb);
+  vec3 t1, b1; onb(nr, t1, b1);
+  bool mu = P.mu != 0 && p.x > q(P.mux0) && p.x < q(P.mux1) && p.z > q(P.muz0) && p.z < q(P.muz1) && p.y < q(P.muyt);
+  vec3 fill = P.inCh != 0 ? CH_GLOW : mu ? MU_GLOW : vec3(0);
+  for (int s = 0; s < spp; s++) {
+    // direct sun, jittered over the disc
+    float r = RT_SUNR * sqrt(rf()), a = TAU * rf();
+    vec3 d = normalize(ld() + st * (r * cos(a)) + sb * (r * sin(a)));
+    float ndl = dot(nr, d);
+    if (det) { if (dot(nr, ld()) > 0.0 && !shadowed(o, d, 90.0, !vm)) sv += 1.0; }
+    else if (ndl > 0.0 && !shadowed(o, d, 90.0, !vm)) L += SUNC * ndl;
+    // one cosine-weighted diffuse bounce
+    float r1 = rf(), r2 = rf(), rr = sqrt(r1), b = TAU * r2;
+    vec3 bd = t1 * (rr * cos(b)) + b1 * (rr * sin(b)) + nr * sqrt(max(0.0, 1.0 - r1));
+    Hit h;
+    if (!closest(o, bd, 30.0, mask(), h)) L += v3(P.amb[0], P.amb[1], P.amb[2]) * RT_SKYK;
+    else {
+      float vis = P.sunExact != 0 ? sunAt(o + bd * h.t, h) : max(dot(h.n, ld()), 0.0);
+      L += h.c * (SUNC * vis + RT_AMBQ * RT_SKYC + fill);
+    }
+  }
+  L /= float(spp); sv /= float(spp);
+  // temporal accumulation with the reprojected history (each GPU frame already carries spp samples)
+  if (hj >= 0) {
+    float k = 1.0 / float(cnt + 1u);
+    L = mix(v3(rtLp.d[hj * 3], rtLp.d[hj * 3 + 1], rtLp.d[hj * 3 + 2]), L, k);
+    if (det) sv = mix(q(rtSvp.d[hj]), sv, k);
+  } else cnt = 0u;
+  rtSv.d[i] = Q(sv);
+  rtCnt.d[i] = min(cnt + 1u, RT_HIST);
+  rtL.d[i * 3] = Q(L.x); rtL.d[i * 3 + 1] = Q(L.y); rtL.d[i * 3 + 2] = Q(L.z);
+}
+
+// water: one mirror ray plus the sun glint, every frame
+void waterPixel(int x, int y, int W) {
+  int i = y * W + x; if (gWz.d[i] <= 0) return;
+  float z = 1.0 / q(gWz.d[i]);
+  vec3 p = world(x, y, z);
+  vec3 n = normalize(v3(gWn.d[i * 3], gWn.d[i * 3 + 1], gWn.d[i * 3 + 2]) + vec3(0, 0.6, 0));
+  vec3 d = normalize(p - v3(P.cx, P.cy, P.cz));
+  float dn = min(dot(d, n), -0.02);
+  vec3 r = d - 2.0 * dn * n; if (r.y < 0.03) { r.y = 0.03; r = normalize(r); }
+  vec3 o = p + n * 0.04, rc;
+  Hit h;
+  if (closest(o, r, 80.0, mask(), h)) rc = fogged(h.c * (SUNC * sunAt(o + r * h.t, h) + 0.42 * RT_SKYC), h.t);
+  else rc = skyTex(r);
+  bool sun = !shadowed(o, ld(), 90.0, true); float ndl = max(0.0, dot(n, ld()));
+  uint wc = gWc.d[i]; float lit = 0.5 + (sun ? 0.62 * ndl : 0.0);
+  float c = 1.0 + dn, fr = 0.08 + 0.92 * c * c * c * c * c;
+  float sp = dot(r, ld()), spec = (sun && sp > 0.0) ? pow(sp, 400.0) * 5.0 + pow(sp, 40.0) * 0.5 : 0.0;
+  vec3 base = vec3((wc >> 16) & 255u, (wc >> 8) & 255u, wc & 255u) / 255.0;
+  vec3 o3 = base * lit * (1.0 - fr) + rc * fr + spec * SUNC;
+  rtW.d[i * 4] = Q(o3.x); rtW.d[i * 4 + 1] = Q(o3.y); rtW.d[i * 4 + 2] = Q(o3.z);
+  rtW.d[i * 4 + 3] = Q(min(1.0, float(byteAt(gWa.d[i >> 2], i)) / 255.0 + fr * 0.5 + spec));
+}
+
+void main() {
+  int W = int(P.w), H = int(P.h), x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+  if (x >= W || y >= H) return;
+  tracePixel(x, y, W, H);
+  waterPixel(x, y, W);
+}
+#endif
