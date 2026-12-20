@@ -668,6 +668,26 @@ static void projRaw(int s,q32 x,q32 y,q32 z,q32 u,q32 v){
 static void proj(int s,int o){projRaw(s,CV[o],CV[o+1],CV[o+2],CV[o+3],CV[o+4]);}
 static void projI(int s,int a,int b){const q32 za=CV[a+2],t=QD((NEAR-za),(CV[b+2]-za));
   projRaw(s,CV[a]+QM((CV[b]-CV[a]),t),CV[a+1]+QM((CV[b+1]-CV[a+1]),t),NEAR,CV[a+3]+QM((CV[b+3]-CV[a+3]),t),CV[a+4]+QM((CV[b+4]-CV[a+4]),t));}
+/* A triangle that runs from right beside the eye far out to the side (a 64 m field tile, the floor of a hall)
+   projects to screen coordinates in the hundreds of thousands once it is clipped at the near plane, and
+   rasterTri's edge products then overflow Q32.32: the area's sign comes out wrong and the triangle is
+   dropped, which left holes of bare sky in the ground. Such triangles are clipped in camera space instead,
+   against the near plane and a guard band eight times wider than the view, and drawn as a fan. */
+static int pvBig(int s){return qabs(PV[s])>QI(16000)||qabs(PV[s+1])>QI(16000);}
+static q32 clipD(int p,const q32*v){
+  const q32 GX=8*KX,GY=8*KY;
+  switch(p){case 0:return v[2]-NEAR;case 1:return QM(GX,v[2])-v[0];case 2:return QM(GX,v[2])+v[0];case 3:return QM(GY,v[2])-v[1];default:return QM(GY,v[2])+v[1];}}
+static void triClipBig(int mask){
+  q32 A[10][5],B[10][5];int fa[10],fb[10],n=3;
+  for(int k=0;k<3;k++){for(int c=0;c<5;c++)A[k][c]=CV[k*5+c];fa[k]=(mask>>k)&1;}
+  for(int p=0;p<5;p++){int m=0;
+    for(int i=0;i<n;i++){const q32*P=A[i],*Q=A[(i+1)%n];const q32 dp=clipD(p,P),dq=clipD(p,Q);
+      if(dp>=0){for(int c=0;c<5;c++)B[m][c]=P[c];fb[m++]=fa[i];}
+      if((dp>=0)!=(dq>=0)){const q32 t=QD(dp,dp-dq);for(int c=0;c<5;c++)B[m][c]=P[c]+QM(Q[c]-P[c],t);fb[m++]=dp>=0?0:fa[i];}}
+    n=m;if(n<3)return;for(int i=0;i<n;i++){for(int c=0;c<5;c++)A[i][c]=B[i][c];fa[i]=fb[i];}}
+  for(int i=1;i+1<n;i++){projRaw(0,A[0][0],A[0][1],A[0][2],A[0][3],A[0][4]);projRaw(6,A[i][0],A[i][1],A[i][2],A[i][3],A[i][4]);projRaw(12,A[i+1][0],A[i+1][1],A[i+1][2],A[i+1][3],A[i+1][4]);
+    rasterTri(0,6,12,(i==1?fa[0]:0)|(fa[i]<<1)|((i+2==n?fa[n-1]:0)<<2));}
+}
 /* triangle in camera space (CV), frustum reject, near-plane clip, rasterize */
 static void tri3(int mask){
   const q32 z0=CV[2],z1=CV[7],z2=CV[12];
@@ -701,12 +721,12 @@ static void tri3(int mask){
     RNX=QM(M00,nx)+QM(M10,ny)+QM(M20,nzz);RNY=QM(M11,ny)+QM(M21,nzz);RNZ=QM(M02,nx)+QM(M12,ny)+QM(M22,nzz);
     if(MTWO&&MBL==0&&LUSHY){RNY=qabs(RNY)+QL(13,10);l=hyp3(RNX,RNY,RNZ);RNX=QD(RNX,l);RNY=QD(RNY,l);RNZ=QD(RNZ,l);}} /* thin leaves and blades: light them like the ground they grow from */
   const int i0=z0>=NEAR,i1=z1>=NEAR,i2=z2>=NEAR;
-  if(i0&&i1&&i2){proj(0,0);proj(6,5);proj(12,10);rasterTri(0,6,12,mask);return;}
+  if(i0&&i1&&i2){proj(0,0);proj(6,5);proj(12,10);if(pvBig(0)||pvBig(6)||pvBig(12)){triClipBig(mask);return;}rasterTri(0,6,12,mask);return;}
   const int n=i0+i1+i2;
   const int k=n==1?(i0?0:i1?1:2):(!i0?1:!i1?2:0),k1=(k+1)%3,k2=(k+2)%3,A=k*5,B=k1*5,C=k2*5;
   const int mab=(mask>>k)&1,mbc=(mask>>k1)&1,mca=(mask>>k2)&1;
-  if(n==1){proj(0,A);projI(6,A,B);projI(12,C,A);rasterTri(0,6,12,mab|(mca<<2));}
-  else{proj(0,A);proj(6,B);projI(12,B,C);projI(18,C,A);rasterTri(0,6,12,mab|(mbc<<1));rasterTri(0,12,18,mca<<2);}
+  if(n==1){proj(0,A);projI(6,A,B);projI(12,C,A);if(pvBig(0)||pvBig(6)||pvBig(12)){triClipBig(mask);return;}rasterTri(0,6,12,mab|(mca<<2));}
+  else{proj(0,A);proj(6,B);projI(12,B,C);projI(18,C,A);if(pvBig(0)||pvBig(6)||pvBig(12)||pvBig(18)){triClipBig(mask);return;}rasterTri(0,6,12,mab|(mbc<<1));rasterTri(0,12,18,mca<<2);}
 }
 static void camXf(q32 x,q32 y,q32 z,int o){const q32 dx=x-CX,dy=y-CY,dz=z-CZ;CV[o]=QM(dx,M00)+QM(dz,M02);CV[o+1]=QM(dx,M10)+QM(dy,M11)+QM(dz,M12);CV[o+2]=QM(dx,M20)+QM(dy,M21)+QM(dz,M22);}
 static void cvSet(int o,q32 x,q32 y,q32 z,q32 u,q32 v){CV[o]=x;CV[o+1]=y;CV[o+2]=z;CV[o+3]=u;CV[o+4]=v;}
@@ -1403,7 +1423,15 @@ static struct{int on;q32 x,z,emit;char n[40];}OBJ;
 static int lastPoi=-1,best=0,fireReq=0,mouseHeld=0;
 
 static void fmtTime(char*o,size_t n,q32 t){const int m=(int)QT(qfloor(t/60)),s=(int)QT(qfloor(qmod(t,QI(60))));snprintf(o,n,"%d:%s%d",m,s<10?"0":"",s);}
+/* drop the toasts that start with pre (or end with suf): a newer one of the same kind replaces them */
+static void toastDrop(const char*pre,const char*suf){int m=0;
+  for(int i=0;i<nToasts;i++){const char*x=toasts[i].s;const size_t lx=strlen(x),ls=suf?strlen(suf):0;
+    if(!((pre&&!strncmp(x,pre,strlen(pre)))||(suf&&lx>=ls&&!strcmp(x+lx-ls,suf))))toasts[m++]=toasts[i];}
+  nToasts=m;}
 static void toast(const char*s,uint32_t c,q32 t){
+  /* the same line again (a splash every frame you stand in the sea, an emu stared at twice) refreshes the one on
+     screen instead of stacking up five copies of it */
+  for(int i=0;i<nToasts;i++)if(!strncmp(toasts[i].s,s,sizeof toasts[i].s-1)){toasts[i].c=c;toasts[i].t=maxd(toasts[i].t,t);toasts[i].max=maxd(toasts[i].max,t);return;}
   if(nToasts==5){memmove(toasts,toasts+1,sizeof(Toast)*4);nToasts=4;}
   Toast*o=&toasts[nToasts++];snprintf(o->s,sizeof o->s,"%s",s);o->c=c;o->t=t;o->max=t;
 }
@@ -2478,8 +2506,15 @@ static const q32 FLARE[5][5]={{QL(32,100),QL(5,100),QI(58),QI(48),QI(26)},{QL(62
 static void drawFlare(void){
   const q32 sx=QM(LX,M00)+QM(LZ,M02),sy=QM(LX,M10)+QM(LY,M11)+QM(LZ,M12),sz=QM(LX,M20)+QM(LY,M21)+QM(LZ,M22);if(sz<QL(2,10))return;
   const q32 px=HW+QM(QD(sx,sz),FOC),py=HH-QM(QD(sy,sz),FOC);const int ix=QT(qfloor(px)),iy=QT(qfloor(py));
-  if(ix<0||iy<0||ix>=W||iy>=H||zb[iy*W+ix]!=0)return;
-  const q32 vx=HW-px,vy=HH-py,k=QM(QL(6,10),clampd(QL(13,10)-QD(hyp2(vx,vy),hyp2(HW,HH)),0,QI(1)));
+  if(ix<0||iy<0||ix>=W||iy>=H)return;
+  /* how much of the sun's disc is open sky: a 5x5 grid of depth samples, so the flare fades out behind
+     an edge instead of switching on through a one-pixel gap (a palm frond, the seam where two walls meet) */
+  int open=0;const int rr=H/64>1?H/64:1;
+  for(int j=-2;j<=2;j++)for(int i=-2;i<=2;i++){const int sx2=ix+i*rr,sy2=iy+j*rr;if(sx2<0||sy2<0||sx2>=W||sy2>=H||zb[sy2*W+sx2]==0)open++;}
+  if(zb[iy*W+ix]!=0)open=open<20?0:open;   /* the centre itself covered: only a nearly open disc keeps a little flare */
+  if(open<=4)return;
+  const q32 vis=QD(QI(open-4),QI(21));
+  const q32 vx=HW-px,vy=HH-py,k=QM(QM(QL(6,10),clampd(QL(13,10)-QD(hyp2(vx,vy),hyp2(HW,HH)),0,QI(1))),vis);
   for(int fi=0;fi<5;fi++){
     const q32*f=FLARE[fi];const q32 cx=px+QM(vx,f[0]),cy=py+QM(vy,f[0]),R=f[1]*H,ar=QM(f[2],k),ag=QM(f[3],k),ab=QM(f[4],k);
     const int y0=QT(maxd(0,qfloor(cy-R))),y1=QT(mind(QI(H-1),qceil(cy+R))),x0=QT(maxd(0,qfloor(cx-R))),x1=QT(mind(QI(W-1),qceil(cx+R)));
@@ -9700,6 +9735,13 @@ static void tri2(q32 x,q32 y,q32 s,q32 a,uint32_t col){const q32 c=qcos(a),sn=qs
 static int projectPt(q32 x,q32 y,q32 z,q32*o){const q32 dx=x-CX,dy=y-CY,dz=z-CZ,px=QM(dx,M00)+QM(dz,M02),py=QM(dx,M10)+QM(dy,M11)+QM(dz,M12),pz=QM(dx,M20)+QM(dy,M21)+QM(dz,M22);
   if(pz<QL(3,10))return 0;
   o[0]=HW+QD(QM(px,FOC),pz);o[1]=HH-QD(QM(py,FOC),pz);o[2]=pz;return 1;}
+/* a world label or speech bubble whose anchor sits behind something solid (a wall, a hill) is hidden:
+   all three depth samples round the anchor must be nearer than the anchor by more than a metre and a half */
+static int ptHidden(const q32*pp){
+  const int ix=QT(qfloor(pp[0])),iy=QT(qfloor(pp[1]));if(iy<0||iy>=H||ix<2||ix>=W-2)return 0;
+  const q32 iz=QD(QI(1),maxd(QL(3,10),pp[2]-QL(15,10)));
+  for(int k=-2;k<=2;k+=2)if(zb[iy*W+ix+k]<=iz)return 0;
+  return 1;}
 /* HUD */
 static void chHUD(q32 c0,q32 y0,q32 cw,q32 span){
   if(chWorld){trHUD(c0,y0,cw,span);return;}
@@ -9773,7 +9815,7 @@ static void trHUD(q32 c0,q32 y0,q32 cw,q32 span){
     txt("THE TALLWOOD",w/2,QM(h,QL(3,10)),HEX(0xa8f0b0),44*s,AL_CENTER);txt("trees 300 m tall \xc2\xb7 treehouse folk trading all day \xc2\xb7 every tree has a synth you can play",w/2,QM(h,QL(3,10))+30*s,HEX(0xe8e4d2),15*s,AL_CENTER);gAlpha=QI(1);}
   if(trFlash>QL(1,100))fillRect(0,0,w,h,RGBA(170,255,190,mind(QL(85,100),trFlash)));
   /* the folk chatting near you */
-  for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0||c->sayT<=0||i==trSayI)continue;q32 pp[3];if(!projectPt(c->x,c->y+QL(26,10),c->z,pp)||pp[2]>QI(22))continue;
+  for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0||c->sayT<=0||i==trSayI)continue;q32 pp[3];if(!projectPt(c->x,c->y+QL(26,10),c->z,pp)||pp[2]>QI(22)||ptHidden(pp))continue;
     gAlpha=mind(QI(1),QD(c->sayT,QL(5,10)));const q32 X=QM(pp[0]/W,w),Y=QM(pp[1]/H,h),fs=12*s,tw=textW(c->say,fs,0)+14*s;fillRect(X-tw/2,Y-22*s,tw,20*s,RGBA(20,30,22,QL(7,10)));txt(c->say,X,Y-7*s,HEX(0xe8f4e0),fs,AL_CENTER);gAlpha=QI(1);}
   if(trSayT>0){gAlpha=mind(QI(1),QD(trSayT,QL(5,10)));q32 X=w/2,Y=QM(h,QL(78,100));
     if(trSayI>=0){q32 pp[3];const TCrit*c=&tcr[trSayI];if(projectPt(c->x,c->y+QL(27,10),c->z,pp)&&pp[2]<QI(20)){X=QM(pp[0]/W,w);Y=QM(pp[1]/H,h);}}
@@ -9788,23 +9830,21 @@ static void trHUD(q32 c0,q32 y0,q32 cw,q32 span){
 }
 
 /* PEACE HUD: harvest stats, basket, prompt, speech bubbles, the nearest dacha on the compass */
+static int hudPtr=0;   /* compass pointer lines under the dacha line (beach, airfield, circuit) stack, one row each */
 static void beachLabel(const char*str,q32 x,q32 y,q32 z,q32 far,uint32_t col,q32 fs){
-  q32 pp[3];if(!projectPt(x,y,z,pp)||pp[2]>far)return;
-  /* hidden behind something solid (a wall, the museum) */
-  {const int ix=QT(pp[0]),iy=QT(pp[1]);if(ix>=0&&iy>=0&&ix<W&&iy<H&&zb[iy*W+ix]>QD(QI(1),pp[2]-QI(3)))return;}
-  const q32 X=pp[0]/W*CW,Y=pp[1]/H*CH,sz=QM(QM(UI,fs),clampd(QD(QI(36),pp[2]),QL(55,100),QL(13,10)));
+  q32 pp[3];if(!projectPt(x,y,z,pp)||pp[2]>far||ptHidden(pp))return;const q32 X=pp[0]/W*CW,Y=pp[1]/H*CH,sz=QM(QM(UI,fs),clampd(QD(QI(36),pp[2]),QL(55,100),QL(13,10)));
   txt(str,X+QM(QL(15,10),UI),Y+QM(QL(15,10),UI),RGBA(0,0,0,QL(6,10)),sz,AL_CENTER);txt(str,X,Y,col,sz,AL_CENTER);}
 static void beachHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
   if(PL.z>QI(WORLD-90)){
     beachLabel("COCONUT FUNWORLD",BFX0-QL(5,10),BFLEV+QL(56,10),QI(200),QI(100),HEX(0xff6ad5),QI(22));
     beachLabel("BEACH PARTY \xc2\xb7 DJ KOKOS",QI(96),BPLEV+QL(65,10),QL(1963,10),QI(100),HEX(0x2fe6ff),QI(18));
-    for(int i=0;i<nDnc;i++){const Dancer*d=&dnc[i];if(d->lineT<=0)continue;q32 pp[3];if(!projectPt(d->x,d->y+QL(21,10),d->z,pp)||pp[2]>QI(22))continue;
+    for(int i=0;i<nDnc;i++){const Dancer*d=&dnc[i];if(d->lineT<=0)continue;q32 pp[3];if(!projectPt(d->x,d->y+QL(21,10),d->z,pp)||pp[2]>QI(22)||ptHidden(pp))continue;
       const q32 X=QM(pp[0]/W,w),Y=QM(pp[1]/H,h),fs=13*s,tw=textW(d->line,fs,0)+16*s;gAlpha=mind(QI(1),QD(d->lineT,QL(5,10)));
       fillRect(X-tw/2,Y-44*s,tw,40*s,RGBA(30,12,28,QL(8,10)));strokeRect(X-tw/2,Y-44*s,tw,40*s,QI(1),RGBA(255,106,213,QL(6,10)));tri2(X,Y-2*s,6*s,M_PI,RGBA(30,12,28,QL(8,10)));
       txt(DNAME[d->name],X-tw/2+8*s,Y-28*s,HEX(0xff6ad5),11*s,AL_LEFT);txt(d->line,X-tw/2+8*s,Y-11*s,HEX(0xf2efe4),fs,AL_LEFT);gAlpha=QI(1);}}
   if(!bSeen&&!bRace&&PL.z<QI(WORLD-25)){const q32 bx=QI(96),bz=QI(WORLD+8),an=wrapA(qatan2(bx-PL.x,bz-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;
-    tri2(x,y0-18*s,6*s,M_PI,HEX(0xff6ad5));snprintf(b,sizeof b,"\xe2\x96\xb6 BEACH PARTY  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+62*s,HEX(0xff6ad5),13*s,AL_CENTER);}
+    tri2(x,y0-18*s,6*s,M_PI,HEX(0xff6ad5));snprintf(b,sizeof b,"\xe2\x96\xb6 BEACH PARTY  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+(62+18*hudPtr++)*s,HEX(0xff6ad5),13*s,AL_CENTER);}
   if(bRace==1){snprintf(b,sizeof b,"%d",(int)QT(qceil(bCount)));txt(b,w/2,QM(h,QL(42,100)),HEX(0xff6ad5),72*s,AL_CENTER);txt("JET SKI RACE \xc2\xb7 2 LAPS \xc2\xb7 UP THE MAGIC RIVER",w/2,QM(h,QL(42,100))+34*s,HEX(0x2fe6ff),16*s,AL_CENTER);}
   if(bRace>=2&&nSki){const Ski*p=&sk[0];char t[16];fmtRace(t,sizeof t,p->fin?p->finT:bRaceT);
     if(!p->fin&&p->gate<NJGT){const int gi=p->gate%NJG;q32 gx,gy,gz,gyaw,ghw;jgPos(gi,&gx,&gy,&gz,&gyaw,&ghw);const q32 an=wrapA(qatan2(gx-PL.x,gz-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;
@@ -9830,7 +9870,7 @@ static int afHUD(q32 c0,q32 y0,q32 cw,q32 span){
     if(PL.x<QI(70)){beachLabel("RAPTOR FIELD",QI(-28),AFY+QL(115,10),QI(141),QI(160),HEX(0x9fd8ff),QI(20));
       if(!jetDead&&hyp2(jP[0]-PL.x,jP[2]-PL.z)<QI(50))beachLabel("F-22 RAPTOR",jP[0],jP[1]+QL(42,10),jP[2],QI(50),HEX(0xe8e4d2),QI(14));}
     if(!afSeen&&!bRace&&PL.x>-QI(4)){const q32 bx=QI(-30),bz=clampd(PL.z,QI(20),QI(172)),an=wrapA(qatan2(bx-PL.x,bz-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;
-      tri2(x,y0-18*s,6*s,M_PI,HEX(0x9fd8ff));snprintf(b,sizeof b,"\xe2\x96\xb6 RAPTOR FIELD  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+80*s,HEX(0x9fd8ff),13*s,AL_CENTER);}
+      tri2(x,y0-18*s,6*s,M_PI,HEX(0x9fd8ff));snprintf(b,sizeof b,"\xe2\x96\xb6 RAPTOR FIELD  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+(62+18*hudPtr++)*s,HEX(0x9fd8ff),13*s,AL_CENTER);}
     return 0;
   }
   const uint32_t G=RGBA(120,255,150,QL(92,100)),GD=RGBA(120,255,150,QL(5,10)),RD=HEX(0xff5a3c);const q32 lw=maxd(QL(15,10),QM(QL(15,10),s));
@@ -9877,7 +9917,7 @@ static void mcHUD(q32 c0,q32 y0,q32 cw,q32 span){
   if(!mcBuilt)return;
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160],t[16],t2[16];
   if(!mcSeen&&!bRace&&!mcIn&&PL.z>QI(4)){const q32 bx=QI(123),bz=QI(-8),an=wrapA(qatan2(bx-PL.x,bz-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;
-    tri2(x,y0-18*s,6*s,M_PI,HEX(0xff3b30));snprintf(b,sizeof b,"\xe2\x96\xb6 F1 STREET CIRCUIT  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+80*s,HEX(0xff3b30),13*s,AL_CENTER);}
+    tri2(x,y0-18*s,6*s,M_PI,HEX(0xff3b30));snprintf(b,sizeof b,"\xe2\x96\xb6 F1 STREET CIRCUIT  %dm",(int)QT(jsround(hyp2(bx-PL.x,bz-PL.z))));txt(b,c0,y0+(62+18*hudPtr++)*s,HEX(0xff3b30),13*s,AL_CENTER);}
   if(PL.z<QI(30)){
     beachLabel("CASINO",QI(136),terrainH(QI(136),QI(-27))+QI(22),QI(-27),QI(140),HEX(0xffd27a),QI(20));
     beachLabel("GRAND HOTEL",QI(182),mcY[mcN/2]+QI(30),QI(-145),QI(140),HEX(0xf2efe4),QI(16));
@@ -9929,6 +9969,7 @@ static void muHUD(q32 c0,q32 y0,q32 cw,q32 span){
 }
 static void drawPeaceHUD(q32 c0,q32 y0,q32 cw,q32 span){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
+  hudPtr=0;
   if(afHUD(c0,y0,cw,span))return;
   beachHUD(c0,y0,cw,span);mcHUD(c0,y0,cw,span);
   muHUD(c0,y0,cw,span);
@@ -9939,7 +9980,7 @@ static void drawPeaceHUD(q32 c0,q32 y0,q32 cw,q32 span){
   if(sgPlot>=0){const q32 an=wrapA(qatan2(sgX-PL.x,sgZ-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,6*s,M_PI,HEX(0xc8a0ff));
     const q32 d=hyp2(sgX-PL.x,sgZ-PL.z);if(d<QI(60)){snprintf(b,sizeof b,"SLIPGATE %dm",(int)QT(jsround(d)));txt(b,x,y0-28*s,HEX(0xc8a0ff),11*s,AL_CENTER);}}
   /* speech bubbles over the gardeners */
-  for(int i=0;i<nGard;i++){const Gard*g=&gard[i];if(g->lineT<=0)continue;q32 pp[3];if(!projectPt(g->x,terrainH(g->x,g->z)+QL(22,10),g->z,pp)||pp[2]>QI(22))continue;
+  for(int i=0;i<nGard;i++){const Gard*g=&gard[i];if(g->lineT<=0)continue;q32 pp[3];if(!projectPt(g->x,terrainH(g->x,g->z)+QL(22,10),g->z,pp)||pp[2]>QI(22)||ptHidden(pp))continue;
     const q32 X=QM(pp[0]/W,w),Y=QM(pp[1]/H,h),fs=13*s,tw=textW(g->line,fs,0)+16*s;gAlpha=mind(QI(1),QD(g->lineT,QL(5,10)));
     fillRect(X-tw/2,Y-44*s,tw,40*s,RGBA(16,22,14,QL(78,100)));strokeRect(X-tw/2,Y-44*s,tw,40*s,QI(1),RGBA(125,255,138,QL(5,10)));tri2(X,Y-2*s,6*s,M_PI,RGBA(16,22,14,QL(78,100)));
     snprintf(b,sizeof b,"\"%s\"",GNAME[g->name]);txt(b,X-tw/2+8*s,Y-28*s,HEX(0x7dff8a),11*s,AL_LEFT);txt(g->line,X-tw/2+8*s,Y-11*s,HEX(0xf2efe4),fs,AL_LEFT);
@@ -10261,8 +10302,8 @@ static void toggleFullscreen(void){
 }
 
 /* ---- game-side UI actions ---- */
-static void setMode(int m){MODE=m;rtHistOK=0;char b[48];snprintf(b,sizeof b,"%s RENDERER",MODES[m]);toast(b,0xff9fd8ff,QL(14,10));}
-static void changeRes(int d){resIdx=clampi(resIdx+d,0,(int)(sizeof RES/sizeof RES[0])-1);setRes();rebuildUpscale();char b[48];snprintf(b,sizeof b,"RESOLUTION %d\xc3\x97%d",W,H);toast(b,0xff9fd8ff,QL(12,10));}
+static void setMode(int m){MODE=m;rtHistOK=0;char b[48];toastDrop(NULL," RENDERER");snprintf(b,sizeof b,"%s RENDERER",MODES[m]);toast(b,0xff9fd8ff,QL(14,10));}
+static void changeRes(int d){resIdx=clampi(resIdx+d,0,(int)(sizeof RES/sizeof RES[0])-1);setRes();rebuildUpscale();char b[48];snprintf(b,sizeof b,"RESOLUTION %d\xc3\x97%d",W,H);toastDrop("RESOLUTION ",NULL);toast(b,0xff9fd8ff,QL(12,10));}
 static void showOverlay(int kind){ovKind=kind;ovVisible=1;}
 static void hideOverlay(void){ovVisible=0;for(int i=0;i<B_COUNT;i++)btn[i].on=0;}
 static void pauseGame(void){if(gstate!=GS_PLAY)return;gstate=GS_PAUSE;showOverlay(OV_PAUSE);mouseHeld=0;audioSuspend(1);releaseMouse();}
