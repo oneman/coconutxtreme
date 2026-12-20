@@ -17,7 +17,7 @@
  * Controls are the browser version's: WASD move, mouse look, Shift sprint,
  * Space jump / climb out, C crouch, click or F shotgun, R reload, V 1st/3rd
  * person, 1-5 renderer (4 = LUSH, 5 = RAYTRACE), [ ] resolution, M mute, Esc pause. Native extras:
- * F11 fullscreen, Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
+ * F11 fullscreen, F12 screenshot (Shift+F12 without the HUD), Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
  *
  * P switches to PEACE: the drones fly home and overgrown dachas appear across the
  * steppe, with fruit trees, berry bushes, vegetable beds, bees, hens, a cat, wells
@@ -9996,7 +9996,7 @@ static q32 menuLayout(q32 m,int draw){
     y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "5* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*P* peace mode: the drones leave, the dachas bloom \xc2\xb7 *F* use \xc2\xb7 *R* eat",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
-    y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
+    y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *F12* screenshot \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
   y+=10*m;
   {const q32 fs=13*m,lh=QM(fs,QL(16,10));
     y+=richText("Listen for the buzz. When a drone parks overhead and a red ring hits the dirt, *change direction* \xe2\x80\x94 it leads your run.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);
@@ -10047,6 +10047,8 @@ static xcb_keysym_t keysymOf(xcb_keycode_t kc){if(!keysyms||kc<kmMin||kc-kmMin>=
 #define XK_Control_L 0xffe3
 #define XK_Control_R 0xffe4
 #define XK_F11 0xffc8
+#define XK_F12 0xffc9
+static int shotReq;   /* 1: F12 pressed, 2: Shift+F12 (no HUD); shotSave below */
 
 /* ---- frame buffer ---- */
 static void shmFree(void){if(shmOK){xcb_shm_detach(xc,shmSeg);shmdt(shmPtr);shmOK=0;shmPtr=NULL;}}
@@ -10138,6 +10140,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case 'g':if(!rep&&gstate==GS_PLAY&&PL.alive)ruleToggle();break;
     case XK_Escape:if(gstate==GS_PLAY)pauseGame();break;
     case XK_F11:if(!rep)toggleFullscreen();break;
+    case XK_F12:if(!rep)shotReq=(K[KC_LSHIFT]||K[KC_RSHIFT])?2:1;break;   /* screenshot: F12 as you see it, Shift+F12 without the HUD */
   }
 }
 static void mouseMotion(int x,int y,uint16_t seq){
@@ -10228,6 +10231,41 @@ static int initX(void){
 /* =====================================================================
  *  LOOP
  * ===================================================================== */
+/* ---- screenshots (F12): an uncompressed PNG of the window, written with no library ----
+ * stored deflate blocks, so the file is about 3 bytes a pixel; ~/Pictures if it exists, else the current directory */
+static uint32_t shotCrcT[256];
+static uint32_t shotCrc(uint32_t c,const uint8_t*b,size_t n){
+  if(!shotCrcT[1])for(uint32_t i=0;i<256;i++){uint32_t v=i;for(int k=0;k<8;k++)v=v&1?0xedb88320u^(v>>1):v>>1;shotCrcT[i]=v;}
+  c=~c;for(size_t i=0;i<n;i++)c=shotCrcT[(c^b[i])&255]^(c>>8);return ~c;}
+static void shotBE(uint8_t*o,uint32_t v){o[0]=(uint8_t)(v>>24);o[1]=(uint8_t)(v>>16);o[2]=(uint8_t)(v>>8);o[3]=(uint8_t)v;}
+static int shotChunk(FILE*f,const char*type,const uint8_t*d,uint32_t n){
+  uint8_t h[8];shotBE(h,n);memcpy(h+4,type,4);uint32_t c=shotCrc(0,h+4,4);if(n)c=shotCrc(c,d,n);uint8_t t[4];shotBE(t,c);
+  return fwrite(h,1,8,f)==8&&(!n||fwrite(d,1,n,f)==n)&&fwrite(t,1,4,f)==4;}
+static int shotPNG(const char*path,const uint32_t*px,int w,int h){
+  const size_t row=(size_t)w*3+1,raw=row*(size_t)h,nb=(raw+65534)/65535,zn=2+raw+nb*5+4;
+  uint8_t*z=malloc(zn);if(!z)return 0;
+  size_t o=0;z[o++]=0x78;z[o++]=0x01;uint32_t s1=1,s2=0;size_t left=raw,blk=0;int y=0,x=-1;   /* x=-1: the row's filter byte (0, none) */
+  while(left){const size_t n=left<65535?left:65535;left-=n;
+    z[o++]=left?0:1;z[o++]=(uint8_t)n;z[o++]=(uint8_t)(n>>8);z[o++]=(uint8_t)~n;z[o++]=(uint8_t)(~n>>8);
+    for(size_t i=0;i<n;i++){uint8_t b;
+      if(x<0){b=0;x=0;blk=0;}
+      else{const uint32_t p=px[(size_t)y*w+x];b=(uint8_t)(blk==0?p>>16:blk==1?p>>8:p);if(++blk==3){blk=0;if(++x==w){x=-1;y++;}}}
+      z[o++]=b;s1=(s1+b)%65521;s2=(s2+s1)%65521;}}
+  shotBE(z+o,(s2<<16)|s1);o+=4;
+  FILE*f=fopen(path,"wb");if(!f){free(z);return 0;}
+  static const uint8_t sig[8]={137,80,78,71,13,10,26,10};uint8_t ih[13];shotBE(ih,(uint32_t)w);shotBE(ih+4,(uint32_t)h);ih[8]=8;ih[9]=2;ih[10]=ih[11]=ih[12]=0;
+  int ok=fwrite(sig,1,8,f)==8&&shotChunk(f,"IHDR",ih,13)&&shotChunk(f,"IDAT",z,(uint32_t)o)&&shotChunk(f,"IEND",NULL,0);
+  ok=fclose(f)==0&&ok;free(z);return ok;}
+static void shotSave(void){
+  const int clean=shotReq==2;shotReq=0;
+  const char*home=getenv("HOME");char dir[400];snprintf(dir,sizeof dir,"%s/Pictures",home?home:".");if(!home||access(dir,W_OK))snprintf(dir,sizeof dir,".");
+  const time_t now=time(NULL);struct tm tm;localtime_r(&now,&tm);char stamp[32];strftime(stamp,sizeof stamp,"%Y-%m-%d-%H%M%S",&tm);
+  char path[512];snprintf(path,sizeof path,"%s/badaboom-%s.png",dir,stamp);
+  for(int i=2;i<100&&!access(path,F_OK);i++)snprintf(path,sizeof path,"%s/badaboom-%s-%d.png",dir,stamp,i);
+  char b[600];
+  if(shotPNG(path,fb,CW,CH)){const size_t hl=home?strlen(home):0;const int tilde=hl&&!strncmp(path,home,hl);snprintf(b,sizeof b,"%s SAVED: %s%s",clean?"SCREENSHOT (NO HUD)":"SCREENSHOT",tilde?"~":"",path+(tilde?hl:0));toast(b,0xffe8e4d2,QI(3));}
+  else{snprintf(b,sizeof b,"COULDN'T SAVE THE SCREENSHOT: %s",strerror(errno));toast(b,0xffff6a5a,QI(3));}}
+
 static void bestPath(char*o,size_t n,int alt){
   const char*home=getenv("HOME");if(!home)home=".";const char*xdg=getenv("XDG_DATA_HOME");
   if(alt)snprintf(o,n,"%s/.badaboom_best",home);
@@ -10278,8 +10316,10 @@ int main(int argc,char**argv){
     render3D();
     waitShm();
     for(int y=0;y<CH;y++){const uint32_t*src=pix+(size_t)upY[y]*W;uint32_t*dst=fb+(size_t)y*CW;for(int x=0;x<CW;x++)dst[x]=src[upX[x]];}
+    if(shotReq==2)shotSave();
     drawHUD();
     if(ovVisible)drawOverlay();
+    if(shotReq)shotSave();
     present();
     if(fpsCap>0){next+=QD(QI(1),fpsCap);const q32 now=nowS();if(next<now-QL(1,10))next=now;
       if(next>now){struct timespec ts;q32 d=next-now;ts.tv_sec=QT(d);ts.tv_nsec=QT((QM((d-QI(ts.tv_sec)),QHUGE)));nanosleep(&ts,NULL);}}
