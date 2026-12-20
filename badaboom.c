@@ -69,7 +69,7 @@ typedef int64_t q32;
 #define QONE ((q32)1<<32)
 #define QI(x) ((q32)(x)*QONE)
 #define QT(x) ((int64_t)((x)/QONE))
-#define QL(n,d) ((q32)((((__int128)(n)<<32)+(d)/2)/(d)))
+#define QL(n,d) ((q32)((((__int128)(n)*((__int128)1<<32))+(d)/2)/(d)))   /* a multiply, not a shift: n is often negative */
 #define QM(a,b) ((q32)(((__int128)(a)*(__int128)(b))>>32))
 #define QEPS ((q32)1)
 #define QHUGE ((q32)1<<61)      /* stands in for 1e9, 1e18, 1e30 ...: about 5.4e8, and three of them still add up */
@@ -2816,7 +2816,10 @@ static int bvTrace(const BVH*b,Ray*r,int any){
     for(;;){if(!sp)return found;--sp;if(sd[sp]<=r->t){ni=st[sp];break;}} /* skip stacked nodes now behind the nearest hit */
   }
 }
-static void rayInit(Ray*r,const q32*o,const q32*d,q32 tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=QD(QI(1),(qabs(d[k])>QEPS?d[k]:QEPS));r->oid[k]=QM(o[k],r->id[k]);}r->t=tmax;r->hit=-1;r->hb=NULL;}
+/* |1/d| is capped so o*id and box*id stay inside 64 bits for any point within 8 km: an axis-aligned ray (d = 0)
+   gave id = 2^30 and wrapped in boxT, so the slab test missed or hit at random down that row or column */
+#define RT_IDMAX QI(1<<16)
+static void rayInit(Ray*r,const q32*o,const q32*d,q32 tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=clampd(QD(QI(1),(qabs(d[k])>QEPS?d[k]:QEPS)),-RT_IDMAX,RT_IDMAX);r->oid[k]=QM(o[k],r->id[k]);}r->t=tmax;r->hit=-1;r->hb=NULL;}
 /* dynamic occluders (drones, player), refreshed every frame, shadow rays only */
 #define RT_MAXOCC 96
 static q32 occ[RT_MAXOCC][4];static int nOcc=0;
