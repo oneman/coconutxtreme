@@ -69,7 +69,7 @@ typedef int64_t q32;
 #define QONE ((q32)1<<32)
 #define QI(x) ((q32)(x)*QONE)
 #define QT(x) ((int64_t)((x)/QONE))
-#define QL(n,d) ((q32)((((__int128)(n)<<32)+(d)/2)/(d)))
+#define QL(n,d) ((q32)((((__int128)(n)*((__int128)1<<32))+(d)/2)/(d)))   /* a multiply, not a shift: n is often negative */
 #define QM(a,b) ((q32)(((__int128)(a)*(__int128)(b))>>32))
 #define QEPS ((q32)1)
 #define QHUGE ((q32)1<<61)      /* stands in for 1e9, 1e18, 1e30 ...: about 5.4e8, and three of them still add up */
@@ -222,6 +222,9 @@ static inline q32 maxd(q32 a,q32 b){return a>b?a:b;}
 static inline q32 mind(q32 a,q32 b){return a<b?a:b;}
 static inline q32 hyp2(q32 a,q32 b){return qsqrt(QM(a,a)+QM(b,b));}
 static inline q32 hyp3(q32 a,q32 b,q32 c){return qsqrt(QM(a,a)+QM(b,b)+QM(c,c));}
+/* bring a vector's largest component to 1 before hyp3: the cross product of a big triangle's edges is thousands of square metres, its square wraps
+   past 2^31, and the "unit" normal came out 65536 long (a white firefly in RAYTRACE, wrong light in LUSH) */
+static inline void nrmScale(q32*x,q32*y,q32*z){const q32 m=qmax(qabs(*x),qmax(qabs(*y),qabs(*z)));if(m>0){*x=QD(*x,m);*y=QD(*y,m);*z=QD(*z,m);}}
 static inline q32 jsround(q32 x){return qfloor(x+QL(5,10));}
 static q32 wrapA(q32 a){a=qmod(a+M_PI,TAU);if(a<0)a+=TAU;return a-M_PI;}
 
@@ -709,7 +712,7 @@ static void tri3(int mask){
     }
     if(lCl==LC_FRUIT&&MODE==M_LUSH){ /* a glossy glint: the sun mirrored off the face */
       const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
-      if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
+      if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}nrmScale(&nx,&ny,&nzz);q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
       const q32 cx=(x0+x1+x2)/3,cy=(y0+y1+y2)/3,cz=(z0+z1+z2)/3;q32 e=hyp3(cx,cy,cz);if(e==0)e=QI(1);const q32 dx=QD(cx,e),dy=QD(cy,e),dz=QD(cz,e),dn=QM(dx,nx)+QM(dy,ny)+QM(dz,nzz);
       const q32 rx=dx-QM(2*dn,nx),ry=dy-QM(2*dn,ny),rz=dz-QM(2*dn,nzz),sx=QM(M00,LX)+QM(M02,LZ),sy=QM(M10,LX)+QM(M11,LY)+QM(M12,LZ),sz=QM(M20,LX)+QM(M21,LY)+QM(M22,LZ);
       const q32 sp=QM(rx,sx)+QM(ry,sy)+QM(rz,sz),g=sp>QL(5,10)?QM(qpow(sp,QI(12)),QI(150)):0;
@@ -717,7 +720,7 @@ static void tri3(int mask){
   }
   if(MODE==RTM){ /* face normal in camera space, facing the eye, rotated back to world */
     const q32 ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
-    if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
+    if(QM(nx,x0)+QM(ny,y0)+QM(nzz,z0)>0){nx=-nx;ny=-ny;nzz=-nzz;}nrmScale(&nx,&ny,&nzz);q32 l=hyp3(nx,ny,nzz);if(l==0)l=QI(1);nx=QD(nx,l);ny=QD(ny,l);nzz=QD(nzz,l);
     RNX=QM(M00,nx)+QM(M10,ny)+QM(M20,nzz);RNY=QM(M11,ny)+QM(M21,nzz);RNZ=QM(M02,nx)+QM(M12,ny)+QM(M22,nzz);
     if(MTWO&&MBL==0&&LUSHY){RNY=qabs(RNY)+QL(13,10);l=hyp3(RNX,RNY,RNZ);RNX=QD(RNX,l);RNY=QD(RNY,l);RNZ=QD(RNZ,l);}} /* thin leaves and blades: light them like the ground they grow from */
   const int i0=z0>=NEAR,i1=z1>=NEAR,i2=z2>=NEAR;
@@ -2707,7 +2710,7 @@ static void bvSplit(BVH*b,int ni,int s,int e){
   const int cnt=e-s;if(cnt<=2){n->l=s;n->cnt=cnt;return;}
   q32 clo[3]={QHUGE,QHUGE,QHUGE},chi[3]={-QHUGE,-QHUGE,-QHUGE};
   for(int i=s;i<e;i++)for(int k=0;k<3;k++){const q32 c=b->cen[b->idx[i]*3+k];if(c<clo[k])clo[k]=c;if(c>chi[k])chi[k]=c;}
-  q32 best=QHUGE;int bax=-1,bk=0;
+  __int128 best=(__int128)1<<120;int bax=-1,bk=0;   /* SAH costs are area x count: a world-sized box times 300k triangles is past 64 bits */
   for(int ax=0;ax<3;ax++){
     const q32 ext=chi[ax]-clo[ax];if(ext<QL(1,1000000))continue;
     int bc[BV_BINS]={0};q32 blo[BV_BINS][3],bhi[BV_BINS][3];
@@ -2719,9 +2722,9 @@ static void bvSplit(BVH*b,int ni,int s,int e){
     for(int q=BV_BINS-1;q>0;q--){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}rn[q]=m;ra[q]=m?boxArea(lo,hi):0;}
     for(int k=0;k<3;k++){lo[k]=QHUGE;hi[k]=-QHUGE;}m=0;
     for(int q=0;q<BV_BINS-1;q++){m+=bc[q];for(int k=0;k<3;k++){if(blo[q][k]<lo[k])lo[k]=blo[q][k];if(bhi[q][k]>hi[k])hi[k]=bhi[q][k];}
-      if(m&&rn[q+1]){const q32 c=boxArea(lo,hi)*m+ra[q+1]*rn[q+1];if(c<best){best=c;bax=ax;bk=q+1;}}}
+      if(m&&rn[q+1]){const __int128 c=(__int128)boxArea(lo,hi)*m+(__int128)ra[q+1]*rn[q+1];if(c<best){best=c;bax=ax;bk=q+1;}}}
   }
-  if(bax<0||(cnt<=6&&best>=boxArea(n->lo,n->hi)*cnt)){
+  if(bax<0||(cnt<=6&&best>=(__int128)boxArea(n->lo,n->hi)*cnt)){
     if(cnt<=6){n->l=s;n->cnt=cnt;return;}
     bax=0;for(int k=1;k<3;k++)if(chi[k]-clo[k]>chi[bax]-clo[bax])bax=k;
     sortCen=b->cen;sortAx=bax;qsort(b->idx+s,(size_t)cnt,sizeof(int),cenCmp);bk=-1;
@@ -2817,7 +2820,10 @@ static int bvTrace(const BVH*b,Ray*r,int any){
     for(;;){if(!sp)return found;--sp;if(sd[sp]<=r->t){ni=st[sp];break;}} /* skip stacked nodes now behind the nearest hit */
   }
 }
-static void rayInit(Ray*r,const q32*o,const q32*d,q32 tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=QD(QI(1),(qabs(d[k])>QEPS?d[k]:QEPS));r->oid[k]=QM(o[k],r->id[k]);}r->t=tmax;r->hit=-1;r->hb=NULL;}
+/* |1/d| is capped so o*id and box*id stay inside 64 bits for any point within 8 km: an axis-aligned ray (d = 0)
+   gave id = 2^30 and wrapped in boxT, so the slab test missed or hit at random down that row or column */
+#define RT_IDMAX QI(1<<16)
+static void rayInit(Ray*r,const q32*o,const q32*d,q32 tmax){for(int k=0;k<3;k++){r->o[k]=o[k];r->d[k]=d[k];r->id[k]=clampd(QD(QI(1),(qabs(d[k])>QEPS?d[k]:QEPS)),-RT_IDMAX,RT_IDMAX);r->oid[k]=QM(o[k],r->id[k]);}r->t=tmax;r->hit=-1;r->hb=NULL;}
 /* dynamic occluders (drones, player), refreshed every frame, shadow rays only */
 #define RT_MAXOCC 96
 static q32 occ[RT_MAXOCC][4];static int nOcc=0;
