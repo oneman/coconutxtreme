@@ -3340,6 +3340,7 @@ static Plot plots[PMAXP];static int nPlots=0;
 static int peaceBuilt=0,pWater=0,pHarv=0,pGifts=0,basket[IT_COUNT],pTgt=-1,pTgtG=-1;
 static q32 birdT=QI(1),peaceT=0,swingT=0;
 static char pPrompt[120];
+static int obTgt,obView;static void obBuild(void);static void obUse(void);static void obNext(void);static int obTarget(q32 best);static void obUpdate(q32 dt);static void obDraw(void);
 static Mesh M_PSUN,M_PCONE,M_PJAR,M_PCAN,M_PHOE;
 static const char*PLOTN[PMAXP]={"VYSHNYA","YABLUNKA","SONIASHNYK","KALYNA","BARVINOK","MALVA","CHORNOBRYVTSI","LYPA","HRUSHKA","VERBA","MAK","RUTA"};
 static const char*GNAME[16]={"KAVUN","SHAMAN","BORSCH","DIDO","TOPOL","VARENYK","OSA","HRIB","BOTSMAN","KUM","LIS","BAMBUK","DOC","ZHUK","FERMER","SOVA"};
@@ -3633,7 +3634,6 @@ static int plotOK(q32 x,q32 z,q32 hx,q32 hz){
   return hi-lo<QL(18,10);
 }
 static void critterSpawn(void);
-static int obTgt,obView;static void obBuild(void);static void obUse(void);static void obNext(void);static int obTarget(q32 best);static void obUpdate(q32 dt);static void obDraw(void);
 static int muTgt;static int muTarget(q32 best);static void muUse(int i);static void muUpdate(q32 dt);static void muDraw(void);
 static void peaceBuild(void){
   if(peaceBuilt){return;}peaceBuilt=1;
