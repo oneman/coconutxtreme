@@ -31,6 +31,10 @@
  * a beach party (DJ Kokos, a lit dance floor, a bonfire, a drum and bass soundtrack),
  * the Coconut Funworld fort with its tiki bar and dancers, and a drum and bass race.
  *
+ * In the war, J is a backpack jammer: every drone within 40 m loses its link for as long as the
+ * battery lasts (FPVs fall, droppers hang blind and fly home). From wave 3 recon planes circle
+ * high; one that watches you long enough, or hears your jammer, calls in an artillery barrage.
+ *
  * Getting droned is not the end: you wake up in PEACE. A slipgate behind one dacha leads to the
  * Chateau de Chambord, a green one behind another to the Tallwood.
  *
@@ -1310,8 +1314,8 @@ static void groundRing(q32 x,q32 z,q32 r0,q32 r1,int seg,q32 lift){
 
 /* ---------------- dynamic meshes ---------------- */
 static void peaceMeshes(void);
-static Mesh M_UNIT,M_ICO,M_OCTA,M_DISC,M_DROP,M_HEAVY,M_FPV,M_VOG,M_BOMB,M_GUN,M_PUMP,M_FLASH,M_GUN3,M_CRATE;
-static q32 ROT[3][6][4];static int nROT[3];
+static Mesh M_RECON,M_UNIT,M_ICO,M_OCTA,M_DISC,M_DROP,M_HEAVY,M_FPV,M_VOG,M_BOMB,M_GUN,M_PUMP,M_FLASH,M_GUN3,M_CRATE;
+static q32 ROT[4][6][4];static int nROT[4];
 static void buildMeshes(void){
   MB b;
   mbInit(&b,QI(32));mbBox(&b,-QL(5,10),-QL(5,10),-QL(5,10),QL(5,10),QL(5,10),QL(5,10),TX_FLAT,W1,NULL);M_UNIT=mbMesh(&b);
@@ -1345,6 +1349,18 @@ static void buildMeshes(void){
    s=b.n;mbCyl(&b,0,0,0,QL(9,100),QL(34,1000),QL(8,1000),6,TX_OLIVE,CL(QL(8,10),QL(8,10),QL(8,10)),0);mbXf(&b,s,mC(2,mT(0,-QL(4,100),QL(18,100)),mRX(M_PI/2)));}
   mbBox(&b,-QL(4,1000),QL(12,1000),-QL(9,100),QL(4,1000),QL(9,100),-QL(82,1000),TX_DRONE,CL(QL(3,10),QL(3,10),QL(3,10)),NULL);
   M_FPV=mbMesh(&b);
+  /* recon: a fixed-wing spotter, 3 m span, pale grey, camera ball under the nose, pusher prop at the tail */
+  mbInit(&b,QI(48));
+  mbBox(&b,-QL(9,100),-QL(9,100),-QL(6,10),QL(9,100),QL(8,100),QL(62,100),TX_DRONE,CL(QL(82,100),QL(84,100),QL(86,100)),NULL);
+  mbBox(&b,-QL(6,100),QL(8,100),QL(1,10),QL(6,100),QL(13,100),QL(42,100),TX_DRONE,CL(QL(6,10),QL(65,100),QL(7,10)),NULL);
+  mbBox(&b,-QL(15,10),QL(4,100),QL(2,100),QL(15,10),QL(7,100),QL(36,100),TX_DRONE,CL(QL(86,100),QL(88,100),QL(9,10)),NULL);
+  mbBox(&b,-QL(15,10),QL(4,100),QL(2,100),-QL(13,10),QL(75,1000),QL(16,100),TX_FLAT,CL(QI(1),QL(15,100),QL(1,10)),NULL);mbBox(&b,QL(13,10),QL(4,100),QL(2,100),QL(15,10),QL(75,1000),QL(16,100),TX_FLAT,CL(QL(15,100),QI(1),QL(2,10)),NULL);
+  mbBox(&b,-QL(5,10),QL(2,100),-QL(58,100),QL(5,10),QL(45,1000),-QL(4,10),TX_DRONE,CL(QL(8,10),QL(82,100),QL(84,100)),NULL);
+  mbBox(&b,-QL(15,1000),QL(4,100),-QL(6,10),QL(15,1000),QL(32,100),-QL(42,100),TX_DRONE,CL(QL(8,10),QL(82,100),QL(84,100)),NULL);
+  {const int s=b.n;mbIco(&b,QL(7,100),TX_FLAT,CL(QL(18,100),QL(2,10),QL(22,100)));mbXf(&b,s,mT(0,-QL(12,100),QL(4,10)));}
+  {const int s=b.n;mbCyl(&b,0,0,0,QL(6,100),QL(4,100),QL(25,1000),6,TX_DRONE,CL(QL(4,10),QL(4,10),QL(4,10)),1);mbXf(&b,s,mC(2,mT(0,0,-QL(6,10)),mRX(-M_PI/2)));}
+  {q32*r=ROT[3][nROT[3]++];r[0]=0;r[1]=0;r[2]=-QL(68,100);r[3]=QL(24,100);}
+  M_RECON=mbMesh(&b);
   /* munitions */
   mbInit(&b,QI(64));mbCyl(&b,0,0,-QL(6,100),QL(5,100),QL(24,1000),QL(24,1000),6,TX_OLIVE,W1,1);mbCyl(&b,0,0,-QL(1,10),-QL(6,100),QL(6,1000),QL(24,1000),6,TX_OLIVE,CL(QL(85,100),QL(85,100),QL(85,100)),0);
   for(int i=0;i<3;i++){const int st=b.n;mbBox(&b,-QL(2,1000),QL(4,100),0,QL(2,1000),QL(1,10),QL(3,100),TX_FLAT,CL(QL(9,10),QL(9,10),QL(85,100)),NULL);mbXf(&b,st,mRY(QM(QD(QI(i),QI(3)),TAU)));}M_VOG=mbMesh(&b);
@@ -1415,15 +1431,16 @@ static struct{
 #define PR QL(3,10)
 #define GRAV QI(18)
 
-enum{DT_DROP,DT_HEAVY,DT_FPV};
+enum{DT_DROP,DT_HEAVY,DT_FPV,DT_RECON};
 enum{DS_HUNT,DS_APPROACH,DS_ATTACK,DS_LEAVE,DS_FALL};
 typedef struct{q32 spd,acc,alt0,alt1;int ammo;q32 rad;int hp;q32 scale;}DCfg;
-static const DCfg DTC[3]={{QI(11),QI(9),QI(18),QI(24),2,QL(42,100),1,QL(15,10)},{QI(7),QI(5),QI(26),QI(32),2,QL(9,10),3,QI(1)},{QI(24),QI(30),QI(9),QI(13),0,QL(35,100),1,QL(15,10)}};
+static const DCfg DTC[4]={{QI(11),QI(9),QI(18),QI(24),2,QL(42,100),1,QL(15,10)},{QI(7),QI(5),QI(26),QI(32),2,QL(9,10),3,QI(1)},{QI(24),QI(30),QI(9),QI(13),0,QL(35,100),1,QL(15,10)},
+  {QI(15),QI(6),QI(36),QI(42),0,QL(12,10),2,QI(1)}};   /* recon: a fixed-wing spotter (Orlan-style) that calls in the guns */
 typedef struct{int id,type;const DCfg*cfg;q32 x,y,z,vx,vy,vz,alt;int ammo,hp,state;q32 aimT,cool;int track;q32 lastSeen,lx,lz,lvx,lvz,yaw,tilt,roll,searchA;
-  int voice,dead;q32 life,battery,errX,errZ;M34 M;}Drone;
+  int voice,dead;q32 life,battery,errX,errZ;M34 M;q32 spot,jam,turn;}Drone;   /* spot: recon's fix on you; jam: seconds inside your jammer */
 #define MAXD 48
 static Drone drones[MAXD];static int nDrones=0;
-enum{EK_VOG,EK_BOMB,EK_FPV,EK_DRONE,EK_DEMO};
+enum{EK_VOG,EK_BOMB,EK_FPV,EK_DRONE,EK_DEMO,EK_ARTY};
 typedef struct{q32 x,y,z,vx,vy,vz;int kind;q32 spin,pred[4];int hasPred,dead;}Muni;
 #define MAXM 64
 static Muni munis[MAXM];static int nMunis=0;
@@ -1556,8 +1573,8 @@ static void tryFire(void){
   if(hit&&bt<ht){
     if(frand()<clampd(QL(135,100)-bt/38,QL(35,100),QI(1))){
       hit->hp--;PL.hitT=QL(3,10);for(int i=0;i<6;i++)addPart((Part){.k=3,.x=hit->x,.y=hit->y,.z=hit->z,.vx=rnd(QI(-4),QI(4)),.vy=rnd(0,QI(4)),.vz=rnd(QI(-4),QI(4)),.life=QL(5,10),.max=QL(5,10),.size=QL(6,100)});
-      if(hit->hp<=0){hit->state=DS_FALL;kills++;const int pts=hit->type==DT_FPV?150:hit->type==DT_HEAVY?300:100;score+=QI(pts);char b[64];
-        snprintf(b,sizeof b,"%s +%d",hit->type==DT_FPV?"FPV DOWN":hit->type==DT_HEAVY?"HEXACOPTER DOWN":"DRONE DOWN",pts);toast(b,0xff7dff8a,QL(22,10));}
+      if(hit->hp<=0){hit->state=DS_FALL;kills++;const int pts=hit->type==DT_FPV?150:hit->type==DT_HEAVY?300:hit->type==DT_RECON?250:100;score+=QI(pts);char b[64];
+        snprintf(b,sizeof b,"%s +%d",hit->type==DT_FPV?"FPV DOWN":hit->type==DT_HEAVY?"HEXACOPTER DOWN":hit->type==DT_RECON?"RECON DRONE DOWN":"DRONE DOWN",pts);toast(b,0xff7dff8a,QL(22,10));}
       else toast("HIT",0xffff9a1f,QL(8,10));
     }
   }
@@ -1616,9 +1633,80 @@ static void dropMuni(Drone*d){
   predictImpact(m,m->pred);m->hasPred=1;d->ammo--;d->aimT=0;d->cool=QL(26,10);newErr(d);if(d->ammo<=0)d->state=DS_LEAVE;
   const q32 hd=hyp2(m->pred[0]-PL.x,m->pred[2]-PL.z);if(hd<QI(35))sndWhistle(m->pred[3],panOf(m->x,m->z),hd);
 }
+/* ---------------- electronic warfare (J), recon drones and the guns ----------------
+   J switches on the jammer on your back. Every drone within EW_R of you loses its video link: an FPV tumbles out of
+   the sky, a dropper hangs blind and then flies home, the hexacopter's hardened link lasts a little longer. The
+   battery gives about 8 s and charges back slowly, and while it radiates any recon drone within EWDF can
+   direction-find you, under a roof or not.
+   Recon drones (from wave 3) are fixed-wing spotters that circle high. One that keeps its camera on you long enough
+   calls in a fire mission: guns thump far off to the east, and a few seconds later shells come down around where it
+   last saw you, leading your run, each with the usual red ring where it will land. */
+#define EW_R QI(40)
+#define EWDF QI(180)
+static int ewOn=0;static q32 ewCharge=QI(100),ewBuzz=0,reconT=QI(30);
+typedef struct{q32 t,x,z;}ArtyShot;
+static ArtyShot arty[12];static int nArty=0;
+static void ewToggle(void){
+  if(peace||inCh||gstate!=GS_PLAY||!PL.alive)return;
+  if(ewOn){ewOn=0;toast("JAMMER OFF",0xff9fd8ff,QL(12,10));return;}
+  if(ewCharge<QI(20)){toast("JAMMER RECHARGING",0xffff9a1f,QL(12,10));return;}
+  ewOn=1;toast("JAMMER ON \xc2\xb7 RECON CAN HEAR IT",0xff9fd8ff,QL(16,10));
+}
+static void updateEW(q32 dt){
+  if(!PL.alive)ewOn=0;
+  if(ewOn){ewCharge-=dt*12;ewBuzz-=dt;
+    if(ewBuzz<=0){ewBuzz=QL(2,10);sndNoise(0,QL(22,100),FT_BP,QI(2200)+QM(frand(),QI(900)),QL(9,10),QL(3,100),0,0);sndTone(0,QL(2,10),OSC_SQUARE,QI(117),QI(117),QL(12,1000),0,0);}
+    if(ewCharge<=0){ewCharge=0;ewOn=0;toast("JAMMER BATTERY FLAT",0xffff9a1f,QL(18,10));}}
+  else ewCharge=mind(QI(100),ewCharge+dt*5);
+}
+/* 1 while this drone's link is jammed; past its limit it gives up (an FPV falls, the others fly home) */
+static int ewJam(Drone*d){
+  if(d->jam<=0)return 0;
+  if(d->type==DT_FPV){if(d->state!=DS_FALL&&d->jam>QL(4,10)){d->state=DS_FALL;kills++;score+=QI(75);toast("FPV JAMMED +75",0xff7dff8a,QL(22,10));}return 1;}
+  const q32 give=d->type==DT_HEAVY?QI(5):d->type==DT_RECON?QI(2):QL(25,10);
+  if(d->state!=DS_LEAVE&&d->jam>give){d->state=DS_LEAVE;const int pts=d->type==DT_RECON?120:d->type==DT_HEAVY?80:50;score+=QI(pts);char b[64];
+    snprintf(b,sizeof b,"%s JAMMED \xc2\xb7 FLYING HOME +%d",d->type==DT_RECON?"RECON":d->type==DT_HEAVY?"HEXACOPTER":"DRONE",pts);toast(b,0xff9fd8ff,QL(22,10));}
+  return 1;
+}
+static void callArty(q32 x,q32 z){
+  const int n=2+wave/2>5?5:2+wave/2;const q32 sp=maxd(QI(4),QI(10)-wave*QL(5,10));
+  toast("RECON HAS YOUR POSITION \xc2\xb7 ARTILLERY INBOUND",0xffff3b30,QL(3,1));
+  for(int i=0;i<n&&nArty<12;i++){ArtyShot*a=&arty[nArty++];a->t=QI(3)+i*QL(7,10);a->x=clampd(x+rnd(-sp,sp),QI(2),QI(WORLD-2));a->z=clampd(z+rnd(-sp,sp),QI(2),QI(WORLD-2));
+    /* the guns, far to the east */
+    const q32 d=QL(9,10)+i*QL(7,10);sndNoise(d,QL(9,10),FT_LP,QI(260),QL(7,10),QL(2,10),QL(6,10),QI(60));sndTone(d,QL(6,10),OSC_SINE,QI(55),QI(30),QL(16,100),QL(6,10),0);}
+}
+static void updateArty(q32 dt){
+  for(int i=0;i<nArty;i++){ArtyShot*a=&arty[i];a->t-=dt;if(a->t>0||nMunis>=MAXM)continue;
+    /* 2.6 s out it comes down steeply from the east, so its ring shows that long before it lands */
+    const q32 tf=QL(26,10),vy=-QI(20),g=surfaceH(a->x,a->z);
+    Muni*m=&munis[nMunis++];memset(m,0,sizeof*m);m->kind=EK_ARTY;m->vx=-QI(12);m->vy=vy;m->x=a->x+12*tf;m->z=a->z;m->y=g-QM(vy,tf)+QM(QL(49,10),QM(tf,tf));
+    predictImpact(m,m->pred);m->hasPred=1;const q32 hd=hyp2(m->pred[0]-PL.x,m->pred[2]-PL.z);if(hd<QI(60))sndWhistle(m->pred[3],panOf(m->x,m->z),hd/2);
+    arty[i]=arty[--nArty];i--;}
+}
+static void updRecon(Drone*d,q32 dt){
+  const DCfg*c=d->cfg;d->cool-=dt;d->life+=dt;
+  const int jm=ewJam(d);int sees=0;
+  if(!jm&&gstate==GS_PLAY&&PL.alive&&!PL.hidden){const q32 r=QM(PL.detect,QL(15,10)),dx=d->x-PL.x,dz=d->z-PL.z;sees=QM(dx,dx)+QM(dz,dz)<QM(r,r);}
+  const int df=!jm&&ewOn&&hyp2(d->x-PL.x,d->z-PL.z)<EWDF;
+  if(sees||df){d->track=1;d->lastSeen=gameT;d->lx=PL.x+(sees?0:rnd(QI(-6),QI(6)));d->lz=PL.z+(sees?0:rnd(QI(-6),QI(6)));d->lvx=PL.vx;d->lvz=PL.vz;}
+  else if(gameT-d->lastSeen>QI(6))d->track=0;
+  if(d->state!=DS_LEAVE&&(sees||df))d->spot+=QM(dt,sees&&df?QL(16,10):sees?QI(1):QL(7,10));else d->spot=maxd(0,d->spot-QM(dt,jm?QI(3):QL(5,10)));
+  const q32 need=maxd(QL(25,10),QI(5)-wave*QL(25,100));d->spot=mind(d->spot,need);
+  if(d->state!=DS_LEAVE&&d->spot>=need&&d->cool<=0){callArty(d->lx+QM(d->lvx,QI(2)),d->lz+QM(d->lvz,QI(2)));d->spot=0;d->cool=QI(15);}
+  q32 tx,tz;
+  if(d->state==DS_LEAVE){const q32 ax=d->x-PL.x,az=d->z-PL.z;q32 l=hyp2(ax,az);if(l==0)l=QI(1);tx=d->x+QD(ax,l)*40;tz=d->z+QD(az,l)*40;if(l>QI(170))d->dead=1;}
+  else{if(!d->track){d->lx+=QM(PL.x-d->lx,dt/20);d->lz+=QM(PL.z-d->lz,dt/20);}   /* surveying: the orbit wanders over your sector */
+    const q32 a=qatan2(d->x-d->lx,d->z-d->lz)+QL(6,10);tx=d->lx+qsin(a)*32;tz=d->lz+qcos(a)*32;}
+  steer(d,tx,terrainH(d->x,d->z)+d->alt+(d->state==DS_LEAVE?QI(10):0),tz,c->spd,c->acc,dt);
+  /* a plane can't hover: hold flying speed */
+  const q32 hs=hyp2(d->vx,d->vz),vmin=QI(11);
+  if(hs<QL(1,10)){d->vx=QM(qsin(d->yaw),vmin);d->vz=QM(qcos(d->yaw),vmin);}else if(hs<vmin){d->vx=QM(d->vx,QD(vmin,hs));d->vz=QM(d->vz,QD(vmin,hs));}
+  if(d->life>QI(180)&&d->state!=DS_LEAVE)d->state=DS_LEAVE;
+}
 static void updDropper(Drone*d,q32 dt){
   const DCfg*c=d->cfg;d->cool-=dt;d->life+=dt;
-  const int sees=canSee(d);
+  const int jm=ewJam(d),sees=!jm&&canSee(d);
+  if(jm&&d->state!=DS_LEAVE){d->track=0;d->aimT=0;steer(d,d->x,d->y,d->z,c->spd,c->acc,dt);return;}   /* link lost: it hangs there blind */
   if(sees){d->track=1;d->lastSeen=gameT;d->lx=PL.x;d->lz=PL.z;d->lvx=PL.vx;d->lvz=PL.vz;}else if(gameT-d->lastSeen>QL(35,10))d->track=0;
   q32 tx,ty,tz;
   if(d->state==DS_LEAVE){const q32 ax=d->x-PL.x,az=d->z-PL.z;q32 l=hyp2(ax,az);if(l==0)l=QI(1);tx=d->x+QD(ax,l)*40;tz=d->z+QD(az,l)*40;ty=terrainH(d->x,d->z)+d->alt+QI(10);if(l>QI(130))d->dead=1;}
@@ -1635,6 +1723,7 @@ static void updDropper(Drone*d,q32 dt){
 static void explodeAt(q32 x,q32 y,q32 z,int kind);
 static void updFPV(Drone*d,q32 dt){
   d->battery-=dt;if(d->battery<=0){d->state=DS_FALL;return;}
+  ewJam(d);if(d->state==DS_FALL)return;
   if(solidAt(d->x,d->y,d->z)||inCanopy(d->x,d->y,d->z)){d->dead=1;explodeAt(d->x,maxd(d->y,surfaceH(d->x,d->z)),d->z,EK_FPV);return;}
   if(gstate==GS_PLAY&&PL.alive&&hyp3(PL.x-d->x,PL.y+QI(1)-d->y,PL.z-d->z)<QL(15,10)){d->dead=1;explodeAt(d->x,d->y,d->z,EK_FPV);return;}
   const int sees=canSee(d);if(sees){d->track=1;d->lastSeen=gameT;d->lx=PL.x;d->lz=PL.z;}
@@ -1662,11 +1751,15 @@ static void updateDrones(q32 dt){
     if(d->state==DS_FALL)fallUpdate(d,dt);
     else if(peace){const q32 ax=d->x-PL.x,az=d->z-PL.z;q32 l=hyp2(ax,az);if(l<QL(1,100))l=QI(1);d->state=d->type==DT_FPV?DS_APPROACH:DS_LEAVE;d->aimT=0;
       steer(d,d->x+QD(ax,l)*40,terrainH(d->x,d->z)+d->alt+QI(18),d->z+QD(az,l)*40,QI(d->type==DT_FPV?20:14),QI(12),dt);if(l>QI(140))d->dead=1;}
-    else if(d->type==DT_FPV)updFPV(d,dt);else updDropper(d,dt);
+    else{if(ewOn&&hyp3(d->x-PL.x,d->y-PL.y,d->z-PL.z)<EW_R)d->jam+=dt;else d->jam=maxd(0,d->jam-dt);
+      if(d->type==DT_FPV)updFPV(d,dt);else if(d->type==DT_RECON)updRecon(d,dt);else updDropper(d,dt);}
     if(d->dead)continue;
     d->x+=QM(d->vx,dt);d->y+=QM(d->vy,dt);d->z+=QM(d->vz,dt);
     const q32 hs=hyp2(d->vx,d->vz);
     if(d->state==DS_FALL){d->yaw+=dt*9;d->tilt+=dt*2;}
+    else if(d->type==DT_RECON){const q32 ny=qatan2(d->vx,d->vz),tr=QD(wrapA(ny-d->yaw),maxd(dt,QL(1,1000)));d->yaw=ny;d->turn+=QM(tr-d->turn,mind(QI(1),dt*3));
+      d->roll=clampd(-QM(d->turn,QL(7,10)),-QL(7,10),QL(7,10));   /* bank into the turn */d->tilt=clampd(-qatan2(d->vy,maxd(hs,QI(1))),-QL(3,10),QL(3,10));
+      const q32 g=terrainH(d->x,d->z)+QI(8);if(d->y<g){d->y=g;if(d->vy<0)d->vy=0;}}
     else if(d->type==DT_FPV){d->yaw=qatan2(d->vx,d->vz);d->tilt=QM(qatan2(-d->vy,maxd(hs,QL(1,10))),QL(9,10))+QL(35,100);d->roll=0;}
     else{if(hs>QL(4,10))d->yaw+=QM(wrapA(qatan2(d->vx,d->vz)-d->yaw),mind(QI(1),QM(dt,QL(25,10))));d->tilt=clampd(QM(hs,QL(3,100)),0,QL(4,10))+QM(qsin(QM(gameT,QL(23,10))+QI(d->id)),QL(3,100));d->roll=QM(qsin(QM(gameT,QL(17,10))+QI(d->id*2)),QL(4,100));
       const q32 g=terrainH(d->x,d->z)+QI(5);if(d->y<g){d->y=g;if(d->vy<0)d->vy=0;}}
@@ -1680,14 +1773,16 @@ static void updateMunis(q32 dt){
   int j=0;for(int i=0;i<nMunis;i++){if(munis[i].dead)continue;if(j!=i)munis[j]=munis[i];j++;}nMunis=j;
 }
 static void director(q32 dt){
-  int nD=0,nH=0,nF=0;for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead)continue;if(d->type==DT_FPV)nF++;else{nD++;if(d->type==DT_HEAVY)nH++;}}
+  int nD=0,nH=0,nF=0,nR=0;for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead)continue;if(d->type==DT_FPV)nF++;else if(d->type==DT_RECON)nR++;else{nD++;if(d->type==DT_HEAVY)nH++;}}
+  updateEW(dt);updateArty(dt);
+  if(wave>=3){reconT-=dt;if(reconT<=0){if(nR<(wave>=6?2:1))spawnDrone(DT_RECON,0,0,0);reconT=maxd(QI(25),rnd(QI(40),QI(60))-wave*2);}}
   const int maxD=QT(mind(QI(5),QI(1)+qfloor((wave-1)*QL(8,10))+QI((gameT>QI(60)?1:0))));
   spawnT-=dt;if(spawnT<=0){if(nD<maxD)spawnDrone(wave>=4&&nH==0&&frand()<QL(35,100)?DT_HEAVY:DT_DROP,0,0,0);spawnT=maxd(QL(35,10),rnd(QI(7),QI(11))-wave*QL(6,10));}
   if(wave>=2){fpvT-=dt;if(fpvT<=0){if(QI(nF)<mind(QI(3),qfloor(QD(QI(wave),QI(2)))))spawnDrone(DT_FPV,0,0,0);fpvT=maxd(QI(6),rnd(QI(14),QI(22))-wave*QL(15,10));}}
 }
 
 /* ---------------- explosions & particles ---------------- */
-static const struct{q32 r,d,fx;}EXP[5]={{QL(55,10),QI(110),QI(1)},{QI(9),QI(170),QL(18,10)},{QL(48,10),QI(130),QL(11,10)},{QI(3),QI(45),QL(6,10)},{QI(4),0,QI(1)}};
+static const struct{q32 r,d,fx;}EXP[6]={{QL(55,10),QI(110),QI(1)},{QI(9),QI(170),QL(18,10)},{QL(48,10),QI(130),QL(11,10)},{QI(3),QI(45),QL(6,10)},{QI(4),0,QI(1)},{QI(9),QI(150),QL(2,1)}};
 static int losBlocked(q32 x0,q32 y0,q32 z0,q32 x1,q32 y1,q32 z1){const q32 d=hyp3(x1-x0,y1-y0,z1-z0);const int n=QT(qceil(QD(d,QL(45,100))));
   for(int i=1;i<n;i++){const q32 t=QI(i)/n;if(QM(d,(QI(1)-t))<QL(5,10))break;if(solidAt(x0+QM((x1-x0),t),y0+QM((y1-y0),t),z0+QM((z1-z0),t)))return 1;}return 0;}
 static void explodeAt(q32 x,q32 y,q32 z,int kind){
@@ -1752,6 +1847,7 @@ static void resetGame(void){
   PL.x=spawnX;PL.z=spawnZ;PL.hp=QI(100);PL.stam=QI(100);PL.grounded=1;PL.alive=1;PL.ammo=6;PL.reserve=24;PL.shotT=QI(9);PL.ledgeTop=-QHUGE;PL.ledgeT=QI(-9);PL.ledgeDir[1]=QI(1);PL.ccT=QI(-9);PL.detect=QI(64);
   PL.y=groundAt(PL.x,PL.z,-QHUGE);PL.ecam=PL.y+QL(162,100);
   gameT=0;score=0;wave=1;kills=0;cps=0;spawnT=QI(5);fpvT=QI(16);lastPoi=-1;shake=0;flashT=0;
+  ewOn=0;ewCharge=QI(100);nArty=0;reconT=QI(30);
   peaceReset();
   nextObjective();
 }
@@ -2037,7 +2133,7 @@ static void sndCheckpoint(void){sndTone(0,QL(9,100),OSC_SQUARE,QI(880),QI(880),Q
 static int makeVoice(int type){
   int id=-1;pthread_mutex_lock(&AU.mu);
   for(int k=0;k<MAXDV;k++)if(!AU.dv[k].on){DVoice*v=&AU.dv[k];uint32_t gen=v->gen+1;memset(v,0,sizeof*v);v->gen=gen;v->on=1;
-    v->base=QI(type==DT_FPV?310:type==DT_HEAVY?95:170);v->f=v->ft=v->base;v->lf=v->lft=QI(1200);v->ph2=QL(37,100);id=k|(int)((gen&0xffff)<<8);break;}
+    v->base=QI(type==DT_FPV?310:type==DT_HEAVY?95:type==DT_RECON?128:170);v->f=v->ft=v->base;v->lf=v->lft=QI(1200);v->ph2=QL(37,100);id=k|(int)((gen&0xffff)<<8);break;}
   pthread_mutex_unlock(&AU.mu);return id;
 }
 static DVoice*dvOf(int id){if(id<0)return NULL;DVoice*v=&AU.dv[id&0xff];if(!v->on||(v->gen&0xffff)!=(uint32_t)((id>>8)&0xffff))return NULL;return v;}
@@ -2099,7 +2195,7 @@ static void drawViewModel(void){
   if(PL.flash>0)drawMeshO(&M_FLASH,mMul(M,mT(0,QL(13,1000),QL(58,100))),DO(.cam=1,.lit=1,.blend=2,.two=1,.tint=FT));
   ZS=QI(1);NOFOG=0;
 }
-static const Mesh*droneMesh(int t){return t==DT_FPV?&M_FPV:t==DT_HEAVY?&M_HEAVY:&M_DROP;}
+static const Mesh*droneMesh(int t){return t==DT_FPV?&M_FPV:t==DT_HEAVY?&M_HEAVY:t==DT_RECON?&M_RECON:&M_DROP;}
 static void drawDynamic(void){
   for(int i=0;i<nDrones;i++){
     Drone*d=&drones[i];const q32 s=d->cfg->scale;d->M=mC(5,mT(d->x,d->y,d->z),mRY(d->yaw),mRX(d->tilt),mRZ(d->roll),mS(s,s,s));
@@ -2107,7 +2203,7 @@ static void drawDynamic(void){
     if(d->ammo>0&&d->type!=DT_FPV)drawMesh(d->type==DT_HEAVY?&M_BOMB:&M_VOG,mMul(d->M,mT(0,d->type==DT_HEAVY?-QL(15,100):-QL(7,100),0)));
   }
   setWire(QI(255),QI(120),QI(60));
-  for(int i=0;i<nMunis;i++){const Muni*m=&munis[i];const q32 s=m->kind==EK_BOMB?QL(14,10):QL(22,10);drawMesh(m->kind==EK_BOMB?&M_BOMB:&M_VOG,mC(3,mT(m->x,m->y,m->z),mRY(m->spin),mS(s,s,s)));}
+  for(int i=0;i<nMunis;i++){const Muni*m=&munis[i];const q32 s=m->kind==EK_BOMB?QL(14,10):m->kind==EK_ARTY?QL(24,10):QL(22,10);drawMesh(m->kind==EK_VOG?&M_VOG:&M_BOMB,mC(3,mT(m->x,m->y,m->z),mRY(m->spin),mS(s,s,s)));}
   if(OBJ.on&&gstate!=GS_MENU){setWire(QI(255),QI(230),QI(80));drawMesh(&M_CRATE,mC(2,mT(OBJ.x,surfaceH(OBJ.x,OBJ.z),OBJ.z),mRY(QM(gameT,QL(5,10)))));}
   setWire(QI(200),QI(200),QI(200));
   for(int i=0;i<nParts;i++){
@@ -2131,11 +2227,14 @@ static void drawBlended(void){
   /* rotor blur discs + ground shadows (darken), impact rings (additive) */
   for(int i=0;i<nDrones;i++){
     const Drone*d=&drones[i];
-    for(int k=0;k<nROT[d->type];k++){const q32*r=ROT[d->type][k];drawMeshO(&M_DISC,mMul(d->M,mRaw(r[3],0,0,r[0],0,QI(1),0,r[1],0,0,r[3],r[2])),DO(.blend=1,.two=1,.lit=1));}
+    for(int k=0;k<nROT[d->type];k++){const q32*r=ROT[d->type][k];   /* the recon's pusher prop spins in the upright plane */
+      drawMeshO(&M_DISC,mMul(d->M,d->type==DT_RECON?mRaw(r[3],0,0,r[0],0,0,r[3],r[1],0,QI(1),0,r[2]):mRaw(r[3],0,0,r[0],0,QI(1),0,r[1],0,0,r[3],r[2])),DO(.blend=1,.two=1,.lit=1));}
     if(MODE!=RTM){setMat(TX_FLAT,QI(1),QI(1),QI(1),QI(1),1,1);groundDisc(d->x,d->z,QM(QL(35,100),d->cfg->scale)+(d->type==DT_HEAVY?QL(5,10):QL(2,10)),8,QL(8,100));}
   }
   for(int i=0;i<nMunis;i++){const Muni*m=&munis[i];if(!m->hasPred)continue;const q32*p=m->pred;setMat(TX_FLAT,QI(1),QI(1),QI(1),QI(1),1,1);groundDisc(p[0],p[2],QL(45,100)+QM(QL(6,10),(QI(1)-clampd(QD(p[3],QL(25,10)),0,QI(1)))),8,QL(1,10));
     const q32 er=EXP[m->kind].r,pulse=QL(55,100)+QM(QL(45,100),qsin(gameT*18));setMat(TX_FLAT,QM(QL(9,10),pulse),QM(QL(1,10),pulse),QL(6,100),QI(1),2,1);groundRing(p[0],p[2],er-QL(22,100),er,24,QL(12,100));}
+  if(ewOn&&!peace)for(int k=0;k<2;k++){   /* the jammer's reach, pulsing out from you */
+    const q32 f=qmod(QM(gameT,QL(8,10))+k*QL(5,10),QI(1)),r=QI(4)+QM(EW_R-QI(4),f),a=QM(QI(1)-f,QL(45,100));setMat(TX_FLAT,QM(QL(25,100),a),QM(QL(7,10),a),a,QI(1),2,1);groundRing(PL.x,PL.z,maxd(0,r-QL(35,100)),r,40,QL(15,100));}
   for(int i=0;i<nParts;i++){const Part*p=&parts[i];if(p->k==5){const q32 age=QI(1)-QD(p->life,p->max);setMat(TX_FLAT,QI(1),QI(1),QI(1),QI(1),1,1);const q32 r=QM(p->size,(QL(3,10)+QM(age,QL(9,10))));groundRing(p->x,p->z,QM(r,QL(7,10)),r,16,QL(1,10));}}
   if(thirdPerson&&gstate!=GS_MENU&&MODE!=RTM){setMat(TX_FLAT,QI(1),QI(1),QI(1),QI(1),1,1);groundDisc(PL.x,PL.z,QL(45,100),8,QL(6,100));}
 }
@@ -9519,7 +9618,7 @@ static void togglePeace(void){
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
     if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();obBuild();pMeadows();}beachBuild();mcBuild();afBuild();sgSetup();tgSetup();
-    nMunis=0;OBJ.on=0;PL.reload=0;birdT=QL(5,10);pSit=0;
+    nMunis=0;nArty=0;ewOn=0;OBJ.on=0;PL.reload=0;birdT=QL(5,10);pSit=0;
     toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));toast("F1 STREET CIRCUIT ON THE SOUTH COAST \xc2\xb7 SOFT TYRES \xc2\xb7 THE MONACO GRAND PRIX",0xffff3b30,QI(4));toast("A MUSEUM OF OLIVER HEAVISIDE AND RICHARD D JAMES STANDS IN THE MIDDLE OF THE STEPPE",0xffffd27a,QI(4));
     if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,QI(4));}
     if(tgPlot>=0){char b[96];snprintf(b,sizeof b,"A GREEN SLIPGATE BEHIND %s: THE TALLWOOD",plots[tgPlot].n);toast(b,0xffa8f0b0,QI(4));}
@@ -10842,7 +10941,7 @@ static void drawHUD(void){
   /* drone detector brackets */
   if(!peace)for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead||d->state==DS_FALL)continue;const q32 dist=hyp3(d->x-CX,d->y-CY,d->z-CZ);if(dist>QI(80))continue;q32 pp[3];if(!projectPt(d->x,d->y,d->z,pp))continue;
     const q32 X=QM(pp[0]/W,w),Y=QM(pp[1]/H,h);if(X<0||X>w||Y<0||Y>h)continue;const q32 r=maxd(9*s,QM(QD(QM(QM(QM(d->cfg->rad,d->cfg->scale),QL(16,10)),FOC),pp[2]),(w/W)));
-    const uint32_t col=d->type==DT_FPV?HEX(0xff9a1f):d->type==DT_HEAVY?HEX(0xff2d55):HEX(0xff3b30);bracket(X,Y,r,col);snprintf(b,sizeof b,"%s%dm",d->type==DT_FPV?"FPV ":"",(int)QT(jsround(dist)));txt(b,X,Y+r+13*s,col,11*s,AL_CENTER);}
+    const uint32_t col=d->jam>0?HEX(0x9fd8ff):d->type==DT_FPV?HEX(0xff9a1f):d->type==DT_HEAVY?HEX(0xff2d55):d->type==DT_RECON?HEX(0xd6dde6):HEX(0xff3b30);bracket(X,Y,r,col);snprintf(b,sizeof b,"%s%dm",d->type==DT_FPV?"FPV ":d->type==DT_RECON?"RECON ":"",(int)QT(jsround(dist)));txt(b,X,Y+r+13*s,col,11*s,AL_CENTER);}
   /* crosshair */
   const q32 cx=w/2,cy=h/2,a=6*s,bb=maxd(QL(15,10),2*s),gp=5*s;const uint32_t wc=RGBA(255,255,255,QL(85,100));
   fillRect(cx-gp-a,cy-bb/2,a,bb,wc);fillRect(cx+gp,cy-bb/2,a,bb,wc);fillRect(cx-bb/2,cy-gp-a,bb,a,wc);fillRect(cx-bb/2,cy+gp,bb,a,wc);
@@ -10855,7 +10954,7 @@ static void drawHUD(void){
   for(int deg=0;deg<360;deg+=15){const q32 an=wrapA(deg*M_PI/180-PL.yaw);if(qabs(an)>span/2)continue;const q32 x=c0+QM(QD(an,(span/2)),cw)/2;const int maj=deg%45==0;
     fillRect(x-s,y0-(maj?12:6)*s,2*s,(maj?10:5)*s,maj?HEX(0xffffff):RGBA(255,255,255,QL(45,100)));if(maj)txt(CP[deg/45],x,y0+10*s,deg==0?HEX(0xffd400):HEX(0xdddddd),11*s,AL_CENTER);}
   if(!peace)for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(d->dead)continue;const q32 dist=hyp2(d->x-PL.x,d->z-PL.z);if(dist>QI(95))continue;
-    const q32 an=wrapA(qatan2(d->x-PL.x,d->z-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0+20*s,5*s,0,d->type==DT_FPV?HEX(0xff9a1f):HEX(0xff3b30));}
+    const q32 an=wrapA(qatan2(d->x-PL.x,d->z-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0+20*s,5*s,0,d->type==DT_FPV?HEX(0xff9a1f):d->type==DT_RECON?HEX(0xd6dde6):HEX(0xff3b30));}
   if(OBJ.on){const q32 an=wrapA(qatan2(OBJ.x-PL.x,OBJ.z-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x7dff8a));
     snprintf(b,sizeof b,"\xe2\x96\xb6 %s  %dm",OBJ.n,(int)QT(jsround(hyp2(OBJ.x-PL.x,OBJ.z-PL.z))));txt(b,c0,y0+44*s,HEX(0x7dff8a),14*s,AL_CENTER);}
   if(inCh){chHUD(c0,y0,cw,span);goto toasts;}
@@ -10871,6 +10970,11 @@ static void drawHUD(void){
   txt(stt,16*s,h-78*s,stc,16*s,AL_LEFT);txt(b,110*s,h-78*s,HEX(0xcfc8a8),12*s,AL_LEFT);
   bar(16*s,h-62*s,220*s,14*s,PL.hp/100,PL.hp>QI(35)?HEX(0x5fd35f):HEX(0xff4433));snprintf(b,sizeof b,"%d",(int)QT(qceil(PL.hp)));txt(b,246*s,h-50*s,HEX(0xe8e4d2),14*s,AL_LEFT);
   bar(16*s,h-38*s,220*s,8*s,PL.stam/100,PL.exhausted?HEX(0x9a7d22):HEX(0xffd400));
+  /* jammer charge, and how close a recon drone is to a fix on you */
+  {const q32 bw=116*s,bx=w-20*s-bw,by=h-112*s;bar(bx,by,bw,8*s,ewCharge/100,ewOn?HEX(0x9fd8ff):ewCharge<QI(20)?HEX(0x9a7d22):HEX(0x5f7f99));
+    txt(ewOn?"JAMMING":"J JAMMER",bx-8*s,by+8*s,ewOn?HEX(0x9fd8ff):HEX(0xb9b39a),12*s,AL_RIGHT);}
+  {q32 fix=0;const q32 need=maxd(QL(25,10),QI(5)-wave*QL(25,100));for(int i=0;i<nDrones;i++){const Drone*d=&drones[i];if(!d->dead&&d->type==DT_RECON&&d->state!=DS_FALL)fix=maxd(fix,QD(d->spot,need));}
+    if(fix>QL(3,100)){const q32 bw=200*s,bx=w/2-bw/2,by=QM(h,QL(3,10))+64*s;txt("RECON IS WATCHING \xe2\x80\x94 GET UNDER COVER",w/2,by-6*s,HEX(0xd6dde6),14*s,AL_CENTER);bar(bx,by,bw,6*s,fix,fix>QL(7,10)?HEX(0xff3b30):HEX(0xff9a1f));}}
   /* ammo */
   const q32 ax=w-20*s,ay=h-24*s;
   for(int i=0;i<6;i++){const q32 x=ax-(6-i)*16*s;fillRect(x,ay-24*s,11*s,24*s,i<PL.ammo?HEX(0xd8382a):RGBA(255,255,255,QL(15,100)));if(i<PL.ammo)fillRect(x,ay-6*s,11*s,6*s,HEX(0xd9b45a));}
@@ -10889,7 +10993,7 @@ static void drawHUD(void){
   /* toasts */
   for(int i=0;i<nToasts;i++){gAlpha=mind(QI(1),QD(toasts[i].t,QL(4,10)));txt(toasts[i].s,w/2,QM(h,QL(64,100))+i*24*s,toasts[i].c,17*s,AL_CENTER);gAlpha=QI(1);}
   if(gameT<QI(14)&&PL.inTrench)txt("In a trench: SPACE against the wall to climb out",w/2,QM(h,QL(78,100)),HEX(0xe8e4d2),14*s,AL_CENTER);
-  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-5] renderer  [ ] res  V cam  P peace  M mute",MODES[MODE],W,H,fps,triCount);
+  snprintf(b,sizeof b,"%s %d\xc3\x97%d \xc2\xb7 %dfps \xc2\xb7 %d tris \xc2\xb7 [1-5] renderer  [ ] res  V cam  J jam  P peace  M mute",MODES[MODE],W,H,fps,triCount);
   txt(b,w/2,h-8*s,RGBA(230,226,200,QL(5,10)),11*s,AL_CENTER);
 }
 
@@ -10976,7 +11080,8 @@ static q32 menuLayout(q32 m,int draw){
   y+=10*m;
   {const q32 fs=13*m,lh=QM(fs,QL(16,10));
     y+=richText("Listen for the buzz. When a drone parks overhead and a red ring hits the dirt, *change direction* \xe2\x80\x94 it leads your run.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);
-    y+=richText("Tree lines and dugouts hide you. Trenches stop shrapnel. Reach the green smoke.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);}
+    y+=richText("Tree lines and dugouts hide you. Trenches stop shrapnel. Reach the green smoke.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);
+    y+=richText("*J* jams every drone within 40 m for a few seconds \xe2\x80\x94 but the high recon plane hears it and calls in the guns.",cx,by+y,fs,lh,innerW,HEX(0x9aa585),HEX(0xffd400),draw);}
   y+=20*m;
   boxH=y;return y;
 }
@@ -11112,6 +11217,7 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
     case 'v':if(!rep)thirdPerson=!thirdPerson;break;
     case 'm':if(!rep)toggleMute();break;
     case 'c':if(!rep&&gstate==GS_PLAY)PL.crouch=!PL.crouch;break;
+    case 'j':if(!rep)ewToggle();break;
     case 'r':if(gstate==GS_PLAY){if(peace){if(!rep)peaceEat();}else startReload();}break;
     case ' ':if(!rep)PL.jumpBuf=QL(18,100);break;
     case XK_Return:case XK_KP_Enter:if(gstate!=GS_PLAY&&ovVisible)goAction();break;
