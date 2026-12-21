@@ -222,8 +222,11 @@ static inline int clampi(int v,int a,int b){return v<a?a:v>b?b:v;}
 static inline q32 lerp(q32 a,q32 b,q32 t){return a+QM((b-a),t);}
 static inline q32 maxd(q32 a,q32 b){return a>b?a:b;}
 static inline q32 mind(q32 a,q32 b){return a<b?a:b;}
-static inline q32 hyp2(q32 a,q32 b){return qsqrt(QM(a,a)+QM(b,b));}
-static inline q32 hyp3(q32 a,q32 b,q32 c){return qsqrt(QM(a,a)+QM(b,b)+QM(c,c));}
+/* lengths: the squares are summed in 128 bits; past 2^31 (a vector over about 46 km, which the Tallwood's far points and the jet reach) the sum
+   no longer fits a q32, so the vector is scaled to its largest component first instead of wrapping. Below that the result is bit for bit the same. */
+static q32 hypBig(q32 a,q32 b,q32 c){const q32 m=qmax(qabs(a),qmax(qabs(b),qabs(c)));const q32 x=QD(a,m),y=QD(b,m),z=QD(c,m);return QM(qsqrt(QM(x,x)+QM(y,y)+QM(z,z)),m);}
+static inline q32 hyp3(q32 a,q32 b,q32 c){const __int128 t=(((__int128)a*a)>>32)+(((__int128)b*b)>>32)+(((__int128)c*c)>>32);return t<=INT64_MAX?qsqrt((q32)t):hypBig(a,b,c);}
+static inline q32 hyp2(q32 a,q32 b){return hyp3(a,b,0);}
 /* bring a vector's largest component to 1 before hyp3: the cross product of a big triangle's edges is thousands of square metres, its square wraps
    past 2^31, and the "unit" normal came out 65536 long (a white firefly in RAYTRACE, wrong light in LUSH) */
 static inline void nrmScale(q32*x,q32*y,q32*z){const q32 m=qmax(qabs(*x),qmax(qabs(*y),qabs(*z)));if(m>0){*x=QD(*x,m);*y=QD(*y,m);*z=QD(*z,m);}}
@@ -572,18 +575,23 @@ static void setMat(int tex,q32 tr,q32 tg,q32 tb,q32 L,int blend,int two){setMatJ
 static void setWire(q32 r,q32 g,q32 b){WR=r;WG=g;WB=b;}
 static inline int tex5(q32 v){return (int)QT(v)&31;}
 
+/* a gradient across the triangle, (d1*b - d2*c) / area: the two products are taken in 128 bits and the result saturates, because a vertex just past
+   the near plane can carry a huge u/z or v/z and the difference wrapped (wrong texture smeared over that triangle). Unchanged whenever it fits. */
+static inline q32 qgrad(q32 d1,q32 b,q32 d2,q32 c,q32 ia){
+  __int128 n=(((__int128)d1*b)>>32)-(((__int128)d2*c)>>32);if(n>INT64_MAX)n=QSAT;else if(n<INT64_MIN)n=-QSAT;
+  const __int128 r=(n*(__int128)ia)>>32;return r>INT64_MAX?QSAT:r<INT64_MIN?-QSAT:(q32)r;}
 static void rasterTri(int a,int b,int c,int mask){
   const q32 x0=PV[a],y0=PV[a+1],x1=PV[b],y1=PV[b+1],x2=PV[c],y2=PV[c+1];
   const q32 e1x=x1-x0,e1y=y1-y0,e2x=x2-x0,e2y=y2-y0,area=QM(e1x,e2y)-QM(e2x,e1y);
   if(!(area>QL(1,100000))){if(!MTWO||!(area<-QL(1,100000)))return;}
   triCount++;
-  const q32 ia=QD(QI(1),area),z0=PV[a+2],zd1=PV[b+2]-z0,zd2=PV[c+2]-z0,dzx=QM((QM(zd1,e2y)-QM(zd2,e1y)),ia),dzy=QM((QM(zd2,e1x)-QM(zd1,e2x)),ia);
-  const q32 f0=PV[a+5],fd1=PV[b+5]-f0,fd2=PV[c+5]-f0,dfx=QM((QM(fd1,e2y)-QM(fd2,e1y)),ia),dfy=QM((QM(fd2,e1x)-QM(fd1,e2x)),ia);
+  const q32 ia=QD(QI(1),area),z0=PV[a+2],zd1=PV[b+2]-z0,zd2=PV[c+2]-z0,dzx=qgrad(zd1,e2y,zd2,e1y,ia),dzy=qgrad(zd2,e1x,zd1,e2x,ia);
+  const q32 f0=PV[a+5],fd1=PV[b+5]-f0,fd2=PV[c+5]-f0,dfx=qgrad(fd1,e2y,fd2,e1y,ia),dfy=qgrad(fd2,e1x,fd1,e2x,ia);
   const int mode=MODE,blend=MBL;
   q32 u0=0,dux=0,duy=0,v0=0,dvx=0,dvy=0;
   const uint32_t*const*ldp=(mode==M_LUSH||mode==RTM)&&blend==0?LDP:NULL;
-  if((mode==M_QUAKE||ldp)&&blend==0){u0=PV[a+3];q32 ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=QM((QM(ud1,e2y)-QM(ud2,e1y)),ia);duy=QM((QM(ud2,e1x)-QM(ud1,e2x)),ia);
-    v0=PV[a+4];q32 vd1=PV[b+4]-v0,vd2=PV[c+4]-v0;dvx=QM((QM(vd1,e2y)-QM(vd2,e1y)),ia);dvy=QM((QM(vd2,e1x)-QM(vd1,e2x)),ia);}
+  if((mode==M_QUAKE||ldp)&&blend==0){u0=PV[a+3];q32 ud1=PV[b+3]-u0,ud2=PV[c+3]-u0;dux=qgrad(ud1,e2y,ud2,e1y,ia);duy=qgrad(ud2,e1x,ud1,e2x,ia);
+    v0=PV[a+4];q32 vd1=PV[b+4]-v0,vd2=PV[c+4]-v0;dvx=qgrad(vd1,e2y,vd2,e1y,ia);dvy=qgrad(vd2,e1x,vd1,e2x,ia);}
   q32 tx=x0,ty=y0,mx=x1,my=y1,bx=x2,by=y2,t;
   if(my<ty){t=mx;mx=tx;tx=t;t=my;my=ty;ty=t;}
   if(by<ty){t=bx;bx=tx;tx=t;t=by;by=ty;ty=t;}
