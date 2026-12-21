@@ -892,6 +892,9 @@ static int muOn=0;static q32 MUX0,MUX1,MUZ0,MUZ1,MUYT;   /* inside the Heaviside
 static int inCh=0;   /* in the Chambord world (through the slipgate, PEACE only) */
 static int chWorld=0; /* which slipgate world inCh means: 0 Chambord, 1 the Tallwood */
 static q32 trTerr(q32 x,q32 z);static void trUpdate(q32 dt);static void trRender(void);static void trHUD(q32 c0,q32 y0,q32 cw,q32 span);static void trUse(void);static int trHold(void);
+static void kWallBuild(void);static void kWallUpdate(q32 dt);static void kWallDraw(q32 t);static int kWallUse(void);static int kWallPrompt(void);static void kWallHUD(void);   /* Chambord's upper wall walks and synth racks */
+static int trPanel=-1,trSel=0;   /* the synth panel open (an index into MS), its selected row */
+static void msGains(const q32*w);
 static q32 chGround(q32 x,q32 z,q32 feet);static q32 chPush(q32 x,q32 z,q32 feet,q32*ox,q32*oz);
 static int bBuild=0;static q32 beachH(q32 x,q32 z);   /* the beach south of the map (PEACE) */
 static int mcBuildF=0,mcTgt=-1;static q32 mcH(q32 x,q32 z);   /* the south coast street circuit past z < 0 (PEACE) */
@@ -1808,7 +1811,7 @@ static struct pw_thread_loop*pwLoop=NULL;static struct pw_stream*pwStream=NULL;
 enum{MP_VOL,MP_TEMPO,MP_ROOT,MP_SCALE,MP_WAVE,MP_OCT,MP_DENS,MP_CUT,MP_RES,MP_DEC,MP_LRATE,MP_LDEPTH,MP_LDEST,MP_ECHO,MP_FB,MP_DRONE,MP_KNOCK,MP_N};
 enum{MW_SINE,MW_TRI,MW_SAW,MW_SQR,MW_BELL,MW_N};
 enum{ML_CUT,ML_PITCH,ML_PAN,ML_AMP,ML_ECHO,ML_N};
-#define MS_MAX 10
+#define MS_MAX 17   /* 0..8 the Tallwood (TRN+1), 9..16 Chambord (KMS0..) */
 #define MS_DL 48000   /* up to a second of echo */
 #define MS_NSC 7
 static const int8_t MSC[MS_NSC][8]={{0,2,4,7,9},{0,3,5,7,10},{0,2,3,5,7,9,10},{0,2,4,6,7,9,11},{0,2,4,6,8,10},{0,1,5,7,10},{0,2,3,7,8}};
@@ -6175,11 +6178,13 @@ static void kKeepFloor(int f){
     for(int b=-1;b<=1;b+=2)kBox(&mb,b*QL(42,10)-QL(25,100),0,-QL(135,10),b*QL(42,10)+QL(25,100),QL(45,100),-QL(65,10),TX_PLANK,K_WOOD,KM_PARQ,1);
     for(int i=0;i<4;i++){const q32 x=QI(7+i*2);for(int b=-1;b<=1;b+=2){kBox(&mb,x-QL(35,100),QI(3),b*QL(455,100)-QL(6,100),x+QL(35,100),QL(37,10),b*QL(455,100)+QL(6,100),TX_PLANK,K_DARKW,KM_PARQ,0);
       for(int t=-1;t<=1;t+=2){kOBox(&mb,x+t*QL(35,100),b*QL(435,100),QL(5,100),QL(5,100),0,QL(36,10),QL(44,10),TX_FLAT,kc(TX_FLAT,QI(226),QI(214),QI(190)),0,0);kOBox(&mb,x+t*QL(6,10),b*QL(43,10),QL(25,100),QL(4,100),0,QL(425,100),QL(432,100),TX_FLAT,kc(TX_FLAT,QI(226),QI(214),QI(190)),0,0);}}}
-    for(int b=-1;b<=1;b+=2){kTapestry(&mb,b*QL(455,100),QI(11),QL(12,10),QI(-b),0,QL(35,10),QL(34,10),K_RED);kTapestry(&mb,-b*QL(455,100),QI(9),QL(12,10),QI(b),0,QI(3),QL(32,10),K_BLUE);}
+    /* the tapestries hang under the upper wall walk, clear of the apartment doors and the book stair */
+    for(int b=-1;b<=1;b+=2)kTapestry(&mb,b*QL(455,100),QL(125,10),QL(45,100),QI(-b),0,QL(32,10),QI(3),K_RED);kTapestry(&mb,QL(455,100),QL(71,10),QL(45,100),QI(-1),0,QI(3),QI(3),K_BLUE);
   }else if(f==1){
     kBed(&mb,QL(105,10),QI(11),y,QM(M_PI,QL(25,100)),K_BLUE);kBed(&mb,-QL(105,10),QI(-11),y,QM(M_PI,QL(125,100)),K_RED);kBed(&mb,QL(105,10),QI(-11),y,QM(-M_PI,QL(25,100)),kc(TX_FLAT,QI(40),QI(96),QI(60)));kBed(&mb,-QL(105,10),QI(11),y,QM(M_PI,QL(75,100)),kc(TX_FLAT,QI(120),QI(40),QI(110)));
     for(int b=-1;b<=1;b+=2){for(int i=0;i<3;i++)kBox(&mb,QL(65,10)+i*QL(25,10),y,b*QI(4)-QL(3,10),QL(83,10)+i*QL(25,10),y+QL(34,10),b*QI(4)+QL(3,10),TX_PLANK,K_DARKW,KM_PARQ,1);}
-    for(int b=-1;b<=1;b+=2){kTapestry(&mb,b*QL(455,100),QI(-10),y+QL(12,10),QI(-b),0,QI(4),QL(36,10),kc(TX_FLAT,QI(46),QI(92),QI(70)));kTapestry(&mb,b*QL(455,100),QI(10),y+QL(12,10),QI(-b),0,QI(4),QL(36,10),kc(TX_FLAT,QI(128),QI(46),QI(40)));}
+    for(int b=-1;b<=1;b+=2){kTapestry(&mb,b*QL(455,100),-QL(125,10),y+QL(45,100),QI(-b),0,QL(32,10),QI(3),kc(TX_FLAT,QI(46),QI(92),QI(70)));kTapestry(&mb,b*QL(455,100),QL(125,10),y+QL(45,100),QI(-b),0,QL(32,10),QI(3),kc(TX_FLAT,QI(128),QI(46),QI(40)));}
+    for(int b=-1;b<=1;b+=2)kTapestry(&mb,QL(455,100),b*QL(71,10),y+QL(45,100),QI(-1),0,QI(3),QI(3),kc(TX_FLAT,QI(60),QI(70),QI(130)));
     kTable(&mb,QI(-10),0,y,QL(12,10),QL(12,10));
   }else{
     for(int b=-1;b<=1;b+=2){kTapestry(&mb,b*QL(455,100),QI(10),y+QL(13,10),QI(-b),0,QL(45,10),QL(34,10),kc(TX_FLAT,QI(70),QI(60),QI(120)));kTapestry(&mb,QI(10),b*QL(455,100),y+QL(13,10),0,QI(-b),QL(45,10),QL(34,10),kc(TX_FLAT,QI(120),QI(90),QI(40)));}
@@ -6394,7 +6399,7 @@ static int kFact=0;
 static void chDynInit(void){
   nKarm=0;
   static const q32 A[KNA][7]={ /* x z floor yaw patrol: x1 z1 */
-    {QL(36,10),-QL(75,10),0,-M_PI/2,0,0,0},{-QL(36,10),-QL(75,10),0,M_PI/2,0,0,0},{QL(36,10),QI(-12),0,-M_PI/2,0,0,0},{-QL(36,10),QI(-12),0,M_PI/2,0,0,0},
+    {QL(36,10),-QL(75,10),0,-M_PI/2,0,0,0},{-QL(26,10),-QL(75,10),0,M_PI/2,0,0,0},{QL(36,10),QI(-12),0,-M_PI/2,0,0,0},{-QL(36,10),QI(-12),0,M_PI/2,0,0,0},
     {-QL(26,10),QL(65,10),0,0,QI(1),-QL(26,10),QL(132,10)},{QI(-9),QL(38,10),QI(1),M_PI,0,0,0},{-QL(115,10),-QL(38,10),QI(1),0,0,0,0},{QI(7),QL(8,10),QI(2),M_PI/2,QI(1),QL(134,10),QL(8,10)},
     {QL(26,10),-QL(166,10),0,M_PI,0,0,0},{-QL(26,10),-QL(166,10),0,M_PI,0,0,0},{QI(36),QI(12),0,M_PI,QI(1),QI(46),QI(12)}};
   for(int i=0;i<KNA;i++){KArm*a=&karm[nKarm++];memset(a,0,sizeof*a);a->x=a->x0=A[i][0];a->z=a->z0=A[i][1];a->y=KFY[QT(A[i][2])];a->yaw=A[i][3];a->patrol=QT(A[i][4]);a->x1=A[i][5];a->z1=A[i][6];a->t=i*QL(17,10);a->line=i%NKL;}
@@ -6404,7 +6409,7 @@ static void chDynInit(void){
     const q32 ax=QI(arm==2?1:arm==3?-1:0),az=QI(arm==0?1:arm==1?-1:0);const int apt=arm>=4;const q32 sx=QI((arm&1)?1:-1),sz=QI((arm&2)?1:-1);
     const int n=apt?2:6;for(int k=0;k<n&&nKcand<KNC;k++){const int id=f*100+arm*10+k;q32 x,z;
       if(apt){x=QM(sx,(QI(8)+5*hash2(id,1,1301)));z=QM(sz,(QI(8)+5*hash2(id,2,1301)));}
-      else{const q32 s=QL(65,10)+7*hash2(id,1,1301),w=(hash2(id,2,1301)-QL(5,10))*7;x=ax?QM(ax,s):w;z=az?QM(az,s):w;}
+      else{const q32 s=QL(65,10)+7*hash2(id,1,1301),w=QM((hash2(id,2,1301)-QL(5,10))*7,f<2&&az?QL(78,100):QI(1));x=ax?QM(ax,s):w;z=az?QM(az,s):w;}   /* over the open middle where there are wall walks */
       kcand[nKcand][0]=x;kcand[nKcand][2]=z;kcand[nKcand][1]=KFY[f]+(f==2?QL(36,10):QI(4))+QM(hash2(id,3,1301),QL(13,10));kcand[nKcand][3]=QM(hash2(id,4,1301),TAU);nKcand++;}}
   for(int k=0;k<6&&nKcand<KNC;k++){kcand[nKcand][0]=QI(-62)+QM(qsin(k*QL(11,10)),QL(45,10));kcand[nKcand][2]=QI(13)+QM(qcos(k*QL(11,10)),QL(45,10));kcand[nKcand][1]=QI(4)+k*QL(6,10);kcand[nKcand][3]=QI(k);nKcand++;}
   static const int KIND[8]={1,2,3,4,5,3,2,1};
@@ -7064,7 +7069,8 @@ static void kWhereAt(q32 x,q32 y,q32 z,char*o,size_t n){
     else if(qabs(x)<QI(5))r=z>0?(f==0?"ENTRANCE HALL":"NORTH HALL"):(f==0?"GUARD HALL":"SOUTH HALL");
     else if(qabs(z)<QI(5))r=x>0?(f==0?"TROPHY HALL":f==1?"THE FLYING LIBRARY":"THE ARMILLARY"):(f==0?"BANQUET HALL":"WEST HALL");
     else r=f==1?"ROYAL APARTMENT":"APARTMENT";
-    snprintf(o,n,"%s \xc2\xb7 %s%s",FL[f],r,f==2&&(qabs(x)<QI(5)||qabs(z)<QI(5))?" \xc2\xb7 COFFERED VAULT":"");return;}
+    const q32 hf=y-KFY[f];const int arm=f<2&&qabs(x)<QI(5)&&qabs(z)>QI(5);
+    snprintf(o,n,"%s \xc2\xb7 %s%s",FL[f],r,f==2&&(qabs(x)<QI(5)||qabs(z)<QI(5))?" \xc2\xb7 COFFERED VAULT":arm&&hf>QL(25,10)?" \xc2\xb7 THE UPPER WALL WALK":arm&&hf>QL(2,10)&&x<-QL(33,10)?" \xc2\xb7 THE BOOK STAIR":"");return;}
   if(kFoot(x,z)){
     if(hyp2(x+QI(62),z-QI(13))<QI(9)){snprintf(o,n,"THE CHAPEL");return;}
     if(hyp2(x-QI(62),z-QI(13))<QI(9)){snprintf(o,n,"THE KING'S CABINET");return;}
@@ -7102,6 +7108,7 @@ static void sgSetup(void){
 static void chBuild(void){
   if(chBuilt)return;chBuilt=1;kCols();
   kHelices();for(int f=0;f<3;f++)kKeepFloor(f);kKeepRoof();kOuter();kGround();kGrounds();
+  kWallBuild();
   chDynInit();kGalInit();acidGen(20261216u);
 }
 static void chBuildBVH(void){bvClear(&bvK);rtStaticList(&bvK,KSTv,nKST);bvBuild(&bvK);}
@@ -7117,6 +7124,7 @@ static void chEnter(void){
   sndGate();toast("THROUGH THE SLIPGATE",0xffc8a0ff,QL(26,10));
 }
 static void chLeave(void){
+  msGains(NULL);trPanel=-1;
   inCh=0;rtHistOK=0;setFar(QI(82),QI(26));
   const q32 fx=qsin(sgYaw),fz=qcos(sgYaw);PL.x=sgX+QM(fx,QL(26,10));PL.z=sgZ+QM(fz,QL(26,10));PL.yaw=sgYaw;PL.pitch=0;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.mantleOn=0;
   PL.y=groundAt(PL.x,PL.z,terrainH(PL.x,PL.z)+QL(5,10));PL.ecam=PL.y+QL(162,100);
@@ -7132,6 +7140,7 @@ static void sgUpdate(q32 dt){
 }
 static void chUse(void){
   if(chWorld){trUse();return;}
+  if(kWallUse())return;   /* synth racks, the cabinets of curiosities, the novelties on the wall walks */
   /* armour, books, chess, fountain, salamanders, bunnies, the gate */
   int bi=-1;q32 bd=QL(28,10);for(int i=0;i<nKarm;i++){const KArm*a=&karm[i];if(qabs(a->y-PL.y)>QI(2))continue;const q32 d=hyp2(a->x-PL.x,a->z-PL.z);if(d<bd){bd=d;bi=i;}}
   if(bi>=0){KArm*a=&karm[bi];a->bow=QL(9,10);a->line=(a->line+1+(int)QT((frand()*3)))%NKL;snprintf(chSay,sizeof chSay,"%s",KLINES[a->line]);chSayT=QL(45,10);chSayI=bi;
@@ -7177,10 +7186,10 @@ static void chUpdate(q32 dt){
   kWhereAt(PL.x,PL.y,PL.z,chWhere,sizeof chWhere);
   {uint32_t h=2166136261u;for(const char*p=chWhere;*p;p++)h=(h^(uint8_t)*p)*16777619u;int seen=0;for(int i=0;i<kSeenN;i++)if(kSeen[i]==h)seen=1;
     if(!seen&&kSeenN<64){kSeen[kSeenN++]=h;if(kSeenN>1){score+=QI(25);char b[120];snprintf(b,sizeof b,"%s \xc2\xb7 +25",chWhere);toast(b,0xffffd78a,QL(22,10));}chSeen=kSeenN;}}
-  kGalUpdate(dt);
+  kGalUpdate(dt);kWallUpdate(dt);
   /* the prompt */
   chPrompt[0]=0;
-  {int near=0;for(int i=0;i<nKarm;i++)if(qabs(karm[i].y-PL.y)<QI(2)&&hyp2(karm[i].x-PL.x,karm[i].z-PL.z)<QL(28,10))near=1;
+  if(!kWallPrompt()){int near=0;for(int i=0;i<nKarm;i++)if(qabs(karm[i].y-PL.y)<QI(2)&&hyp2(karm[i].x-PL.x,karm[i].z-PL.z)<QL(28,10))near=1;
     if(near)snprintf(chPrompt,sizeof chPrompt,"*F* talk to the armour");
     else if(qabs(PL.y-KFY[1])<QI(2)&&hyp2(PL.x-QL(96,10),PL.z)<QL(55,10))snprintf(chPrompt,sizeof chPrompt,"*F* catch a flying book");
     else if(qabs(PL.y-KFY[2])<QI(2)&&hyp2(PL.x-QL(96,10),PL.z)<QI(5))snprintf(chPrompt,sizeof chPrompt,"*F* touch the armillary");
@@ -7233,7 +7242,7 @@ static void chRender(void){
   setWire(QI(160),QI(200),QI(255));if(kStagFade>QL(3,100)){lushFur(LC_FUR);kDrawStag(t);lushFur(0);}
   setWire(QI(255),QI(150),QI(80));kDrawKoi(t);
   setWire(QI(90),QI(200),QI(90));if(hyp2(-CX,QI(62)-CZ)<QI(120)){lushFur(LC_FUR);kDrawBunnies(t);lushFur(0);}
-  kDrawGalleries(t);
+  kDrawGalleries(t);kWallDraw(t);
   if(thirdPerson){setWire(QI(255),QI(120),QI(60));drawSoldier();}
   /* water: the moat, the Cosson, the fountain */
   kWaterRect(QI(-84),QI(15),QI(84),QI(40),QL(42,10),QL(8,10));kWaterRect(QI(-84),QI(-92),QI(84),QI(-70),QL(42,10),QL(8,10));kWaterRect(QI(-84),QI(-70),QI(-62),QI(15),QL(44,10),QL(8,10));kWaterRect(QI(62),QI(-70),QI(84),QI(15),QL(44,10),QL(8,10));
@@ -7904,6 +7913,22 @@ static const q32 TPRE[TRN+1][MP_N]={ /* VOL TEMPO ROOT SCALE WAVE OCT DENS CUT R
   {QL(7,10),QL(3,10),QL(15,100),QL(35,100),QL(1,10),QL(35,100),QL(3,10),QL(45,100),QL(4,10),QL(6,10),QL(1,10),QL(4,10),QL(1,10),QL(4,10),QL(5,10),QL(6,10),QL(35,100)}}; /* the floor: frogs and a drone */
 static const char*const TSN[TRN+1]={"GRANDMOTHER","LANTERN OAK","MOSSBELL","HONEYCOMB","MUSHROOM TOWER","WHISTLING PINE","STARGAZER","BLOSSOM ELM","MOSSY FLOOR"};
 static const char*trAreaName(int a){return a<TRN?TT[a].n:"THE MOSSY FLOOR";}
+/* ---- Chambord's own racks (since the Tallwood's): one modular per area of the chateau, MS[KMS0+a] ---- */
+#define KMS0 (TRN+1)
+#define KMSN 8
+static const q32 KPRE[KMSN][MP_N]={ /* VOL TEMPO ROOT SCALE WAVE OCT DENS CUT RES DEC LRATE LDEPTH LDEST ECHO FB DRONE KNOCK */
+  {QL(60,100),QL(20,100),QL(46,100),QL(35,100),QL(50,100),QL(35,100),QL(45,100),QL(38,100),QL(30,100),QL(55,100),QL(15,100),QL(30,100),QL(10,100),QL(40,100),QL(50,100),QL(55,100),QL(30,100)},  /* THE KEEP - GROUND FLOOR: a stately dorian pavane */
+  {QL(55,100),QL(30,100),QL(70,100),QL(50,100),QL(90,100),QL(60,100),QL(40,100),QL(60,100),QL(20,100),QL(70,100),QL(10,100),QL(25,100),QL(50,100),QL(55,100),QL(60,100),QL(20,100),QL(8,100)},  /* THE KEEP - FIRST FLOOR: lydian bells in the royal apartments */
+  {QL(65,100),QL(10,100),QL(29,100),QL(65,100),QL(10,100),QL(35,100),QL(30,100),QL(50,100),QL(25,100),QL(85,100),QL(8,100),QL(35,100),QL(90,100),QL(75,100),QL(78,100),QL(50,100),QL(5,100)},  /* THE COFFERED VAULTS: whole tones under the vaults, a long echo */
+  {QL(60,100),QL(55,100),QL(87,100),QL(5,100),QL(30,100),QL(60,100),QL(55,100),QL(65,100),QL(30,100),QL(30,100),QL(45,100),QL(30,100),QL(30,100),QL(45,100),QL(50,100),QL(15,100),QL(25,100)},  /* THE ROOF TERRACES: bright triangle pentatonics in the wind */
+  {QL(55,100),QL(48,100),QL(62,100),QL(20,100),QL(70,100),QL(35,100),QL(50,100),QL(35,100),QL(50,100),QL(20,100),QL(30,100),QL(35,100),QL(10,100),QL(30,100),QL(35,100),QL(20,100),QL(70,100)},  /* THE COURTYARD: squares and hoofbeats */
+  {QL(60,100),QL(60,100),QL(4,100),QL(5,100),QL(90,100),QL(62,100),QL(55,100),QL(70,100),QL(20,100),QL(30,100),QL(30,100),QL(20,100),QL(50,100),QL(40,100),QL(45,100),QL(10,100),QL(30,100)},  /* THE PARTERRES: fountain bells */
+  {QL(65,100),QL(18,100),QL(21,100),QL(78,100),QL(10,100),QL(35,100),QL(35,100),QL(45,100),QL(35,100),QL(60,100),QL(12,100),QL(70,100),QL(50,100),QL(55,100),QL(60,100),QL(50,100),QL(12,100)},  /* THE COSSON: slow in sen, drifting left and right */
+  {QL(65,100),QL(25,100),QL(46,100),QL(93,100),QL(50,100),QL(10,100),QL(28,100),QL(35,100),QL(45,100),QL(50,100),QL(6,100),QL(40,100),QL(10,100),QL(45,100),QL(50,100),QL(65,100),QL(35,100)}}; /* THE PARK: hirajoshi over a low drone */
+static const char*const KSN[KMSN]={"THE KEEP \xc2\xb7 GROUND FLOOR","THE KEEP \xc2\xb7 FIRST FLOOR","THE COFFERED VAULTS","THE ROOF TERRACES","THE COURTYARD","THE PARTERRES","THE COSSON","THE PARK"};
+static const q32*msPre(int a){return a>=KMS0?KPRE[a-KMS0]:TPRE[a];}
+static uint32_t msSeed(int a){return a>=KMS0?(uint32_t)(7100+(a-KMS0)*29):(uint32_t)(4500+a*17);}
+static const char*msName(int a){return a>=KMS0?KSN[a-KMS0]:trAreaName(a);}
 /* ---- build everything ---- */
 static void trBuild(void){
   if(trBuilt)return;trBuilt=1;kCols();
@@ -7945,11 +7970,11 @@ static void trBuild(void){
     kAdd(&mb);}
   tGround();tFloor();
   tGraph();
-  nMS=TRN+1;for(int a=0;a<=TRN;a++)msInit(&MS[a],TPRE[a],4500+a*17);
+  if(nMS<TRN+1)nMS=TRN+1;for(int a=0;a<=TRN;a++)msInit(&MS[a],TPRE[a],4500+a*17);
 }
 /* ---- going in and out ---- */
 static int tgPlot=-1,tgBuilt=0;static q32 tgX,tgZ,tgY,tgYaw,trGateCD=0,trPrevD=0,trPrevDH=0,trFlash=0;
-static int trPanel=-1,trSel=0,trSeenN=0,trGifts=0;static uint32_t trSeen[64];
+static int trSeenN=0,trGifts=0;static uint32_t trSeen[64];
 static char trWhere[96],trPrompt[140],trSayS[200];static q32 trSayT=0;static int trSayI=-1;
 /* the rule in hand: the trigger and F lay it out and read it; F still works things that offer it */
 static int ruleWeapon(void){
@@ -8008,7 +8033,7 @@ static void tgUpdate(q32 dt){
   else trPrevDH=d;
 }
 static int trHold(void){
-  if(!inCh||!chWorld||(!trRide.on&&trPanel<0))return 0;
+  if(!inCh||(!trRide.on&&trPanel<0))return 0;
   PL.vx=PL.vz=0;if(trRide.on)PL.vy=0;PL.bobAmt=0;PL.jumpBuf=0;return 1;
 }
 /* ---- rides ---- */
@@ -8056,7 +8081,7 @@ static void msValStr(const MSyn*m,int i,char*o,size_t n){
 static void trAdj(int dir){
   MSyn*m=&MS[trPanel];
   if(trSel==MP_N){if(auLive())pthread_mutex_lock(&AU.mu);msMutate(m,QT((QM(frand(),QHUGE))));if(auLive())pthread_mutex_unlock(&AU.mu);toast("NEW PATTERN",0xffa8f0b0,QI(1));}
-  else if(trSel==MP_N+1){if(auLive())pthread_mutex_lock(&AU.mu);memcpy(m->p,TPRE[trPanel],sizeof m->p);msMutate(m,4500+trPanel*17);if(auLive())pthread_mutex_unlock(&AU.mu);toast("PATCH RESET",0xffa8f0b0,QI(1));}
+  else if(trSel==MP_N+1){if(auLive())pthread_mutex_lock(&AU.mu);memcpy(m->p,msPre(trPanel),sizeof m->p);msMutate(m,msSeed(trPanel));if(auLive())pthread_mutex_unlock(&AU.mu);toast("PATCH RESET",0xffa8f0b0,QI(1));}
   else{const int n=msSteps(trSel);q32 v=m->p[trSel];
     if(n){int k=clampi(QT((v*n)),0,n-1)+dir;k=(k%n+n)%n;v=(QI(k)+QL(5,10))/n;}else v=clampd(v+QD(QI(dir),QI(32)),0,QI(1));msSet(trPanel,trSel,v);}
   sndTone(0,QL(5,100),OSC_SINE,QI(1200+trSel*40),QI(1200+trSel*40),QL(2,100),0,0);
@@ -8137,7 +8162,7 @@ static void trUpdate(q32 dt){
   trRideUpdate(dt);
   if(trPanel>=0)trPanelInput(dt);
   /* what you hear: the areas round you, and the one you are playing */
-  {q32 w[TRN+1],sum=0;const int low=PL.y<QI(10);
+  {q32 w[MS_MAX]={0},sum=0;const int low=PL.y<QI(10);
     for(int t=0;t<TRN;t++){const q32 d=hyp2(PL.x-TT[t].x,PL.z-TT[t].z);w[t]=QM(kss(TT[t].r0+QI(105),TT[t].r0+QI(30),d),(low?QL(6,10):QI(1)));}
     w[TRN]=low?QI(1):QL(12,100);if(trPanel>=0)w[trPanel]=maxd(w[trPanel],QL(15,10));
     for(int a=0;a<=TRN;a++)sum+=w[a];if(sum>QI(1))for(int a=0;a<=TRN;a++)w[a]=QD(w[a],sum);msGains(w);}
@@ -8241,8 +8266,8 @@ static void tDrawVine(int c){
   static const q32 LF[3]={QL(3,10),QL(65,100),QL(25,100)},HD[3]={QL(55,100),QL(4,10),QL(25,100)};part3(mT(hx,hy,hz),0,0,0,QL(12,100),QL(5,10),QL(12,100),TX_FLAT,HD);
   for(int i=0;i<4;i++)drawMeshO(&M_ICO,mC(3,mT(hx,hy+QL(3,10),hz),mRY(i*QL(16,10)+QI(c)),mC(2,mT(QL(18,100),0,0),mS(QL(2,10),QL(6,100),QL(12,100)))),DO(.tint=LF));
 }
-static void tDrawRack(int a){
-  const TRack*r=&track[a];const MSyn*m=&MS[a];const q32 fx=qsin(r->yaw),fz=qcos(r->yaw),tx=qcos(r->yaw),tz=-qsin(r->yaw),y=r->y;
+static void tDrawRack(const TRack*r,const MSyn*m){
+  const q32 fx=qsin(r->yaw),fz=qcos(r->yaw),tx=qcos(r->yaw),tz=-qsin(r->yaw),y=r->y;
   #define RP(lx,ly,d) (r->x+QM(tx,(lx))+QM(fx,(d))),(y+(ly)),(r->z+QM(tz,(lx))+QM(fz,(d)))
   static const int KMOD[MP_N]={3,0,0,0,1,1,0,2,2,3,4,4,4,5,5,6,7},KROW[MP_N]={2,0,2,3,0,1,1,0,1,0,0,1,2,0,1,0,0};
   static const q32 KN[3]={QL(12,100),QL(11,100),QL(11,100)},PT[3]={QI(1),QL(95,100),QL(8,10)};
@@ -8273,7 +8298,7 @@ static void trRender(void){
     if(d<QI(45)){const q32 G[3]={QM(l->r,QL(22,100)),QM(l->g,QL(22,100)),QM(l->b,QL(22,100))};drawMeshO(&M_ICO,mC(2,mT(l->x,l->y,l->z),mS(l->s*3,l->s*3,l->s*3)),DO(.lit=1,.blend=2,.tint=G));}}
   setWire(QI(230),QI(200),QI(150));for(int t=0;t<TRN;t++)if(hyp2(tlift[t].cx-CX,tlift[t].cz-CZ)<FAR)tDrawLift(&tlift[t]);
   setWire(QI(120),QI(240),QI(120));for(int c=0;c<TNC;c++)if(TCON[c].type==TE_VINE)tDrawVine(c);
-  setWire(QI(255),QI(230),QI(160));for(int a=0;a<=TRN;a++)if(hyp3(track[a].x-CX,track[a].y-CY,track[a].z-CZ)<QI(30))tDrawRack(a);
+  setWire(QI(255),QI(230),QI(160));for(int a=0;a<=TRN;a++)if(hyp3(track[a].x-CX,track[a].y-CY,track[a].z-CZ)<QI(30))tDrawRack(&track[a],&MS[a]);
   setWire(QI(255),QI(170),QI(220));for(int i=0;i<nTC;i++){const TCrit*c=&tcr[i];if(c->state==0)continue;if(hyp3(c->x-CX,c->y-CY,c->z-CZ)<QI(90)){lushFur(LC_FUR);tDrawCrit(c);lushFur(0);}}
   if(trRide.on&&trRide.type==TE_ZIP){static const q32 TR[3]={QL(4,10),QL(4,10),QL(42,100)};q32 x,y,z;tZipCable(trRide.id,qpow(clampd(QD(trRide.t,tZipDur(trRide.id)),0,QI(1)),QL(14,10)),&x,&y,&z);part3(mT(x,y-QL(15,100),z),0,0,0,QL(3,10),QL(3,10),QL(5,10),TX_FLAT,TR);}
   if(thirdPerson){setWire(QI(255),QI(120),QI(60));drawSoldier();}
@@ -9804,6 +9829,7 @@ static void chHUD(q32 c0,q32 y0,q32 cw,q32 span){
     fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,QL(45,100)));
     if(key){fillRect(x0,y-fs-1*s,QM(fs,QL(14,10)),fs+6*s,HEX(0xffd400));txt("F",x0+QM(fs,QL(7,10)),y,HEX(0x1a1a12),fs,AL_CENTER);}
     txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
+  kWallHUD();
 }
 
 /* the Tallwood HUD and its synth panel */
@@ -9811,7 +9837,7 @@ static void trPanelDraw(void){
   const q32 s=UI,w=QI(CW),h=QI(CH);const MSyn*m=&MS[trPanel];char b[120];
   const q32 PW=mind(w-20*s,720*s),PH=mind(h-20*s,470*s),X=w/2-PW/2,Y=h/2-PH/2;
   fillRect(X,Y,PW,PH,RGBA(14,20,16,QL(9,10)));strokeRect(X,Y,PW,PH,2*s,RGBA(150,240,160,QL(7,10)));
-  snprintf(b,sizeof b,"%s \xc2\xb7 MODULAR SYNTH",trAreaName(trPanel));txt(b,X+16*s,Y+28*s,HEX(0xa8f0b0),18*s,AL_LEFT);
+  snprintf(b,sizeof b,"%s \xc2\xb7 MODULAR SYNTH",msName(trPanel));txt(b,X+16*s,Y+28*s,HEX(0xa8f0b0),18*s,AL_LEFT);
   /* the modules and their cables */
   static const char*MN[8]={"SEQ","OSC","VCF","VCA","LFO","ECHO","DRONE","KNOCK"};
   const q32 mx[8]={0,QI(1),QI(2),QI(3),QL(155,100),QI(4),QL(275,100),QL(36,10)},my[8]={0,0,0,0,QI(1),0,QI(1),QI(1)};q32 bx[8],by[8];const q32 mw=70*s,mh=26*s,gx=QD((PW-32*s-mw),QL(45,10)),gy=34*s;
@@ -9846,7 +9872,7 @@ static void trHUD(q32 c0,q32 y0,q32 cw,q32 span){
   txt("THE TALLWOOD",16*s,30*s,HEX(0xa8f0b0),20*s,AL_LEFT);
   txt(trWhere,16*s,52*s,HEX(0xf2efe4),14*s,AL_LEFT);
   snprintf(b,sizeof b,"SCORE %d \xc2\xb7 PLACES %d \xc2\xb7 TRADES SEEN %d \xc2\xb7 GIFTS %d \xc2\xb7 HEIGHT %dm",(int)QT(qfloor(score)),trSeenN,tTrades,trGifts,(int)QT(jsround(maxd(0,PL.y))));txt(b,16*s,72*s,HEX(0xb9b39a),12*s,AL_LEFT);
-  {int a=TRN;q32 bw=QI(-1);for(int i=0;i<nMS;i++)if(MS[i].gainT>bw){bw=MS[i].gainT;a=i;}const MSyn*m=&MS[a];
+  {int a=TRN;q32 bw=QI(-1);for(int i=0;i<=TRN&&i<nMS;i++)if(MS[i].gainT>bw){bw=MS[i].gainT;a=i;}const MSyn*m=&MS[a];
     snprintf(b,sizeof b,"PLAYING: %s SYNTH",a<TRN?TSN[a]:"MOSSY FLOOR");txt(b,16*s,94*s,HEX(0xffd27a),12*s,AL_LEFT);
     const q32 x0=16*s+textW(b,12*s,0)+10*s;for(int st=0;st<16;st++){const int on=st==m->shown,pl=m->prob[st]<m->p[MP_DENS];fillRect(x0+st*9*s,86*s,7*s,8*s,on?HEX(0xff7a5a):pl?RGBA(150,240,160,QL(8,10)):RGBA(255,255,255,QL(18,100)));}}
   bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
@@ -9865,6 +9891,446 @@ static void trHUD(q32 c0,q32 y0,q32 cw,q32 span){
     fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,QL(45,100)));
     if(key){fillRect(x0,y-fs-1*s,QM(fs,QL(14,10)),fs+6*s,HEX(0xffd400));txt("F",x0+QM(fs,QL(7,10)),y,HEX(0x1a1a12),fs,AL_CENTER);}
     txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
+  if(trPanel>=0)trPanelDraw();
+}
+
+/* =====================================================================
+ *  CHAMBORD, CONTINUED: THE UPPER WALL WALKS, THE NOVELTIES, THE RACKS.
+ *  The halls of the keep are tall, and their upper walls are now a place
+ *  you can go: on the ground and first floors the north and south halls
+ *  have a wooden wall walk on corbels round three sides, 3.85 m up, with
+ *  a balustrade, reached by a stair of giant floating books. Along it
+ *  stand pedestals for novelties: music boxes, automata, an orrery, a
+ *  Tesla coil... A cabinet of curiosities at the foot of each north stair
+ *  gives you one to carry (it never runs out); put it on any pedestal,
+ *  swap it, or wind up what is there. Fill a whole walk and they all play.
+ *  And Chambord has its own modular synths now, like the Tallwood: one
+ *  rack per area (the three floors of the keep, the roof, the courtyard,
+ *  the parterres, the Cosson, the park), each patch playing while you
+ *  are there, the same panel to turn its knobs. The novelties play in
+ *  the key of their floor's synth, and the pocket modular reprograms it.
+ * ===================================================================== */
+#define KWL QL(385,100)   /* the walk, above its floor */
+#define KWD QL(15,10)     /* how deep it is */
+#define KWI QL(46,10)     /* the inside face of the hall walls, |x| */
+#define KWS0 QL(535,100)  /* where the walks start, |z| */
+#define KWS1 QL(143,10)   /* the outer wall */
+#define KWN 16            /* rises of the book stair (the last lands on the walk) */
+#define KWR QL(28,100)    /* run of each book */
+#define KWG 4             /* walks: 0 ground floor north, 1 ground south, 2 first north, 3 first south */
+#define KWSG(g) (((g)&1)?-1:1)
+#define KNOVN 16
+#define KSPG 11           /* pedestals per walk */
+#define KNSLOT (KWG*KSPG)
+static q32 kwLedge(int g){return KFY[g/2]+KWL;}
+static q32 kwRise(void){return KWL/KWN;}
+/* a box in a walk's own frame: x across the hall, s out along it from the middle of the keep */
+static void kWB(MB*mb,int g,q32 x0,q32 x1,q32 s0,q32 s1,q32 y0,q32 y1,int tex,Col3 col,int mat,int coll){
+  const int sg=KWSG(g);kBox(mb,x0,y0,sg*s0,x1,y1,sg*s1,tex,col,mat,coll);}
+static void kWCol(int g,q32 x0,q32 x1,q32 s0,q32 s1,q32 y0,q32 y1){
+  const int sg=KWSG(g);kAddCol((KCol){.k=1,.x=(x0+x1)/2,.z=sg*((s0+s1)/2),.hx=qabs(x1-x0)/2,.hz=qabs(s1-s0)/2,.c=QI(1),.s=0,.y0=y0,.y1=y1});}
+/* a balustrade along x (alongS 0) or along s (1), standing on L */
+static void kWRail(MB*mb,int g,q32 x0,q32 x1,q32 s0,q32 s1,q32 L,int alongS){
+  const q32 w=QL(5,100);
+  if(alongS){const q32 x=(x0+x1)/2;kWB(mb,g,x-w,x+w,s0,s1,L+QL(9,10),L+QI(1),TX_PLANK,K_DARKW,KM_PARQ,0);kWB(mb,g,x-QL(3,100),x+QL(3,100),s0,s1,L,L+QL(12,100),TX_CONC,K_TUF,KM_CARVE,0);
+    for(q32 s=s0+QL(12,100);s<s1-QL(5,100);s+=QL(27,100))kWB(mb,g,x-QL(3,100),x+QL(3,100),s-QL(3,100),s+QL(3,100),L+QL(12,100),L+QL(9,10),TX_CONC,K_TUF,KM_CARVE,0);
+    kWCol(g,x-w,x+w,s0,s1,L,L+QI(1));}
+  else{const q32 s=(s0+s1)/2;kWB(mb,g,x0,x1,s-w,s+w,L+QL(9,10),L+QI(1),TX_PLANK,K_DARKW,KM_PARQ,0);kWB(mb,g,x0,x1,s-QL(3,100),s+QL(3,100),L,L+QL(12,100),TX_CONC,K_TUF,KM_CARVE,0);
+    for(q32 x=x0+QL(12,100);x<x1-QL(5,100);x+=QL(27,100))kWB(mb,g,x-QL(3,100),x+QL(3,100),s-QL(3,100),s+QL(3,100),L+QL(12,100),L+QL(9,10),TX_CONC,K_TUF,KM_CARVE,0);
+    kWCol(g,x0,x1,s-w,s+w,L,L+QI(1));}
+}
+/* a carved corbel under the walk, against the wall: (x,s) on the wall face, (dx,ds) pointing out of it */
+static void kWCorbel(MB*mb,int g,q32 x,q32 s,int dx,int ds,q32 L){
+  const q32 y=L-QL(2,10);
+  for(int k=0;k<3;k++){const q32 o=QL(18,100)+k*QL(15,100),h=QL(2,10),t=QL(14,100);
+    const q32 xa=x,xb=x+dx*o,sa=s,sb=s+ds*o;q32 X0=qmin(xa,xb),X1=qmax(xa,xb),S0=qmin(sa,sb),S1=qmax(sa,sb);
+    if(dx==0){X0=x-t;X1=x+t;}else{S0=s-t;S1=s+t;}
+    kWB(mb,g,X0,X1,S0,S1,y-(3-k)*h,y-(2-k)*h,TX_CONC,K_TUF,KM_CARVE,0);}
+}
+/* ---- the pedestals and what stands on them ---- */
+typedef struct{q32 x,y,z,yaw;int g,nov,filled;q32 act,tk,ph;}KSlot;
+static KSlot kslot[KNSLOT];static int nKSlot=0,kCarry=-1,kNext=0,kPlaced=0,kWallFull=0;
+static const char*const KNOVNAME[KNOVN]={"music box","cuckoo clock","singing bird","orrery","Newton's cradle","snow globe","ship in a bottle","theremin",
+  "Tesla coil","drinking bird","metronome","Vaucanson's duck","zoetrope","hourglass","lava lamp","pocket modular"};
+static const char*const KNOVLINE[KNOVN]={
+  "A comb of steel teeth plucked by a pinned brass cylinder. It plays in the key of this floor's synth.",
+  "Black Forest work: a bellows and two little pipes make the call.",
+  "A feathered bird in a gilt cage. Bellows and a sliding piston sing for it, as Jaquet-Droz built them in the 1780s.",
+  "Mercury to Saturn on brass arms, turned by a crank. George Graham made the first around 1704.",
+  "Five steel balls. Momentum and energy, conserved, click by click.",
+  "The keep in miniature. It snows on the lantern.",
+  "The masts went in folded flat and were raised with a thread.",
+  "Two antennas and no keys: the distance of a hand sets the pitch. Leon Theremin, 1920.",
+  "A resonant transformer rings up hundreds of kilovolts. The sparks reach for you.",
+  "Evaporation cools its head, the vapour pressure falls, it tips and drinks. A little heat engine.",
+  "Maelzel's, 1815. It keeps time with this floor's synth.",
+  "A copper duck that flapped, quacked and pretended to digest. Jacques de Vaucanson, 1739.",
+  "Spin the drum, look through the slits: a horse gallops. 1834.",
+  "Turned over: a minute of sand.",
+  "Wax in warm oil rises, cools and sinks. Three centuries early, but this is an enchanted house.",
+  "A rack of three tiny modules. It reprograms this floor's synth: a new pattern."};
+/* "the music box", "Newton's cradle"; "a music box", "an orrery" */
+static const char*kThe(int n){return strchr(KNOVNAME[n],'\'')?"":"the ";}
+static const char*kA(int n){const char c=KNOVNAME[n][0];return strchr(KNOVNAME[n],'\'')?"":(c=='a'||c=='e'||c=='i'||c=='o'||c=='u'||c=='h')?"an ":"a ";}
+static q32 kNovDur(int n){return n==13?QI(10):n==15?QI(3):n==3||n==12?QI(9):QI(7);}
+/* the pedestals of walk g, in its frame: x, s, which way it faces (0 into the hall from the right wall, 1 from the left, 2 from the end) */
+static int kWPed(int g,int i,q32*x,q32*s,int*face){
+  static const q32 RS[5]={QL(61,10),QL(75,10),QL(89,10),QL(103,10),QL(117,10)},LS[2]={QL(104,10),QL(118,10)},BX[4]={-QL(22,10),-QL(75,100),QL(75,100),QL(22,10)};
+  (void)g;
+  if(i<5){*x=KWI-QL(22,100);*s=RS[i];*face=0;return 1;}
+  if(i<7){*x=-KWI+QL(22,100);*s=LS[i-5];*face=1;return 1;}
+  *x=BX[i-7];*s=KWS1-QL(22,100);*face=2;return 1;
+}
+/* ---- the racks ---- */
+static TRack krack[KMSN];
+static const char*const KSNS[KMSN]={"GROUND FLOOR","FIRST FLOOR","VAULT","ROOF","COURTYARD","PARTERRE","RIVER","PARK"};
+static void kRacksBuild(void){
+  static const q32 RW[KMSN][3]={{QI(150),QI(100),QI(60)},{QI(120),QI(70),QI(56)},{QI(170),QI(150),QI(120)},{QI(110),QI(110),QI(120)},{QI(160),QI(120),QI(70)},{QI(120),QI(140),QI(90)},{QI(90),QI(110),QI(130)},{QI(110),QI(84),QI(56)}};
+  krack[0]=(TRack){-QL(71,10),KFY[0],-QL(415,100),0,0};krack[1]=(TRack){-QL(71,10),KFY[1],-QL(415,100),0,1};krack[2]=(TRack){-QL(71,10),KFY[2],-QL(415,100),0,2};
+  krack[3]=(TRack){-QI(6),KTY,-QL(65,10),qatan2(QI(6),QL(65,10)),3};
+  krack[4]=(TRack){-QI(30),0,-QI(30),M_PI/2,4};krack[5]=(TRack){0,0,QI(52),M_PI,5};krack[6]=(TRack){QI(12),0,QL(855,10),0,6};krack[7]=(TRack){QI(8),0,-QL(1105,10),-M_PI/2,7};
+  MB mb;mbInit(&mb,QI(32));for(int a=0;a<KMSN;a++){if(a>=4)krack[a].y=kTerr(krack[a].x,krack[a].z);tRackBuild(&mb,krack[a].x,krack[a].y,krack[a].z,krack[a].yaw,RW[a]);}kAdd(&mb);
+  if(auLive())pthread_mutex_lock(&AU.mu);
+  for(int a=0;a<KMSN;a++)msInit(&MS[KMS0+a],KPRE[a],msSeed(KMS0+a));nMS=MS_MAX;
+  if(auLive())pthread_mutex_unlock(&AU.mu);
+}
+static int kRackNear(void){
+  for(int a=0;a<KMSN;a++){const TRack*r=&krack[a];const q32 fx=r->x+QM(qsin(r->yaw),QL(13,10)),fz=r->z+QM(qcos(r->yaw),QL(13,10));
+    if(hyp2(PL.x-fx,PL.z-fz)<QI(2)&&qabs(PL.y-r->y)<QL(15,10))return a;}
+  return -1;
+}
+/* ---- building the walks ---- */
+static void kWallBuild(void){
+  static const q32 BK[6][3]={{QI(140),QI(36),QI(40)},{QI(40),QI(60),QI(130)},{QI(40),QI(110),QI(70)},{QI(176),QI(130),QI(50)},{QI(100),QI(50),QI(120)},{QI(60),QI(40),QI(30)}};
+  const Col3 PAGE=kc(TX_FLAT,QI(236),QI(226),QI(196));
+  nKSlot=0;
+  for(int g=0;g<KWG;g++){const int f=g/2;const q32 y=KFY[f],L=kwLedge(g),ri=kwRise();MB mb;mbInit(&mb,QI(32));
+    const q32 xin=KWI-KWD,sL=KWS0+(KWN-1)*KWR;   /* the inner edge of the side walks; where the stair lands */
+    /* the floor of the walk: left (after the stair), right, and the bridge along the outer wall */
+    kWB(&mb,g,-KWI,-xin,sL,KWS1,L-QL(2,10),L,TX_PLANK,K_WOOD,KM_PARQ,1);
+    kWB(&mb,g,xin,KWI,KWS0,KWS1,L-QL(2,10),L,TX_PLANK,K_WOOD,KM_PARQ,1);
+    kWB(&mb,g,-xin,xin,KWS1-KWD,KWS1,L-QL(2,10),L,TX_PLANK,K_WOOD,KM_PARQ,1);
+    /* a carved fascia under the open edge */
+    kWB(&mb,g,-xin-QL(4,100),-xin+QL(4,100),sL,KWS1-KWD,L-QL(42,100),L-QL(2,10),TX_CONC,K_TUF,KM_CARVE,0);
+    kWB(&mb,g,xin-QL(4,100),xin+QL(4,100),KWS0,KWS1-KWD,L-QL(42,100),L-QL(2,10),TX_CONC,K_TUF,KM_CARVE,0);
+    kWB(&mb,g,-xin,xin,KWS1-KWD-QL(4,100),KWS1-KWD+QL(4,100),L-QL(42,100),L-QL(2,10),TX_CONC,K_TUF,KM_CARVE,0);
+    kWB(&mb,g,xin,KWI,KWS0-QL(4,100),KWS0+QL(4,100),L-QL(42,100),L-QL(2,10),TX_CONC,K_TUF,KM_CARVE,0);
+    /* corbels: along the side walls, and two pairs under the bridge clear of the doors */
+    for(q32 s=sL+QL(5,10);s<KWS1-QL(3,10);s+=QL(12,10))kWCorbel(&mb,g,-KWI,s,1,0,L);
+    for(q32 s=KWS0+QL(5,10);s<KWS1-QL(3,10);s+=QL(12,10))kWCorbel(&mb,g,KWI,s,-1,0,L);
+    for(int sd=-1;sd<=1;sd+=2){kWCorbel(&mb,g,sd*QL(24,10),KWS1,0,-1,L);kWCorbel(&mb,g,sd*QL(36,10),KWS1,0,-1,L);}
+    /* the balustrade, open where the stair arrives */
+    kWRail(&mb,g,-xin,-xin,sL,KWS1-KWD,L,1);kWRail(&mb,g,xin,xin,KWS0,KWS1-KWD,L,1);kWRail(&mb,g,-xin,xin,KWS1-KWD,KWS1-KWD,L,0);
+    kWRail(&mb,g,xin,KWI,KWS0,KWS0,L,0);
+    kAdd(&mb);mbInit(&mb,QI(32));
+    /* the stair of books, floating up the left wall: each a closed folio, spine to the wall */
+    for(int k=0;k<KWN-1;k++){const q32 top=y+(k+1)*ri,s0=KWS0+k*KWR,s1=s0+KWR,j=QM(hash2(k,g,3101)-QL(5,10),QL(6,100)),x0=-KWI+QL(2,100)+j,x1=-xin-QL(3,100)+j;
+      const q32*bc=BK[(k*7+g*3)%6];const Col3 cov=kc(TX_FLAT,bc[0],bc[1],bc[2]);
+      kWB(&mb,g,x0,x1,s0+QL(1,100),s1-QL(1,100),top-QL(15,100),top-QL(12,100),TX_FLAT,cov,KM_WEAVE,0);
+      kWB(&mb,g,x0+QL(2,100),x1-QL(3,100),s0+QL(3,100),s1-QL(3,100),top-QL(12,100),top-QL(3,100),TX_FLAT,PAGE,0,0);
+      kWB(&mb,g,x0,x1,s0+QL(1,100),s1-QL(1,100),top-QL(3,100),top,TX_FLAT,cov,KM_WEAVE,0);
+      kWB(&mb,g,x0-QL(2,100),x0+QL(2,100),s0+QL(1,100),s1-QL(1,100),top-QL(15,100),top,TX_FLAT,cov,KM_WEAVE,0);   /* the spine */
+      kWB(&mb,g,x1-QL(3,10),x1-QL(2,10),s0+QL(1,100),s1-QL(1,100),top,top+QL(5,1000),TX_FLAT,K_GOLD,KM_GILT,0);   /* gilt tooling */
+      kWCol(g,-KWI,-xin,s0,s1,top-QL(15,100),top);}
+    /* pedestals for the novelties */
+    for(int i=0;i<KSPG;i++){q32 px,ps;int face;kWPed(g,i,&px,&ps,&face);
+      kWB(&mb,g,px-QL(15,100),px+QL(15,100),ps-QL(15,100),ps+QL(15,100),L,L+QL(56,100),TX_CONC,K_TUF,KM_CARVE,0);
+      kWB(&mb,g,px-QL(2,10),px+QL(2,10),ps-QL(2,10),ps+QL(2,10),L+QL(56,100),L+QL(62,100),TX_CONC,K_TUF,KM_CARVE,0);
+      kWB(&mb,g,px-QL(19,100),px+QL(19,100),ps-QL(19,100),ps+QL(19,100),L,L+QL(7,100),TX_CONC,K_TUF,KM_CARVE,0);
+      kWCol(g,px-QL(15,100),px+QL(15,100),ps-QL(15,100),ps+QL(15,100),L,L+QL(62,100));
+      KSlot*q=&kslot[nKSlot++];const int sg=KWSG(g);q->x=px;q->z=sg*ps;q->y=L+QL(62,100);q->g=g;
+      q->yaw=face==0?-M_PI/2:face==1?M_PI/2:(sg>0?M_PI:0);
+      q->nov=(i%2==0||i==7)?(g*5+i*3+1)%KNOVN:-1;q->filled=q->nov>=0;q->act=0;q->tk=0;q->ph=QI(i);}
+    /* the cabinet of curiosities, under the high end of the north stairs */
+    if(!(g&1)){const q32 x0=-KWI,x1=-KWI+QL(55,100),s0=QL(76,10),s1=QL(89,10);
+      kWB(&mb,g,x0,x1,s0,s1,y,y+QL(9,10),TX_PLANK,K_DARKW,KM_PARQ,1);
+      for(int d=0;d<3;d++){const q32 dy=y+QL(1,10)+d*QL(27,100);kWB(&mb,g,x1,x1+QL(2,100),s0+QL(6,100),s1-QL(6,100),dy,dy+QL(22,100),TX_PLANK,K_WOOD,KM_PARQ,0);
+        for(int h=0;h<2;h++){const q32 hs=s0+QL(4,10)+h*QL(5,10);kWB(&mb,g,x1+QL(2,100),x1+QL(5,100),hs-QL(3,100),hs+QL(3,100),dy+QL(9,100),dy+QL(13,100),TX_FLAT,K_GOLD,KM_GILT,0);}}
+      kWB(&mb,g,x0,x0+QL(5,100),s0,s1,y+QL(9,10),y+QL(19,10),TX_PLANK,K_DARKW,KM_PARQ,0);
+      kWB(&mb,g,x0,x1,s0,s0+QL(5,100),y+QL(9,10),y+QL(19,10),TX_PLANK,K_DARKW,KM_PARQ,0);kWB(&mb,g,x0,x1,s1-QL(5,100),s1,y+QL(9,10),y+QL(19,10),TX_PLANK,K_DARKW,KM_PARQ,0);
+      kWB(&mb,g,x0,x1+QL(4,100),s0-QL(4,100),s1+QL(4,100),y+QL(19,10),y+QL(195,100),TX_PLANK,K_DARKW,KM_CARVE,0);
+      kWB(&mb,g,x0,x1,s0,s1,y+QL(135,100),y+QL(138,100),TX_PLANK,K_WOOD,KM_PARQ,0);
+      kWCol(g,x0,x1,s0,s1,y+QL(9,10),y+QL(195,100));
+      /* what is on its shelves */
+      static const q32 IC[8][3]={{QI(60),QI(110),QI(190)},{QI(236),QI(226),QI(200)},{QI(200),QI(156),QI(74)},{QI(40),QI(140),QI(90)},{QI(200),QI(60),QI(60)},{QI(230),QI(200),QI(120)},{QI(120),QI(60),QI(150)},{QI(250),QI(130),QI(150)}};
+      for(int sh=0;sh<2;sh++)for(int i=0;i<4;i++){const q32 yy=y+QL(9,10)+sh*QL(48,100)+QL(1,100),ss=s0+QL(22,100)+i*QL(29,100),xx=x0+QL(25,100);const q32*c=IC[(i+sh*4+g)%8];const Col3 cc=kc(TX_FLAT,c[0],c[1],c[2]);const int sg=KWSG(g);
+        if((i+sh)%3==0){const int st=mb.n;mbMat=KM_GILT;mbIco(&mb,QL(9,100),TX_FLAT,cc);mbMat=0;mbXf(&mb,st,mT(xx,yy+QL(1,10),sg*ss));}
+        else if((i+sh)%3==1)kCyl(&mb,xx,sg*ss,yy,yy+QL(26,100),QL(5,100),QL(3,100),8,TX_FLAT,cc,KM_GILT,0);
+        else kWB(&mb,g,xx-QL(8,100),xx+QL(8,100),ss-QL(1,10),ss+QL(1,10),yy,yy+QL(14,100),TX_FLAT,cc,KM_GILT,0);}
+      {const int st=mb.n;mbMat=KM_GILT;mbIco(&mb,QL(1,10),TX_FLAT,K_GOLD);mbMat=0;mbXf(&mb,st,mT(x0+QL(28,100),y+QL(205,100),KWSG(g)*((s0+s1)/2)));}}
+    kAdd(&mb);}
+  kRacksBuild();
+}
+/* ---- the cabinet: where you stand to use it ---- */
+static int kCabNear(void){
+  for(int g=0;g<KWG;g+=2){const q32 y=KFY[g/2];if(qabs(PL.y-y)>QI(1))continue;if(hyp2(PL.x-(-KWI+QL(13,10)),PL.z-KWSG(g)*QL(825,100))<QL(13,10))return g;}
+  return -1;
+}
+static int kSlotNear(void){
+  int bi=-1;q32 bd=QL(115,100);
+  for(int i=0;i<nKSlot;i++){const KSlot*k=&kslot[i];if(qabs(PL.y-(k->y-QL(62,100)))>QL(6,10))continue;const q32 d=hyp2(PL.x-k->x,PL.z-k->z);if(d<bd){bd=d;bi=i;}}
+  return bi;
+}
+static q32 kNHz(int g,int deg,int oct){const MSyn*m=&MS[KMS0+g/2];return QM(440*qpow(QI(2),QD(QI((msNote(m,deg)-69)),QI(12))),qpow(QI(2),QI(oct)));}
+static void kWindUp(KSlot*k,int say){
+  k->act=kNovDur(k->nov);k->tk=0;
+  if(k->nov==15){MSyn*m=&MS[KMS0+k->g/2];if(auLive())pthread_mutex_lock(&AU.mu);msMutate(m,(uint32_t)QT(QM(frand(),QI(1000000))));if(auLive())pthread_mutex_unlock(&AU.mu);}
+  if(k->nov==13)k->ph=0;
+  if(say)kSay(KNOVLINE[k->nov],QI(6));
+}
+/* ---- F ---- */
+static int kWallUse(void){
+  if(trPanel>=0){trPanel=-1;sndTone(0,QL(8,100),OSC_SINE,QI(700),QI(500),QL(3,100),0,0);return 1;}
+  {const int a=kRackNear();if(a>=0){trPanel=KMS0+a;trSel=0;nToasts=0;sndTone(0,QL(12,100),OSC_SINE,QI(500),QI(900),QL(3,100),0,0);return 1;}}
+  {const int g=kCabNear();if(g>=0){char b[160];
+    if(kCarry>=0){snprintf(b,sizeof b,"You put %s%s back in the cabinet. It closes with a click.",kThe(kCarry),KNOVNAME[kCarry]);kCarry=-1;}
+    else{kCarry=kNext;kNext=(kNext+5)%KNOVN;snprintf(b,sizeof b,"From the cabinet of curiosities: %s%s. Take it up the book stair to a pedestal.",kA(kCarry),KNOVNAME[kCarry]);}
+    kSay(b,QI(5));sndNoise(0,QL(2,10),FT_BP,QI(1400),QI(2),QL(5,100),0,0);sndTone(QL(1,10),QL(3,10),OSC_SINE,QI(1320),QI(1760),QL(3,100),0,0);return 1;}}
+  {const int i=kSlotNear();if(i>=0){KSlot*k=&kslot[i];char b[160];
+    if(kCarry>=0){const int was=k->nov;k->nov=kCarry;kCarry=was;
+      if(!k->filled){k->filled=1;kPlaced++;score+=QI(10);}
+      if(was>=0)snprintf(b,sizeof b,"You set down %s%s and take %s%s.",kThe(k->nov),KNOVNAME[k->nov],kThe(was),KNOVNAME[was]);
+      else snprintf(b,sizeof b,"You set %s%s on the pedestal and wind it up.",kThe(k->nov),KNOVNAME[k->nov]);
+      kWindUp(k,0);kSay(b,QI(6));sndNoise(0,QL(8,100),FT_BP,QI(700),QI(2),QL(6,100),0,0);
+      /* a full walk: everything on it plays at once */
+      int full=1;for(int j=0;j<nKSlot;j++)if(kslot[j].g==k->g&&kslot[j].nov<0)full=0;
+      if(full&&!(kWallFull&(1<<k->g))){kWallFull|=1<<k->g;score+=QI(100);static const char*WN[KWG]={"THE ENTRANCE HALL","THE GUARD HALL","THE NORTH HALL","THE SOUTH HALL"};
+        snprintf(b,sizeof b,"%s WALL WALK IS FULL OF WONDERS \xc2\xb7 +100",WN[k->g]);toast(b,0xffffd78a,QI(3));
+        for(int j=0;j<nKSlot;j++)if(kslot[j].g==k->g)kWindUp(&kslot[j],0);}
+      return 1;}
+    if(k->nov>=0){kWindUp(k,1);return 1;}
+    kSay("An empty pedestal. The cabinet of curiosities below the book stair has things to put here.",QI(4));return 1;}}
+  return 0;
+}
+static int kWallPrompt(void){
+  if(trPanel>=0){chPrompt[0]=0;return 1;}
+  {const int a=kRackNear();if(a>=0){snprintf(chPrompt,sizeof chPrompt,"*F* play the %s synth",KSNS[a]);return 1;}}
+  {const int g=kCabNear();if(g>=0){if(kCarry>=0)snprintf(chPrompt,sizeof chPrompt,"*F* put %s%s back",kThe(kCarry),KNOVNAME[kCarry]);else snprintf(chPrompt,sizeof chPrompt,"*F* take a novelty from the cabinet of curiosities");return 1;}}
+  {const int i=kSlotNear();if(i>=0){const KSlot*k=&kslot[i];
+    if(kCarry>=0&&k->nov>=0)snprintf(chPrompt,sizeof chPrompt,"*F* swap %s%s for %s%s",kThe(kCarry),KNOVNAME[kCarry],kThe(k->nov),KNOVNAME[k->nov]);
+    else if(kCarry>=0)snprintf(chPrompt,sizeof chPrompt,"*F* put %s%s here",kThe(kCarry),KNOVNAME[kCarry]);
+    else if(k->nov>=0)snprintf(chPrompt,sizeof chPrompt,k->act>0?"*F* wind up %s%s again":"*F* wind up %s%s",kThe(k->nov),KNOVNAME[k->nov]);
+    else snprintf(chPrompt,sizeof chPrompt,"An empty pedestal");
+    return 1;}}
+  return 0;
+}
+/* ---- what you hear ---- */
+static void kSynthGains(void){
+  q32 w[MS_MAX]={0},sum=0,*k=w+KMS0;const q32 x=PL.x,y=PL.y,z=PL.z;
+  const int inKeep=(qabs(x)<KB+QL(8,10)&&qabs(z)<KB+QL(8,10))||hyp2(qabs(x)-KB,qabs(z)-KB)<KTR;
+  if(inKeep&&y>-QL(5,10)){
+    if(y>QL(204,10)){k[3]=QI(1);k[2]=QL(1,10);}
+    else{const int f=y<QI(6)?0:y<QI(13)?1:2;k[f]=QI(1);if(f>0)k[f-1]=QL(12,100);if(f<2)k[f+1]=QL(12,100);if(f==0)k[4]=QL(15,100);}}
+  else{const int foot=kFoot(x,z);
+    if(foot)k[4]=y>QI(4)?QL(2,10):QI(1);
+    k[5]=kss(QI(36),QI(12),hyp2(x,z-QI(62)));k[6]=kss(QI(16),QI(5),qabs(z-QI(96)));
+    if(!foot)k[7]=qmax(0,QL(8,10)-k[5]-k[6]);}
+  if(trPanel>=KMS0)w[trPanel]=qmax(w[trPanel],QL(15,10));
+  for(int a=0;a<MS_MAX;a++)sum+=w[a];if(sum>QI(1))for(int a=0;a<MS_MAX;a++)w[a]=QD(w[a],sum);
+  msGains(w);
+}
+static void kNovSound(KSlot*k,q32 g,q32 pan){
+  const int G=k->g;const MSyn*m=&MS[KMS0+G/2];
+  switch(k->nov){
+  case 0:{const int d=(int)(QT(k->ph*4)%11),deg=(d*3+(d>>1))%8;sndTone(0,QL(6,10),OSC_SINE,kNHz(G,deg,2),kNHz(G,deg,2),QM(QL(6,100),g),pan,0);k->tk=QL(24,100);}break;
+  case 1:sndTone(0,QL(16,100),OSC_SINE,QI(740),QI(735),QM(QL(8,100),g),pan,0);sndTone(QL(24,100),QL(22,100),OSC_SINE,QI(587),QI(582),QM(QL(8,100),g),pan,0);k->tk=QL(15,10);break;
+  case 2:if(g>QL(3,10))sndChirp(pan);k->tk=QL(4,10)+QM(QL(3,10),hash2(QT(k->ph*7),G,3201));break;
+  case 3:sndTone(0,k->act,OSC_SINE,kNHz(G,0,-1),kNHz(G,0,-1),QM(QL(4,100),g),pan,1);sndTone(0,k->act,OSC_SINE,kNHz(G,2,-1),kNHz(G,2,-1),QM(QL(25,1000),g),pan,1);k->tk=QI(99);break;
+  case 4:sndNoise(0,QL(3,100),FT_BP,QI(3400),QI(4),QM(QL(9,100),g),pan,0);k->tk=QL(45,100);break;
+  case 5:sndNoise(0,QL(25,10),FT_HP,QI(6000),QL(7,10),QM(QL(2,100),g),pan,0);for(int i=0;i<4;i++)sndTone(i*QL(18,100),QL(9,10),OSC_SINE,kNHz(G,i*2,3),kNHz(G,i*2,3),QM(QL(3,100),g),pan,0);k->tk=QI(99);break;
+  case 6:sndNoise(0,QL(16,10),FT_LP,QI(500),QL(7,10),QM(QL(4,100),g),pan,0);sndTone(QL(4,10),QL(3,10),OSC_SAW,QI(90),QI(70),QM(QL(15,1000),g),pan,0);k->tk=QI(2);break;
+  case 7:{const int a=(int)(QT(k->ph*3)%7),b=(a*5+3)%7;sndTone(0,QL(8,10),OSC_SINE,kNHz(G,a,1),kNHz(G,b,1),QM(QL(5,100),g),pan,1);k->tk=QL(7,10);}break;
+  case 8:sndNoise(0,QL(5,100),FT_HP,QI(4000),QL(7,10),QM(QL(5,100),g),pan,0);if(k->ph<QL(2,10))sndTone(0,k->act,OSC_SAW,QI(120),QI(120),QM(QL(12,1000),g),pan,0);k->tk=QL(9,100)+QM(QL(1,10),hash2(QT(k->ph*13),G,3202));break;
+  case 9:sndTone(0,QL(2,10),OSC_SINE,QI(2600),QI(2600),QM(QL(3,100),g),pan,0);k->tk=QL(24,10);break;
+  case 10:{const q32 bpm=QI(50)+130*m->p[MP_TEMPO];sndNoise(0,QL(2,100),FT_BP,QI(2000),QI(6),QM(QL(1,10),g),pan,0);k->tk=QD(QI(60),bpm);}break;
+  case 11:sndTone(0,QL(14,100),OSC_SQUARE,QI(430),QI(360),QM(QL(3,100),g),pan,0);sndNoise(0,QL(14,100),FT_BP,QI(900),QI(3),QM(QL(4,100),g),pan,0);k->tk=QL(11,10);break;
+  case 12:sndNoise(0,k->act,FT_BP,QI(300),QI(2),QM(QL(2,100),g),pan,QI(500));k->tk=QI(99);break;
+  case 13:sndNoise(0,QL(15,100),FT_BP,QI(500),QI(2),QM(QL(6,100),g),pan,0);sndNoise(QL(2,10),k->act,FT_HP,QI(5000),QL(7,10),QM(QL(12,1000),g),pan,0);k->tk=QI(99);break;
+  case 14:sndTone(0,QL(5,10),OSC_SINE,QI(90),QI(140),QM(QL(5,100),g),pan,0);k->tk=QL(16,10);break;
+  default:{const int s=(int)(QT(k->ph*8)%4);sndTone(0,QL(1,10),OSC_SQUARE,kNHz(G,s*2,1),kNHz(G,s*2,1),QM(QL(3,100),g),pan,0);k->tk=QL(15,100);}break;
+  }
+}
+static void kWallUpdate(q32 dt){
+  if(trPanel>=0)trPanelInput(dt);
+  kSynthGains();
+  for(int i=0;i<nKSlot;i++){KSlot*k=&kslot[i];if(k->nov<0){k->act=0;continue;}
+    const int on=k->act>0;k->ph+=QM(dt,on?QI(1):QL(25,100));
+    if(!on)continue;
+    k->act-=dt;k->tk-=dt;
+    const q32 dx=k->x-PL.x,dz=k->z-PL.z,d=hyp2(dx,dz);
+    if(k->tk<=0&&k->act>0){if(d<QI(16)&&qabs(k->y-PL.y)<QI(5)){const q32 g=QI(1)-QD(d,QI(16)),pan=QM(clampd(qsin(qatan2(dx,dz)-PL.yaw),QI(-1),QI(1)),QL(7,10));kNovSound(k,g,pan);}else k->tk=QL(3,10);}
+    if(k->act<0)k->act=0;}
+}
+/* ---- drawing the novelties: each in its own frame, facing the walk ---- */
+static M34 kNM;
+#define KNSC QL(15,10)   /* the novelties are drawn half as big again as life, to read from the hall floor */
+static void kNB(q32 ox,q32 oy,q32 oz,q32 sx,q32 sy,q32 sz,const q32*c){part3(kNM,ox,oy,oz,sx,sy,sz,TX_FLAT,c);}
+static void kNBM(M34 M,q32 ox,q32 oy,q32 oz,q32 sx,q32 sy,q32 sz,const q32*c){part3(mMul(kNM,M),ox,oy,oz,sx,sy,sz,TX_FLAT,c);}
+static void kNBall(q32 ox,q32 oy,q32 oz,q32 r,const q32*c,int lit,int blend){drawMeshO(&M_ICO,mMul(kNM,mC(2,mT(ox,oy,oz),mS(r,r,r))),DO(.lit=lit,.blend=blend,.tint=c));}
+static void kNBallS(q32 ox,q32 oy,q32 oz,q32 rx,q32 ry,q32 rz,const q32*c,int lit,int blend){drawMeshO(&M_ICO,mMul(kNM,mC(2,mT(ox,oy,oz),mS(rx,ry,rz))),DO(.lit=lit,.blend=blend,.tint=c));}
+static void kNX(q32 x,q32 y,q32 z,q32*o){const q32*m=kNM.m;o[0]=QM(m[0],x)+QM(m[1],y)+QM(m[2],z)+m[3];o[1]=QM(m[4],x)+QM(m[5],y)+QM(m[6],z)+m[7];o[2]=QM(m[8],x)+QM(m[9],y)+QM(m[10],z)+m[11];}
+static void kNCyl(q32 ax,q32 ay,q32 az,q32 bx,q32 by,q32 bz,q32 r,q32 ang,const q32*c,int lit){q32 A[3],B[3];kNX(ax,ay,az,A);kNX(bx,by,bz,B);kCylP(A[0],A[1],A[2],B[0],B[1],B[2],QM(r,KNSC),ang,c,lit);}
+static void kDrawNovelty(const KSlot*k,q32 t){
+  static const q32 OAK[3]={QL(55,100),QL(36,100),QL(2,10)},DKW[3]={QL(3,10),QL(19,100),QL(11,100)},BRS[3]={QL(85,100),QL(64,100),QL(28,100)},STL[3]={QL(74,100),QL(76,100),QL(8,10)},
+    CRM[3]={QL(93,100),QL(9,10),QL(8,10)},BLK[3]={QL(1,10),QL(1,10),QL(11,100)},RED[3]={QL(75,100),QL(14,100),QL(12,100)},CU[3]={QL(8,10),QL(45,100),QL(25,100)},
+    GLS[3]={QL(12,100),QL(18,100),QL(22,100)},GRN[3]={QL(2,10),QL(55,100),QL(3,10)},WHT[3]={QI(1),QI(1),QI(1)},TUF[3]={QL(9,10),QL(86,100),QL(74,100)},
+    YEL[3]={QI(1),QL(85,100),QL(2,10)},PNK[3]={QI(1),QL(35,100),QL(55,100)},PUR[3]={QL(45,100),QL(2,10),QL(7,10)};
+  kNM=mC(3,mT(k->x,k->y,k->z),mRY(k->yaw),mS(KNSC,KNSC,KNSC));
+  const q32 a=k->act>0?QI(1):0,ph=k->ph;
+  switch(k->nov){
+  case 0:{ /* music box: the lid opens, the cylinder turns, a dancer spins */
+    kNB(0,QL(6,100),0,QL(28,100),QL(12,100),QL(2,10),OAK);kNB(0,QL(121,1000),QL(101,1000),QL(26,100),QL(1,100),QL(5,1000),BRS);
+    const q32 op=a?QL(16,10):0;kNBM(mC(2,mT(0,QL(12,100),-QL(1,10)),mRX(-op)),0,QL(1,100),QL(1,10),QL(28,100),QL(2,100),QL(2,10),OAK);
+    kNCyl(-QL(1,10),QL(1,10),-QL(3,100),QL(1,10),QL(1,10),-QL(3,100),QL(25,1000),QM(ph,QI(3)),BRS,0);
+    for(int i=0;i<8;i++)kNB(-QL(9,100)+i*QL(26,1000),QL(1,10),QL(2,100),QL(15,1000),QL(4,1000),QL(6,100),STL);
+    kNCyl(QL(14,100),QL(6,100),0,QL(19,100),QL(6,100),0,QL(6,1000),0,BRS,0);kNB(QL(19,100),QL(6,100),QL(2,100),QL(1,100),QL(1,100),QL(5,100),BRS);
+    if(a){const M34 D=mC(2,mT(0,QL(13,100),QL(5,100)),mRY(QM(ph,QI(5))));kNBM(D,0,QL(4,100),0,QL(2,100),QL(6,100),QL(2,100),PNK);kNBM(D,0,QL(8,100),0,QL(12,1000),QL(12,1000),QL(12,1000),CRM);kNBM(D,0,QL(4,100),0,QL(7,100),QL(5,1000),QL(1,100),PNK);}
+  }break;
+  case 1:{ /* cuckoo clock: the bird comes out of its door, the pendulum swings */
+    kNB(0,QL(25,100),0,QL(26,100),QL(3,10),QL(12,100),DKW);
+    kNBM(mC(2,mT(-QL(8,100),QL(43,100),0),mRZ(QL(6,10))),0,0,0,QL(2,10),QL(25,1000),QL(16,100),OAK);kNBM(mC(2,mT(QL(8,100),QL(43,100),0),mRZ(-QL(6,10))),0,0,0,QL(2,10),QL(25,1000),QL(16,100),OAK);
+    kNCyl(0,QL(22,100),QL(6,100),0,QL(22,100),QL(65,1000),QL(7,100),0,CRM,0);
+    const q32 hh=-QM(t,QL(5,100)),mh=-QM(t,QL(6,10));kNBM(mC(2,mT(0,QL(22,100),QL(67,1000)),mRZ(hh)),0,QL(25,1000),0,QL(6,1000),QL(5,100),QL(3,1000),BLK);kNBM(mC(2,mT(0,QL(22,100),QL(68,1000)),mRZ(mh)),0,QL(3,100),0,QL(4,1000),QL(65,1000),QL(3,1000),BLK);
+    const q32 out=a?QM(clampd(qsin(QM(ph,QL(42,10))),0,QI(1)),QL(8,100)):0;kNB(0,QL(345,1000),QL(6,100),QL(6,100),QL(5,100),QL(4,1000),BLK);
+    kNBall(0,QL(345,1000),QL(4,100)+out,QL(2,100),YEL,0,0);kNB(0,QL(35,100),QL(62,1000)+out,QL(1,100),QL(5,1000),QL(2,100),RED);
+    const q32 sw=QM(QL(3,10),qsin(QM(t,QL(45,10))));const M34 P=mC(2,mT(0,QL(1,10),QL(3,100)),mRZ(sw));kNBM(P,0,-QL(12,100),0,QL(5,1000),QL(24,100),QL(5,1000),BRS);kNBM(P,0,-QL(24,100),0,QL(4,100),QL(4,100),QL(1,100),BRS);
+    for(int s=-1;s<=1;s+=2)kNB(s*QL(5,100),-QL(5,100)-QM(QL(5,100),qsin(t+QI(s))),QL(2,100),QL(25,1000),QL(6,100),QL(25,1000),DKW);
+  }break;
+  case 2:{ /* the singing bird in its gilt cage */
+    kNCyl(0,0,0,0,QL(3,100),0,QL(11,100),0,BRS,0);
+    for(int i=0;i<10;i++){const q32 an=i*TAU/10,x=QM(qsin(an),QL(1,10)),z=QM(qcos(an),QL(1,10));kNCyl(x,QL(3,100),z,QM(x,QL(4,10)),QL(3,10),QM(z,QL(4,10)),QL(3,1000),0,BRS,0);}
+    kNBall(0,QL(31,100),0,QL(2,100),BRS,0,0);kNCyl(-QL(7,100),QL(12,100),0,QL(7,100),QL(12,100),0,QL(5,1000),0,BRS,0);
+    const q32 hop=a?QM(qabs(qsin(QM(ph,QI(9)))),QL(15,1000)):0,tw=a?QM(QL(4,10),qsin(QM(ph,QI(7)))):0;const M34 B=mC(2,mT(0,QL(15,100)+hop,0),mRY(tw));
+    kNBM(B,0,QL(25,1000),0,QL(4,100),QL(45,1000),QL(7,100),YEL);kNBM(B,0,QL(6,100),QL(3,100),QL(35,1000),QL(35,1000),QL(35,1000),YEL);kNBM(B,0,QL(58,1000),QL(55,1000),QL(1,100),QL(1,100),QL(25,1000),RED);
+    kNBM(B,0,QL(3,100),-QL(5,100),QL(3,100),QL(1,100),QL(5,100),GRN);
+    const q32 fl=a?QM(QL(6,10),qabs(qsin(QM(ph,QI(15))))):0;for(int s=-1;s<=1;s+=2)kNBM(mMul(B,mC(2,mT(s*QL(2,100),QL(35,1000),0),mRZ(s*fl))),s*QL(25,1000),0,0,QL(5,100),QL(5,1000),QL(5,100),GRN);
+  }break;
+  case 3:{ /* orrery */
+    kNCyl(0,0,0,0,QL(4,100),0,QL(12,100),0,OAK,0);kNCyl(0,QL(4,100),0,0,QL(2,10),0,QL(6,1000),0,BRS,0);
+    static const q32 PR_[5]={QL(5,100),QL(75,1000),QL(105,1000),QL(14,100),QL(18,100)},PS[5]={QL(42,10),QL(16,10),QI(1),QL(53,100),QL(2,10)},PZ[5]={QL(9,1000),QL(13,1000),QL(14,1000),QL(11,1000),QL(2,100)};
+    static const q32 PC[5][3]={{QL(6,10),QL(6,10),QL(6,10)},{QL(9,10),QL(8,10),QL(5,10)},{QL(25,100),QL(45,100),QL(9,10)},{QL(85,100),QL(35,100),QL(2,10)},{QL(9,10),QL(8,10),QL(55,100)}};
+    static const q32 SUN[3]={QI(1),QL(8,10),QL(3,10)};kNBall(0,QL(2,10),0,QL(3,100),SUN,1,0);
+    for(int i=0;i<5;i++){const q32 an=QM(QM(ph,a?QI(2):QL(3,10)),PS[i])+QI(i),y=QL(16,100)-i*QL(1,100),x=QM(qsin(an),PR_[i]),z=QM(qcos(an),PR_[i]);
+      kNCyl(0,y,0,x,y,z,QL(25,10000),0,BRS,0);kNBall(x,y+QL(1,100),z,PZ[i],PC[i],0,0);if(i==4)kNBallS(x,y+QL(1,100),z,QL(36,1000),QL(4,1000),QL(36,1000),CRM,0,0);}
+  }break;
+  case 4:{ /* Newton's cradle */
+    kNB(0,QL(1,100),0,QL(26,100),QL(2,100),QL(14,100),OAK);
+    for(int s=-1;s<=1;s+=2){kNCyl(-QL(11,100),QL(2,100),s*QL(5,100),-QL(11,100),QL(22,100),s*QL(5,100),QL(5,1000),0,STL,0);kNCyl(QL(11,100),QL(2,100),s*QL(5,100),QL(11,100),QL(22,100),s*QL(5,100),QL(5,1000),0,STL,0);
+      kNCyl(-QL(11,100),QL(22,100),s*QL(5,100),QL(11,100),QL(22,100),s*QL(5,100),QL(5,1000),0,STL,0);}
+    const q32 cyc=qmod(QM(ph,QL(22,10)),QI(2)),sw=a?QM(QL(55,100),qsin(QM(qmod(cyc,QI(1)),M_PI))):0;
+    for(int i=0;i<5;i++){q32 an=0;if(i==0&&cyc<QI(1))an=-sw;if(i==4&&cyc>=QI(1))an=sw;const q32 bx=-QL(8,100)+i*QL(4,100);
+      const q32 px=bx+QM(qsin(an),QL(15,100)),py=QL(22,100)-QM(qcos(an),QL(15,100));
+      kNCyl(bx,QL(22,100),QL(5,100),px,py,0,QL(12,10000),0,STL,0);kNCyl(bx,QL(22,100),-QL(5,100),px,py,0,QL(12,10000),0,STL,0);kNBall(px,py,0,QL(2,100),STL,0,0);}
+  }break;
+  case 5:{ /* snow globe with the keep inside */
+    kNCyl(0,0,0,0,QL(6,100),0,QL(1,10),0,DKW,0);
+    kNB(0,QL(1,10),0,QL(7,100),QL(6,100),QL(7,100),TUF);for(int i=0;i<4;i++){const q32 x=(i&1)?QL(35,1000):-QL(35,1000),z=(i&2)?QL(35,1000):-QL(35,1000);kNCyl(x,QL(7,100),z,x,QL(14,100),z,QL(15,1000),0,TUF,0);kNCyl(x,QL(14,100),z,x,QL(16,100),z,QL(15,1000),0,GLS,0);}
+    kNCyl(0,QL(13,100),0,0,QL(18,100),0,QL(12,1000),0,TUF,0);
+    static const q32 GL[3]={QL(1,10),QL(13,100),QL(18,100)};kNBall(0,QL(14,100),0,QL(11,100),GL,0,2);
+    cMat(TX_FLAT,QI(255),QI(255),QI(255),QI(1),0,1);
+    for(int i=0;i<(a?24:8);i++){const q32 an=QM(ph,QL(15,10)+QL(1,10)*(i%5))+i*QL(9,10),r=QM(QL(8,100),hash2(i,7,3301)),yy=QL(7,100)+qmod(QL(16,100)-QM(ph,QL(3,100))+QM(hash2(i,8,3301),QL(16,100)),QL(16,100));
+      q32 P[3];kNX(QM(qsin(an),r),yy,QM(qcos(an),r),P);RT_SELF=1;kDot(P[0],P[1],P[2],QL(7,1000));RT_SELF=0;}
+  }break;
+  case 6:{ /* ship in a bottle, rocking on the waves inside */
+    kNB(-QL(9,100),QL(2,100),0,QL(2,100),QL(4,100),QL(1,10),OAK);kNB(QL(9,100),QL(2,100),0,QL(2,100),QL(4,100),QL(1,10),OAK);
+    static const q32 GL[3]={QL(8,100),QL(16,100),QL(1,10)},SEA[3]={QL(1,10),QL(3,10),QL(5,10)};kNBallS(0,QL(1,10),0,QL(17,100),QL(6,100),QL(6,100),GL,0,2);kNCyl(QL(16,100),QL(1,10),0,QL(25,100),QL(1,10),0,QL(2,100),0,GLS,0);kNCyl(QL(25,100),QL(1,10),0,QL(27,100),QL(1,10),0,QL(17,1000),0,DKW,0);
+    kNB(0,QL(65,1000),0,QL(28,100),QL(1,100),QL(9,100),SEA);
+    const M34 S=mC(2,mT(0,QL(8,100),0),mRZ(QM(QL(12,100),qsin(QM(ph,QI(2))))));kNBM(S,0,0,0,QL(14,100),QL(2,100),QL(35,1000),DKW);
+    for(int m_=0;m_<2;m_++){const q32 mx=-QL(3,100)+m_*QL(55,1000);kNBM(S,mx,QL(5,100),0,QL(3,1000),QL(9,100),QL(3,1000),DKW);kNBM(S,mx,QL(55,1000),0,QL(3,1000),QL(6,100),QL(4,100),CRM);}
+  }break;
+  case 7:{ /* theremin, and the ghost of a hand */
+    kNB(0,QL(7,100),0,QL(24,100),QL(1,10),QL(12,100),OAK);kNB(0,QL(125,1000),0,QL(25,100),QL(1,100),QL(13,100),DKW);
+    kNCyl(QL(1,10),QL(13,100),-QL(3,100),QL(1,10),QL(46,100),-QL(3,100),QL(4,1000),0,STL,0);
+    for(int i=0;i<10;i++){const q32 a0=i*M_PI/9,a1=(i+1)*M_PI/9;kNCyl(-QL(12,100)-QM(qsin(a0),QL(7,100)),QL(1,10)+QM(qcos(a0),QL(5,100)),-QL(3,100),-QL(12,100)-QM(qsin(a1),QL(7,100)),QL(1,10)+QM(qcos(a1),QL(5,100)),-QL(3,100),QL(4,1000),0,STL,0);}
+    if(a){static const q32 GH[3]={QL(35,100),QL(4,10),QL(55,100)};const q32 hx=QL(1,10)+QL(5,100)+QM(QL(5,100),qsin(QM(ph,QL(23,10)))),hy=QL(3,10)+QM(QL(1,10),qsin(QM(ph,QL(17,10))));kNBallS(hx,hy,QL(2,100),QL(3,100),QL(45,1000),QL(15,1000),GH,1,2);}
+  }break;
+  case 8:{ /* Tesla coil */
+    kNB(0,QL(2,100),0,QL(2,10),QL(4,100),QL(2,10),DKW);kNCyl(0,QL(4,100),0,0,QL(7,100),0,QL(7,100),0,CU,0);kNCyl(0,QL(7,100),0,0,QL(33,100),0,QL(3,100),0,CRM,0);
+    for(int i=0;i<6;i++)kNCyl(0,QL(9,100)+i*QL(4,100),0,0,QL(1,10)+i*QL(4,100),0,QL(31,1000),0,CU,0);
+    kNBallS(0,QL(36,100),0,QL(7,100),QL(25,1000),QL(7,100),STL,0,0);
+    if(a){static const q32 SP[3]={QL(7,10),QL(75,100),QI(1)};const int fr=QT(QM(ph,QI(18)));cMat(TX_FLAT,QI(200),QI(210),QI(255),QI(1),0,1);
+      for(int b=0;b<4;b++){q32 px=0,py=QL(36,100),pz=0;const q32 an=QM(hash2(fr,b,3401),TAU);
+        for(int s=1;s<=5;s++){const q32 r=QL(7,100)+s*QL(35,1000),nx=QM(qsin(an+QM(hash2(fr,b*7+s,3402)-QL(5,10),QL(8,10))),r),nz=QM(qcos(an),r),ny=QL(36,100)+QM(hash2(fr,b*9+s,3403)-QL(5,10),QL(12,100));
+          kNCyl(px,py,pz,nx,ny,nz,QL(3,1000),0,SP,1);px=nx;py=ny;pz=nz;}}}
+  }break;
+  case 9:{ /* drinking bird, and its glass */
+    for(int s=-1;s<=1;s+=2)kNCyl(s*QL(4,100),0,0,s*QL(2,100),QL(16,100),0,QL(4,1000),0,BLK,0);
+    const q32 tilt=QM(QL(5,10),qsin(QM(ph,QL(26,10))))+QL(2,10);const M34 B=mC(2,mT(0,QL(16,100),0),mRZ(-tilt));
+    static const q32 GL[3]={QL(55,100),QL(7,10),QL(85,100)};kNBM(B,0,0,0,QL(1,100),QL(26,100),QL(1,100),GL);
+    drawMeshO(&M_ICO,mMul(kNM,mMul(B,mC(2,mT(0,-QL(13,100),0),mS(QL(35,1000),QL(35,1000),QL(35,1000))))),DO(.tint=RED));
+    drawMeshO(&M_ICO,mMul(kNM,mMul(B,mC(2,mT(0,QL(13,100),0),mS(QL(3,100),QL(3,100),QL(3,100))))),DO(.tint=RED));
+    kNBM(B,QL(4,100),QL(13,100),0,QL(4,100),QL(8,1000),QL(8,1000),BLK);kNBM(B,0,QL(16,100),0,QL(5,100),QL(1,100),QL(5,100),BLK);
+    kNCyl(QL(12,100),0,0,QL(12,100),QL(1,10),0,QL(3,100),0,GLS,0);
+  }break;
+  case 10:{ /* metronome */
+    kNB(0,QL(5,100),0,QL(12,100),QL(1,10),QL(8,100),DKW);kNB(0,QL(15,100),0,QL(8,100),QL(1,10),QL(65,1000),DKW);kNB(0,QL(23,100),0,QL(4,100),QL(6,100),QL(5,100),DKW);
+    const MSyn*m=&MS[KMS0+k->g/2];const q32 bpm=QI(50)+130*m->p[MP_TEMPO],sw=a?QM(QL(5,10),qsin(QM(QM(ph,QD(bpm,QI(60))),M_PI))):0;
+    const M34 P=mC(2,mT(0,QL(5,100),QL(42,1000)),mRZ(sw));kNBM(P,0,QL(12,100),0,QL(5,1000),QL(24,100),QL(4,1000),STL);kNBM(P,0,QL(18,100),0,QL(25,1000),QL(25,1000),QL(1,100),BRS);
+  }break;
+  case 11:{ /* Vaucanson's duck on its plinth */
+    kNB(0,QL(4,100),0,QL(24,100),QL(8,100),QL(14,100),OAK);
+    const q32 bob=a?QM(QL(1,100),qsin(QM(ph,QI(9)))):0;const M34 D=mC(2,mT(0,QL(15,100)+bob,0),mRY(M_PI/2));
+    drawMeshO(&M_ICO,mMul(kNM,mMul(D,mS(QL(5,100),QL(45,1000),QL(9,100)))),DO(.tint=CU));
+    const q32 nd=a?QM(QL(3,10),qsin(QM(ph,QI(4)))):0;const M34 Nk=mMul(D,mC(2,mT(0,QL(3,100),QL(7,100)),mRX(-QL(6,10)+nd)));
+    kNBM(Nk,0,QL(4,100),0,QL(15,1000),QL(8,100),QL(15,1000),CU);drawMeshO(&M_ICO,mMul(kNM,mMul(Nk,mC(2,mT(0,QL(85,1000),QL(1,100)),mS(QL(22,1000),QL(22,1000),QL(28,1000))))),DO(.tint=CU));
+    kNBM(Nk,0,QL(8,100),QL(4,100),QL(15,1000),QL(6,1000),QL(3,100),YEL);
+    const q32 fl=a?QM(QL(7,10),qabs(qsin(QM(ph,QI(6))))):QL(1,10);for(int s=-1;s<=1;s+=2)kNBM(mMul(D,mC(2,mT(s*QL(4,100),QL(2,100),0),mRZ(s*fl))),s*QL(35,1000),0,-QL(1,100),QL(7,100),QL(5,1000),QL(8,100),CU);
+    kNBM(D,0,-QL(5,100),QL(2,100),QL(1,100),QL(6,100),QL(1,100),YEL);
+  }break;
+  case 12:{ /* zoetrope */
+    kNCyl(0,0,0,0,QL(2,100),0,QL(1,10),0,DKW,0);kNCyl(0,QL(2,100),0,0,QL(1,10),0,QL(8,1000),0,BRS,0);
+    const q32 sp=QM(ph,a?QI(9):QL(4,10));
+    for(int i=0;i<12;i++){const q32 an=sp+i*TAU/12,x=QM(qsin(an),QL(12,100)),z=QM(qcos(an),QL(12,100));
+      kNBM(mC(2,mT(x,QL(17,100),z),mRY(an)),0,0,0,QL(5,100),QL(14,100),QL(6,1000),(i&1)?BLK:RED);
+      const q32 ia=an+TAU/24,ix=QM(qsin(ia),QL(1,10)),iz=QM(qcos(ia),QL(1,10)),leg=QM(QL(1,100),qsin(QI(i)));kNBM(mC(2,mT(ix,QL(16,100),iz),mRY(ia)),0,0,0,QL(6,1000),QL(25,1000)+leg,QL(4,100),WHT);}
+    kNCyl(0,QL(1,10),0,0,QL(11,100),0,QL(12,100),sp,BLK,0);
+  }break;
+  case 13:{ /* hourglass: flips when wound, then the sand runs */
+    const q32 fl=QM(clampd(QD(k->ph,QL(6,10)),0,QI(1)),M_PI),run=clampd(QD(k->ph-QL(6,10),QI(9)),0,QI(1));
+    const M34 H=mC(2,mT(0,QL(15,100),0),mRZ(k->act>0||k->ph<QL(6,10)?fl:0));
+    kNBM(H,0,-QL(13,100),0,QL(14,100),QL(2,100),QL(14,100),OAK);kNBM(H,0,QL(13,100),0,QL(14,100),QL(2,100),QL(14,100),OAK);
+    for(int i=0;i<3;i++){const q32 an=i*TAU/3;kNBM(H,QM(qsin(an),QL(55,1000)),0,QM(qcos(an),QL(55,1000)),QL(1,100),QL(24,100),QL(1,100),OAK);}
+    static const q32 GL[3]={QL(12,100),QL(13,100),QL(15,100)},SAND[3]={QL(9,10),QL(75,100),QL(45,100)};
+    const int up=k->act>0||k->ph<QL(6,10);const q32 top=up?QI(1)-run:0,bot=up?run:QI(1);
+    drawMeshO(&M_ICO,mMul(kNM,mMul(H,mC(2,mT(0,QL(6,100),0),mS(QL(45,1000),QL(6,100),QL(45,1000))))),DO(.blend=2,.tint=GL));drawMeshO(&M_ICO,mMul(kNM,mMul(H,mC(2,mT(0,-QL(6,100),0),mS(QL(45,1000),QL(6,100),QL(45,1000))))),DO(.blend=2,.tint=GL));
+    if(top>QL(2,100))drawMeshO(&M_ICO,mMul(kNM,mMul(H,mC(2,mT(0,QL(4,100),0),mS(QM(QL(4,100),top),QM(QL(4,100),top),QM(QL(4,100),top))))),DO(.tint=SAND));
+    if(bot>QL(2,100))drawMeshO(&M_ICO,mMul(kNM,mMul(H,mC(2,mT(0,-QL(9,100)+QM(QL(2,100),bot),0),mS(QM(QL(4,100),bot),QM(QL(3,100),bot),QM(QL(4,100),bot))))),DO(.tint=SAND));
+    if(up&&run>0&&run<QI(1))kNBM(H,0,-QL(2,100),0,QL(3,1000),QL(6,100),QL(3,1000),SAND);
+  }break;
+  case 14:{ /* lava lamp */
+    kNCyl(0,0,0,0,QL(9,100),0,QL(55,1000),0,STL,0);kNCyl(0,QL(31,100),0,0,QL(36,100),0,QL(3,100),0,STL,0);
+    static const q32 GL[3]={QL(3,10),QL(1,10),QL(2,10)};drawMeshO(&M_ICO,mMul(kNM,mC(2,mT(0,QL(2,10),0),mS(QL(45,1000),QL(12,100),QL(45,1000)))),DO(.lit=1,.blend=2,.tint=GL));
+    for(int i=0;i<4;i++){const q32 yy=QL(13,100)+QM(QL(16,100),QL(5,10)+QM(QL(5,10),qsin(QM(ph,QL(5,10)+i*QL(13,100))+i*QL(17,10)))),r=QL(18,1000)+QM(QL(1,100),hash2(i,1,3501));
+      kNBallS(QM(QL(1,100),qsin(ph+QI(i))),yy,0,r,QM(r,QL(13,10)),r,i&1?PNK:PUR,1,0);}
+  }break;
+  default:{ /* pocket modular */
+    kNB(0,QL(6,100),0,QL(24,100),QL(12,100),QL(6,100),BLK);
+    static const q32 PANC[3][3]={{QL(8,10),QL(8,10),QL(82,100)},{QL(25,100),QL(25,100),QL(28,100)},{QL(9,10),QL(55,100),QL(15,100)}};
+    for(int m_=0;m_<3;m_++){const q32 mx=-QL(75,1000)+m_*QL(75,1000);kNB(mx,QL(6,100),QL(31,1000),QL(7,100),QL(11,100),QL(2,1000),PANC[m_]);
+      for(int r=0;r<2;r++)kNCyl(mx,QL(9,100)-r*QL(35,1000),QL(32,1000),mx,QL(9,100)-r*QL(35,1000),QL(42,1000),QL(1,100),0,(m_==1)?CRM:BLK,0);}
+    const MSyn*m=&MS[KMS0+k->g/2];
+    for(int s=0;s<8;s++){const int on=(m->shown&7)==s;static const q32 LO[3]={QL(2,10),QL(5,100),QL(5,100)},HI[3]={QI(1),QL(3,10),QL(2,10)};kNB(-QL(9,100)+s*QL(25,1000),QL(11,100),QL(33,1000),QL(8,1000),QL(8,1000),QL(4,1000),on?HI:LO);}
+    static const q32 C1[3]={QI(1),QL(8,10),QL(2,10)},C2[3]={QL(2,10),QL(7,10),QI(1)};
+    for(int c=0;c<2;c++){q32 px=0,py=0,pz=0;for(int i=0;i<=6;i++){const q32 u=QD(QI(i),QI(6)),x=lerp(-QL(75,1000)+c*QL(75,1000),c*QL(75,1000),u),y=QL(55,1000)-QM(QL(4,100),qsin(QM(M_PI,u))),z=QL(45,1000)+QM(QL(15,1000),qsin(QM(M_PI,u)));
+      if(i)kNCyl(px,py,pz,x,y,z,QL(3,1000),0,c?C2:C1,0);px=x;py=y;pz=z;}}
+  }break;
+  }
+}
+static void kWallDraw(q32 t){
+  /* the novelties, the racks' moving parts, a little sparkle round the book stairs */
+  setWire(QI(255),QI(214),QI(140));
+  for(int i=0;i<nKSlot;i++){const KSlot*k=&kslot[i];if(k->nov<0)continue;if(qabs(k->y-CY)>QI(7)||hyp2(k->x-CX,k->z-CZ)>QI(24))continue;kDrawNovelty(k,t);}
+  setWire(QI(255),QI(230),QI(160));for(int a=0;a<KMSN;a++)if(hyp3(krack[a].x-CX,krack[a].y-CY,krack[a].z-CZ)<QI(30))tDrawRack(&krack[a],&MS[KMS0+a]);
+  for(int g=0;g<KWG;g++){const q32 y=KFY[g/2];if(qabs(y+QI(2)-CY)>QI(6)||hyp2(-KWI-CX,KWSG(g)*QL(75,10)-CZ)>QI(20))continue;
+    for(int i=0;i<10;i++){const q32 u=qmod(QM(t,QL(7,100))+QD(QI(i),QI(10)),QI(1)),s=KWS0+QM(u,(KWN-1)*KWR),yy=y+QM(u,KWL)+QL(3,10)+QM(QL(15,100),qsin(t*2+QI(i))),x=-KWI+QL(5,10)+QM(QL(4,10),qsin(QM(t,QL(13,10))+i*QL(23,10))),f=QL(55,100)+QM(QL(45,100),qsin(t*4+QI(i*3)));
+      cMat(TX_FLAT,QM(QI(255),f),QM(QI(220),f),QM(QI(150),f),QI(1),2,1);RT_SELF=1;kDot(x,yy,KWSG(g)*s,QL(3,100));RT_SELF=0;}}
+}
+static void kWallHUD(void){
+  const q32 s=UI;char b[200];
+  {int a=0;q32 bw=QI(-1);for(int i=0;i<KMSN;i++)if(MS[KMS0+i].gainT>bw){bw=MS[KMS0+i].gainT;a=i;}
+    if(bw>QL(5,100)){const MSyn*m=&MS[KMS0+a];snprintf(b,sizeof b,"PLAYING: %s SYNTH",KSNS[a]);txt(b,16*s,94*s,HEX(0xffd27a),12*s,AL_LEFT);
+      const q32 x0=16*s+textW(b,12*s,0)+10*s;for(int st=0;st<16;st++){const int on=st==m->shown,pl=m->prob[st]<m->p[MP_DENS];fillRect(x0+st*9*s,86*s,7*s,8*s,on?HEX(0xff7a5a):pl?RGBA(255,215,140,QL(8,10)):RGBA(255,255,255,QL(18,100)));}}}
+  snprintf(b,sizeof b,"NOVELTIES PLACED %d \xc2\xb7 IN HAND: %s",kPlaced,kCarry>=0?KNOVNAME[kCarry]:"nothing");txt(b,16*s,112*s,HEX(0xb9b39a),12*s,AL_LEFT);
   if(trPanel>=0)trPanelDraw();
 }
 
