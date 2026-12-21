@@ -19,6 +19,8 @@
  * person, 1-5 renderer (4 = LUSH, 5 = RAYTRACE), [ ] resolution, M mute, Esc pause. Native extras:
  * F11 fullscreen, F12 screenshot (Shift+F12 without the HUD), Ctrl+Q quit. Without a PipeWire daemon the game runs silent.
  *
+ * O is photo mode: the world stops and the camera flies free (O or Esc comes back).
+ *
  * P switches to PEACE: the drones fly home and overgrown dachas appear across the
  * steppe, with fruit trees, berry bushes, vegetable beds, bees, hens, a cat, wells
  * and samovars, and off-duty soldiers gardening. F or click picks, waters, talks,
@@ -9497,6 +9499,24 @@ static void togglePeace(void){
 
 static void peaceReset(void){trReset();afReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;obView=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
+/* ---- photo mode (O): the world stops, the camera comes loose and flies anywhere, the HUD goes; O or Esc puts it back where it was.
+   RAYTRACE keeps accumulating while the camera holds still, so a still shot converges to a clean frame. ---- */
+static int phOn=0;static q32 phX,phY,phZ,phYaw,phPit,phHint=0;
+static void phToggle(void){
+  if(phOn){phOn=0;return;}
+  if(gstate!=GS_PLAY)return;
+  phOn=1;phX=CX;phY=CY;phZ=CZ;phYaw=CYAW;phPit=CPIT;phHint=QI(5);for(int k=0;k<KC_COUNT;k++)K[k]=0;
+}
+static void phUpdate(q32 dt){
+  if(phHint>0)phHint-=dt;
+  const q32 sp=QM(dt,(K[KC_LSHIFT]||K[KC_RSHIFT])?QI(28):QI(6)),fx=qsin(phYaw),fz=qcos(phYaw);
+  const q32 fw=(K[KC_W]||K[KC_UP]?QI(1):0)-(K[KC_S]||K[KC_DOWN]?QI(1):0),st=(K[KC_D]||K[KC_RIGHT]?QI(1):0)-(K[KC_A]||K[KC_LEFT]?QI(1):0),up=(K[KC_E]||K[KC_SPACE]?QI(1):0)-(K[KC_Q]?QI(1):0);
+  /* W flies where you look, up and down included, like a drone */
+  const q32 cp=qcos(phPit),sp2=qsin(phPit);
+  phX+=QM(QM(QM(fx,cp),fw)+QM(qcos(phYaw),st),sp);phZ+=QM(QM(QM(fz,cp),fw)-QM(qsin(phYaw),st),sp);phY+=QM(QM(sp2,fw)+up,sp);
+  if(!inCh){const q32 g=surfaceH(phX,phZ)+QL(2,10);if(phY<g)phY=g;}
+  phY=mind(phY,QI(2000));
+}
 static void render3D(void){
   q32 cx,cy,cz,yaw,pit;
   if(gstate==GS_MENU){const q32 a=QM(menuT,QL(45,1000));cx=QI(96)+qsin(a)*46;cz=QI(96)+qcos(a)*46;cy=terrainH(cx,cz)+QI(17);yaw=qatan2(QI(96)-cx,QI(96)-cz);pit=-QL(26,100);}
@@ -9512,6 +9532,7 @@ static void render3D(void){
   afCamera(&cx,&cy,&cz,&yaw,&pit);
   if(gstate!=GS_MENU&&peace&&mcIn&&!inCh)mcCam(&cx,&cy,&cz,&yaw,&pit);
   if(shake>0){yaw+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));pit+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(2,100));cy+=QM(QM(rnd(QI(-1),QI(1)),shake),QL(5,100));}
+  if(phOn){cx=phX;cy=phY;cz=phZ;yaw=phYaw;pit=phPit;}
   setCamera(cx,cy,cz,yaw,pit);
   lcOn=0;
   if(inCh){chRender();return;}
@@ -9527,7 +9548,7 @@ static void render3D(void){
     drawDynamic();drawBlended();
   }
   ruleAim();ruleDrawWorld();
-  if(gstate!=GS_MENU&&!thirdPerson&&PL.alive){if(ruleOut)drawRuleVM();else if(!peace)drawViewModel();}
+  if(gstate!=GS_MENU&&!thirdPerson&&PL.alive&&!phOn){if(ruleOut)drawRuleVM();else if(!peace)drawViewModel();}
   if(MODE==RTM){rtResolve();lushUnderwater();}
   if(LUSHY){lushSplat();drawFlare();}
 }
@@ -10332,6 +10353,9 @@ static void drawRuleHUD(void){
 }
 static void drawHUD(void){
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[160];
+  if(phOn){if(phHint>0){gAlpha=mind(QI(1),phHint);txt("PHOTO MODE",w/2,40*s,HEX(0xffd400),18*s,AL_CENTER);
+      txt("WASD fly \xc2\xb7 mouse look \xc2\xb7 E/SPACE up \xc2\xb7 Q down \xc2\xb7 SHIFT fast \xc2\xb7 1-5 renderer \xc2\xb7 O or ESC back",w/2,62*s,HEX(0xe8e4d2),12*s,AL_CENTER);gAlpha=QI(1);}
+    return;}
   if(gstate==GS_MENU){snprintf(b,sizeof b,"%s \xc2\xb7 %d\xc3\x97%d \xc2\xb7 %d fps \xc2\xb7 %d tris",MODES[MODE],W,H,fps,triCount);txt(b,w/2,h-12*s,RGBA(230,226,200,QL(6,10)),12*s,AL_CENTER);return;}
   const q32 hv=PL.hurt+(PL.alive&&PL.hp<QI(30)?QL(25,100)+QM(QL(15,100),qsin(gameT*7)):0);
   if(hv>QL(2,100)){const int A=QT((mind(QL(75,100),QM(hv,QL(7,10)))*256));
@@ -10471,7 +10495,7 @@ static q32 menuLayout(q32 m,int draw){
     y+=bh+6*m;}
   y+=10*m;
   {const q32 fs=QM(QL(125,10),m),lh=QM(fs,QL(175,100));
-    y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
+    y+=richText("*WASD* move \xc2\xb7 *MOUSE* look \xc2\xb7 *SHIFT* sprint \xc2\xb7 *SPACE* jump / climb out \xc2\xb7 *C* crouch \xc2\xb7 *O* photo mode",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*CLICK* or *F* shotgun \xc2\xb7 *R* reload \xc2\xb7 *V* 1st/3rd person \xc2\xb7 *1\xe2\x80\x93" "5* renderer \xc2\xb7 *[ ]* resolution \xc2\xb7 *M* mute",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*P* peace mode: the drones leave, the dachas bloom \xc2\xb7 *F* use \xc2\xb7 *R* eat",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);
     y+=richText("*ESC* pause \xc2\xb7 *F11* fullscreen \xc2\xb7 *F12* screenshot \xc2\xb7 *CTRL+Q* quit",cx,by+y,fs,lh,innerW,HEX(0xb9b39a),HEX(0xffd400),draw);}
@@ -10605,7 +10629,10 @@ static void keyEvent(xcb_keysym_t ks,int down,int rep){
   if(k>=0)K[k]=down;
   if(!down)return;
   if(ctrlDown&&ks=='q'){running=0;return;}
+  if(phOn){switch(ks){case 'o':case XK_Escape:if(!rep)phToggle();break;case '1':case '2':case '3':case '4':case '5':setMode((int)(ks-'1'));break;
+      case '[':changeRes(-1);break;case ']':changeRes(1);break;case 'm':if(!rep)toggleMute();break;case XK_F11:if(!rep)toggleFullscreen();break;}return;}
   switch(ks){
+    case 'o':if(!rep&&gstate==GS_PLAY)phToggle();break;
     case '1':case '2':case '3':case '4':case '5':setMode((int)(ks-'1'));break;
     case '[':changeRes(-1);break;case ']':changeRes(1);break;
     case 'v':if(!rep)thirdPerson=!thirdPerson;break;
@@ -10626,7 +10653,8 @@ static void mouseMotion(int x,int y,uint16_t seq){
   if(warpPending){/* events generated after the server ran our warp carry its sequence number or later */
     if((int16_t)(uint16_t)(seq-warpSeq)>=0){warpPending=0;lastMX=CW/2;lastMY=CH/2;}}
   const int dx=x-lastMX,dy=y-lastMY;lastMX=x;lastMY=y;
-  PL.yaw+=dx*SENS;PL.pitch-=dy*SENS;PL.pitch=clampd(PL.pitch,-QL(145,100),QL(145,100));
+  if(phOn){phYaw+=dx*SENS;phPit-=dy*SENS;phPit=clampd(phPit,-QL(155,100),QL(155,100));}
+  else{PL.yaw+=dx*SENS;PL.pitch-=dy*SENS;PL.pitch=clampd(PL.pitch,-QL(145,100),QL(145,100));}
   if(!warpPending&&(abs(x-CW/2)>CW/4||abs(y-CH/2)>CH/4))warpCenter();
 }
 
@@ -10789,8 +10817,8 @@ int main(int argc,char**argv){
     pollEvents();processEvents();if(!running)break;
     const q32 t=nowS();q32 dt=t-last;last=t;if(!(dt>0))dt=QL(16,1000);if(dt>QL(5,100))dt=QL(5,100);lastDt=dt;
     fpsAcc+=dt;fpsN++;if(fpsAcc>QL(5,10)){fps=QT(jsround(QD(QI(fpsN),fpsAcc)));fpsAcc=0;fpsN=0;}
-    if(gstate!=GS_PAUSE)lushT+=dt;
-    update(dt);
+    if(gstate!=GS_PAUSE&&!phOn)lushT+=dt;
+    if(phOn&&gstate==GS_PLAY)phUpdate(dt);else update(dt);
     render3D();
     waitShm();
     for(int y=0;y<CH;y++){const uint32_t*src=pix+(size_t)upY[y]*W;uint32_t*dst=fb+(size_t)y*CW;for(int x=0;x<CW;x++)dst[x]=src[upX[x]];}
