@@ -894,7 +894,14 @@ static Static*PSTv=NULL;static int nPST=0,capPST=0;   /* PEACE mode: dachas and 
 static int peace=0,pSit=0,pRide=-1;   /* pRide: the mammoth you're on */
 static int muOn=0;static q32 MUX0,MUX1,MUZ0,MUZ1,MUYT;   /* inside the Heaviside and James museum (PEACE): RT fill light */
 static int inCh=0;   /* in the Chambord world (through the slipgate, PEACE only) */
-static int chWorld=0; /* which slipgate world inCh means: 0 Chambord, 1 the Tallwood */
+static int chWorld=0; /* which slipgate world inCh means: 0 Chambord, 1 the Tallwood, 2 the carrier */
+static q32 cvTerr(q32 x,q32 z);static void cvUpdate(q32 dt);static void cvRender(void);static void cvHUD(q32 c0,q32 y0,q32 cw,q32 span);static void cvUse(void);static int cvHold(void);
+static void cvReset(void);static void cgSetup(void);static void cgDraw(void);static void cgUpdate(q32 dt);static char cvPrompt[140];static int cgPlot;
+#define CVHD QI(8)          /* the carrier's hangar deck, its ceiling, half width and ends */
+#define CVHC QL(162,10)
+#define CVHX QL(165,10)
+#define CVHZ0 QI(-105)
+#define CVHZ1 QI(95)
 static q32 trTerr(q32 x,q32 z);static void trUpdate(q32 dt);static void trRender(void);static void trHUD(q32 c0,q32 y0,q32 cw,q32 span);static void trUse(void);static int trHold(void);
 static void kWallBuild(void);static void kWallUpdate(q32 dt);static void kWallDraw(q32 t);static int kWallUse(void);static int kWallPrompt(void);static void kWallHUD(void);   /* Chambord's upper wall walks and synth racks */
 static int trPanel=-1,trSel=0;   /* the synth panel open (an index into MS), its selected row */
@@ -2668,13 +2675,13 @@ static int rtStaticsBuilt=-1;
  *  hollows get an occlusion term, and the polished ones (parquet, marble, gilt, wet stone) get a mirror ray traced
  *  through the scene off the bumped normal. Sun visibility is traced and accumulated per pixel on its own, so the
  *  denoiser never smears the relief. */
-enum{KM_NONE,KM_TUF,KM_SLATE,KM_INLAY,KM_PARQ,KM_TILE,KM_COFFER,KM_CARVE,KM_GILT,KM_COBBLE,KM_MARBLE,KM_GRAVEL,KM_LAWN,KM_WSTONE,KM_WEAVE,KM_BARK,KM_STEEL,KM_IRON,KM_GRANITE,KM_PAINT,KM_PANEL,KM_COUNT};
+enum{KM_NONE,KM_TUF,KM_SLATE,KM_INLAY,KM_PARQ,KM_TILE,KM_COFFER,KM_CARVE,KM_GILT,KM_COBBLE,KM_MARBLE,KM_GRAVEL,KM_LAWN,KM_WSTONE,KM_WEAVE,KM_BARK,KM_STEEL,KM_IRON,KM_GRANITE,KM_PAINT,KM_PANEL,KM_NONSKID,KM_HANGAR,KM_HULL,KM_COUNT};
 /* per material: gloss, metal, relief march step (m), occlusion per metre of hollow */
-static const q32 KMG[KM_COUNT]={0,0,QL(1,10),QL(3,100),QL(3,10),QL(12,100),0,0,QL(9,10),0,QL(55,100),0,0,QL(16,100),0,0,QL(55,100),QL(3,10),QL(5,10),QL(2,10),QL(22,100)};
-static const q32 KMM[KM_COUNT]={0,0,0,0,0,0,0,0,QI(1),0,0,0,0,0,0,0,QI(1),QI(1),0,0,0};
-static const q32 KMS[KM_COUNT]={0,QL(12,1000),QL(8,1000),QL(8,1000),QL(3,1000),QL(5,1000),QL(6,100),QL(14,1000),QL(2,1000),QL(14,1000),QL(2,1000),QL(4,1000),QL(12,1000),QL(12,1000),QL(2,1000),QL(2,100),QL(1,1000),QL(2,1000),QL(1,1000),QL(3,1000),QL(1,1000)};
-static const q32 KMF[KM_COUNT]={0,QL(8,100),QL(5,100),QL(12,100),QL(3,100),QL(4,100),QL(15,100),QL(6,100),QL(3,100),QL(1,10),QL(4,100),QL(3,100),QL(5,100),QL(8,100),QL(2,100),QL(16,100),QL(4,1000),QL(14,1000),QL(4,1000),QL(3,100),QL(5,1000)};
-static const q32 KMA[KM_COUNT]={0,QI(11),QI(26),QI(16),QI(40),QI(30),QL(24,10),QI(8),0,QI(8),QI(30),QI(40),QI(9),QI(11),QI(60),QI(5),QI(5),QI(200),0,QI(40),QI(10)};
+static const q32 KMG[KM_COUNT]={0,0,QL(1,10),QL(3,100),QL(3,10),QL(12,100),0,0,QL(9,10),0,QL(55,100),0,0,QL(16,100),0,0,QL(55,100),QL(3,10),QL(5,10),QL(2,10),QL(22,100),0,QL(25,100),QL(12,100)};
+static const q32 KMM[KM_COUNT]={0,0,0,0,0,0,0,0,QI(1),0,0,0,0,0,0,0,QI(1),QI(1),0,0,0,0,0,0};
+static const q32 KMS[KM_COUNT]={0,QL(12,1000),QL(8,1000),QL(8,1000),QL(3,1000),QL(5,1000),QL(6,100),QL(14,1000),QL(2,1000),QL(14,1000),QL(2,1000),QL(4,1000),QL(12,1000),QL(12,1000),QL(2,1000),QL(2,100),QL(1,1000),QL(2,1000),QL(1,1000),QL(3,1000),QL(1,1000),QL(4,1000),QL(2,1000),QL(2,1000)};
+static const q32 KMF[KM_COUNT]={0,QL(8,100),QL(5,100),QL(12,100),QL(3,100),QL(4,100),QL(15,100),QL(6,100),QL(3,100),QL(1,10),QL(4,100),QL(3,100),QL(5,100),QL(8,100),QL(2,100),QL(16,100),QL(4,1000),QL(14,1000),QL(4,1000),QL(3,100),QL(5,1000),QL(3,100),QL(2,100),QL(1,100)};
+static const q32 KMA[KM_COUNT]={0,QI(11),QI(26),QI(16),QI(40),QI(30),QL(24,10),QI(8),0,QI(8),QI(30),QI(40),QI(9),QI(11),QI(60),QI(5),QI(5),QI(200),0,QI(40),QI(10),QI(40),QI(30),QI(20)};
 static q32*rtDn=NULL,*rtDa=NULL,*rtDc=NULL,*rtDm=NULL,*rtSv=NULL,*rtSvp=NULL,*rtSpec=NULL,*rtRf=NULL;  /* rtSpec: sun glint, rtRf: traced mirror (-1: take the neighbours') */
 static inline q32 kss(q32 a,q32 b,q32 x){q32 t=QD((x-a),(b-a));t=t<0?0:t>QI(1)?QI(1):t;return QM(QM(t,t),(QI(3)-2*t));}
 /* features smaller than about two pixels fade out instead of shimmering */
@@ -2778,6 +2785,20 @@ static KS kSample(int m,q32 u,q32 v,q32 fp,int ho){ /* ho: height only, skip the
   case KM_PANEL:{ /* brushed aluminium front panels, a joint every 8 HP */
     const q32 f=kfade(QL(3,1000),fp),e=QM(qabs(QD(u,QL(4064,100000))-qfloor(QD(u,QL(4064,100000))+QL(5,10))),QL(4064,100000));
     s.h=QM(QM(QL(2,100000),(vnoise(u*30,v*900,1061,0)-QL(5,10))),f)-QM(QM(QL(4,10000),kss(QL(6,10000),0,e)),kfade(QL(4,1000),fp));if(!ho)kTint(&s,QI(1)+QM(QM(QL(7,100),(vnoise(u*20,v*700,1062,0)-QL(5,10))),f),0);}break;
+  case KM_NONSKID:{ /* flight deck non-skid: coarse grit, tie-down pads on a grid, rubber laid down in the landing area */
+    const q32 f=kfade(QL(2,100),fp),g=vnoise(u*40,v*40,1071,0),cs=QL(32,10),du=u-QM(qfloor(QD(u,cs)+QL(5,10)),cs),dv=v-QM(qfloor(QD(v,cs)+QL(5,10)),cs),r=hyp2(du,dv),pad=QM(kss(QL(17,100),QL(14,100),r),kfade(QL(1,10),fp));
+    s.h=QM(QM(QL(25,10000),(g-QL(5,10))),f)-QM(QL(8,1000),pad)+QM(QM(QL(6,1000),kss(QL(1,10),QL(7,100),r)-QL(5,10)),pad);
+    if(!ho){const q32 off=qabs(QM(u-QI(4),QL(9877,10000))+QM(v+QI(169),QL(1564,10000))),al=QM(u-QI(4),-QL(1564,10000))+QM(v+QI(169),QL(9877,10000)),
+        tr=QM(QM(kss(QI(7),QI(2),off),kss(QI(25),QI(45),al)),kss(QI(170),QI(120),al))+QM(QL(3,10),QM(kss(QI(5),QI(1),off),kss(QI(25),QI(40),al))),
+        sk=QM(tr,QL(6,10)+QM(QL(4,10),vnoise(QM(QM(u,QL(9877,10000))+QM(v,QL(1564,10000)),QI(3)),QM(al,QL(15,100)),1072,0)));
+      kTint(&s,QI(1)+QM(QM(QL(2,10),(vnoise(u*3,v*3,1073,0)-QL(5,10))),f)+QM(QL(1,10),(g-QL(5,10)))-QM(sk,QL(45,100))-QM(pad,QL(25,100)),0);}}break;
+  case KM_HANGAR:{ /* hangar deck: smooth grey paint, tie-down pads, scuffs from tow bars */
+    const q32 cs=QL(26,10),du=u-QM(qfloor(QD(u,cs)+QL(5,10)),cs),dv=v-QM(qfloor(QD(v,cs)+QL(5,10)),cs),r=hyp2(du,dv),pad=QM(kss(QL(15,100),QL(12,100),r),kfade(QL(1,10),fp));
+    s.h=-QM(QL(6,1000),pad);if(!ho)kTint(&s,QI(1)+QM(QL(1,10),(vnoise(QM(u,QL(7,10)),QM(v,QL(7,10)),1081,0)-QL(5,10)))-QM(pad,QL(3,10)),0);}break;
+  case KM_HULL:{ /* welded hull plating: 2 m by 8 m plates, the welds stand a little proud, rust streaks under them */
+    const q32 f=kfade(QL(4,100),fp),eu=QM(qabs(QD(u,QI(8))-qfloor(QD(u,QI(8))+QL(5,10))),QI(8)),ev=QM(qabs(QD(v,QI(2))-qfloor(QD(v,QI(2))+QL(5,10))),QI(2)),w=kss(QL(3,100),0,qmin(eu,ev));
+    const q32 dish=QM(QL(5,1000),qsin(QM(QD(v,QI(2))-qfloor(QD(v,QI(2))),M_PI)));
+    s.h=QM(QM(QL(25,10000),w)-dish,f);if(!ho)kTint(&s,QI(1)+QM(QM(QL(7,100),(vnoise(u/3,v*2,1091,0)-QL(5,10))),f)-QM(QL(12,100),QM(kss(QL(7,10),QI(1),vnoise(u*2,v/4,1092,0)),kss(QL(8,10),0,QD(v,QI(2))-qfloor(QD(v,QI(2)))))),0);}break;
   }
   return s;
 }
@@ -2969,6 +2990,7 @@ static const q32 SUNC[3]={QL(116,100),QL(102,100),QL(84,100)};  /* warm late-mor
 #define RT_HIST 20       /* longest temporal history, in traced frames */
 static q32 rtSkyAmb[3]={QL(6,10),QL(75,100),QL(95,100)};static int rtSkyAmbOK=0;
 static const q32 RT_SKYC[3]={QL(86,100),QL(96,100),QL(114,100)};  /* blue-ish skylight tint for the ambient term */
+static const q32 CV_GLOW[3]={QL(22,100),QL(21,100),QL(18,100)};   /* the carrier's hangar lamps */
 static const q32 CH_GLOW[3]={QL(3,10),QL(22,100),QL(12,100)};   /* Chambord: candle and hearth light filling the halls, beyond the first bounce */
 static const q32 MU_GLOW[3]={QL(34,100),QL(28,100),QL(2,10)};   /* the museum's lamps */
 /* per-pixel buffers */
@@ -3031,7 +3053,7 @@ static void rtTracePixel(int x,int y){
     if(!closest(o,d,QI(30),&r)){for(int k=0;k<3;k++)L[k]+=QM(rtSkyAmb[k],RT_SKYK);} /* open sky: its average, so misses add no noise */
     else{const RTri*h=&r.hb->t[r.hit];q32 hn[3]={h->n[0],h->n[1],h->n[2]};if(QM(hn[0],d[0])+QM(hn[1],d[1])+QM(hn[2],d[2])>0){hn[0]=-hn[0];hn[1]=-hn[1];hn[2]=-hn[2];}
       const q32 vis=QM(hn[0],LX)+QM(hn[1],LY)+QM(hn[2],LZ)>0?rtSunVis((RTri*)h):0;
-      for(int k=0;k<3;k++)L[k]+=QM(h->c[k],(QM(SUNC[k],vis)+QM(RT_AMBQ,RT_SKYC[k])+(inCh?CH_GLOW[k]:peace&&muOn&&px>MUX0&&px<MUX1&&pz>MUZ0&&pz<MUZ1&&py<MUYT?MU_GLOW[k]:0)));}
+      for(int k=0;k<3;k++)L[k]+=QM(h->c[k],(QM(SUNC[k],vis)+QM(RT_AMBQ,RT_SKYC[k])+(inCh?(chWorld==2?(px>-CVHX&&px<CVHX&&pz>CVHZ0&&pz<CVHZ1&&py<CVHC?CV_GLOW[k]:0):CH_GLOW[k]):peace&&muOn&&px>MUX0&&px<MUX1&&pz>MUZ0&&pz<MUZ1&&py<MUYT?MU_GLOW[k]:0)));}
   }
   }
   /* temporal accumulation with the reprojected history */
@@ -3061,7 +3083,7 @@ static void rtWaterPixel(int x,int y){
   const int sun=!shadowed(o,ld,QI(90),1);const q32 ndl=qmax(0,QM(n[0],ld[0])+QM(n[1],ld[1])+QM(n[2],ld[2]));
   const uint32_t wc=gWc[i];const q32 lit=QL(5,10)+(sun?QM(QL(62,100),ndl):0);
   const q32 c=QI(1)+dn,fr=QL(8,100)+QM(QM(QM(QM(QL(92,100),c),c),c),c);
-  const q32 sp=QM(r[0],ld[0])+QM(r[1],ld[1])+QM(r[2],ld[2]),spec=(sun&&sp>0)?qpow(sp,QI(400))*5+QM(qpow(sp,QI(40)),QL(5,10)):0;
+  const q32 sp=qmin(QI(1),QM(r[0],ld[0])+QM(r[1],ld[1])+QM(r[2],ld[2])),spec=(sun&&sp>0)?qpow(sp,QI(400))*5+QM(qpow(sp,QI(40)),QL(5,10)):0;
   q32*W4=rtW+i*4;
   W4[0]=QM((QM(QD(QI(((wc>>16)&255)),QI(255)),lit)),(QI(1)-fr))+QM(rc[0],fr)+QM(spec,SUNC[0]);
   W4[1]=QM((QM(QD(QI(((wc>>8)&255)),QI(255)),lit)),(QI(1)-fr))+QM(rc[1],fr)+QM(spec,SUNC[1]);
@@ -5285,7 +5307,7 @@ static void drawPeace(void){
   drawBeach();afDraw();
   mcDraw();
   muDraw();obDraw();
-  sgDraw();tgDraw();
+  sgDraw();tgDraw();cgDraw();
 }
 
 /* =====================================================================
@@ -5992,7 +6014,7 @@ static q32 kTerr(q32 x,q32 z){
   return h;
 }
 static q32 chGround(q32 x,q32 z,q32 feet){
-  q32 g=chWorld?trTerr(x,z):kTerr(x,z);const IList*l=kNear(x,z);
+  q32 g=chWorld==2?cvTerr(x,z):chWorld?trTerr(x,z):kTerr(x,z);const IList*l=kNear(x,z);
   for(int i=0;i<l->n;i++){const KCol*k=&kcol[l->v[i]];if(k->y1<=g||feet<k->y1-STEP)continue;if(kIn(k,x,z,0))g=k->y1;}
   return g;
 }
@@ -7238,6 +7260,7 @@ static void sgUpdate(q32 dt){
   else chPrevDH=d;
 }
 static void chUse(void){
+  if(chWorld==2){cvUse();return;}
   if(chWorld){trUse();return;}
   if(kWallUse())return;   /* synth racks, the cabinets of curiosities, the novelties on the wall walks */
   /* armour, books, chess, fountain, salamanders, bunnies, the gate */
@@ -7257,6 +7280,7 @@ static void chUse(void){
     snprintf(chSay,sizeof chSay,"\"Nutrisco et extinguo.\" The salamander winks.");chSayT=QI(3);chSayI=-2;sndNoise(0,QL(4,10),FT_LP,QI(600),QL(7,10),QL(1,10),0,0);return;}}
 }
 static void chUpdate(q32 dt){
+  if(chWorld==2){cvUpdate(dt);return;}
   if(chWorld){trUpdate(dt);return;}
   chT+=dt;chGateCD-=dt;chFlash=maxd(0,chFlash-QM(dt,QL(15,10)));chSayT=maxd(0,chSayT-dt);
   /* the gate home */
@@ -7301,11 +7325,12 @@ static void chUpdate(q32 dt){
 }
 /* ---- drawing ---- */
 static void kWaterTri(q32 ax,q32 ay,q32 az,q32 bx,q32 by,q32 bz,q32 cx,q32 cy,q32 cz,q32 dep){
-  const q32 ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);q32 nl=hyp3(nx,ny,nzz);if(nl==0)nl=QI(1);nx=QD(nx,nl);ny=QD(ny,nl);nzz=QD(nzz,nl);if(ny<0){nx=-nx;ny=-ny;nzz=-nzz;}
+  q32 ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;q32 nx=QM(uy,vz)-QM(uz,vy),ny=QM(uz,vx)-QM(ux,vz),nzz=QM(ux,vy)-QM(uy,vx);
+  if(qabs(nx)>QI(26000)||qabs(ny)>QI(26000)||qabs(nzz)>QI(26000)){ux>>=8;uy>>=8;uz>>=8;vx>>=8;vy>>=8;vz>>=8;nx=QM(uy,vz)-QM(uz,vy);ny=QM(uz,vx)-QM(ux,vz);nzz=QM(ux,vy)-QM(uy,vx);} /* the carrier's open-sea rings are huge: |n|^2 would overflow */q32 nl=hyp3(nx,ny,nzz);if(nl==0)nl=QI(1);nx=QD(nx,nl);ny=QD(ny,nl);nzz=QD(nzz,nl);if(ny<0){nx=-nx;ny=-ny;nzz=-nzz;}
   const q32 mx=(ax+bx+cx)/3,my=(ay+by+cy)/3,mz=(az+bz+cz)/3;q32 ex=mx-CX,ey=my-CY,ez=mz-CZ;q32 el=hyp3(ex,ey,ez);if(el==0)el=QI(1);ex=QD(ex,el);ey=QD(ey,el);ez=QD(ez,el);
   const q32 dn=QM(ex,nx)+QM(ey,ny)+QM(ez,nzz),dk=clampd(QD(dep,QL(12,10)),0,QI(1));
   if(MODE==RTM){MCR=lerp(QI(40),QI(18),dk);MCG=lerp(QI(110),QI(70),dk);MCB=lerp(QI(110),QI(86),dk);MA=QL(62,100)+QM(QL(2,10),dk);MBL=3;MTWO=1;}
-  else{const q32 ry=ey-QM(2*dn,ny),sp=QM((ex-QM(2*dn,nx)),LX)+QM(ry,LY)+QM((ez-QM(2*dn,nzz)),LZ),fr=QL(1,10)+QM(QL(9,10),qpow(QI(1)+mind(0,dn),QI(4))),t=ry>0?qsqrt(mind(QI(1),QD(qasin(mind(QI(1),ry)),QL(125,100)))):0;
+  else{const q32 ry=ey-QM(2*dn,ny),sp=mind(QI(1),QM((ex-QM(2*dn,nx)),LX)+QM(ry,LY)+QM((ez-QM(2*dn,nzz)),LZ)),fr=QL(1,10)+QM(QL(9,10),qpow(QI(1)+mind(0,dn),QI(4))),t=ry>0?qsqrt(mind(QI(1),QD(qasin(mind(QI(1),ry)),QL(125,100)))):0;
     q32 r=lerp(QI(44),QI(18),dk),g=lerp(QI(130),QI(74),dk),b=lerp(QI(126),QI(92),dk);r=lerp(r,lerp(LFOG[0],LZEN[0],t),fr);g=lerp(g,lerp(LFOG[1],LZEN[1],t),fr);b=lerp(b,lerp(LFOG[2],LZEN[2],t),fr);
     q32 a=QL(7,10)+QM(QL(2,10),dk);const q32 spec=sp>0?QM(qpow(sp,QI(10)),QL(5,10))+QM(qpow(sp,QI(60)),QL(14,10)):0;if(spec>QL(1,100)){r+=spec*255;g+=spec*250;b+=spec*230;a=maxd(a,mind(QI(1),spec));}
     if(MODE==M_VECTOR){setWire(QI(60),QI(150),QI(200));}
@@ -7320,6 +7345,7 @@ static void kWaterRect(q32 x0,q32 z0,q32 x1,q32 z1,q32 cs,q32 dep){
     kWaterTri(x,h00,z,xa,h10,z,xa,h11,za,dep);kWaterTri(x,h00,z,xa,h11,za,x,h01,za,dep);}
 }
 static void chRender(void){
+  if(chWorld==2){cvRender();return;}
   if(chWorld){trRender();return;}
   if(MODE==M_VECTOR){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
   triCount=0;
@@ -7374,7 +7400,7 @@ static void sgDraw(void){
  *  its rack and press F to turn the knobs.
  *  It reuses the Chambord machinery (colliders, statics, the BVH, the
  *  water and the gate): inCh stays 1, chWorld says which world, and
- *  trSwap() swaps the live lists with a stash on the way in and out.
+ *  kWorld() swaps the live lists with a stash on the way in and out.
  * ===================================================================== */
 #define TRN 8
 #define TNL 6
@@ -7427,13 +7453,13 @@ typedef struct{q32 x,y,z,yaw;int area;}TRack;
 static TRack track[TRN+1];
 static int trBuilt=0,trMade=0;
 static q32 trT=0;
-/* the stash: whichever of Chambord and the Tallwood is not live */
-static struct{KCol*col;int n,cap;IList grid[KGN*KGN];Static*st;int nst,capst;BVH bv;}trStash;
-static void trSwap(void){
-  {KCol*c=kcol;kcol=trStash.col;trStash.col=c;int t=nKcol;nKcol=trStash.n;trStash.n=t;t=capKcol;capKcol=trStash.cap;trStash.cap=t;}
-  for(int i=0;i<KGN*KGN;i++){const IList l=kgrid[i];kgrid[i]=trStash.grid[i];trStash.grid[i]=l;}
-  {Static*s=KSTv;KSTv=trStash.st;trStash.st=s;int t=nKST;nKST=trStash.nst;trStash.nst=t;t=capKST;capKST=trStash.capst;trStash.capst=t;}
-  {const BVH b=bvK;bvK=trStash.bv;trStash.bv=b;}
+/* each slipgate world keeps its own colliders, statics and BVH; kWorld() puts one in the live lists */
+static struct{KCol*col;int n,cap;IList grid[KGN*KGN];Static*st;int nst,capst;BVH bv;}kWst[3];
+static void kWorld(int w){
+  if(w==chWorld)return;
+  {typeof(kWst[0])*o=&kWst[chWorld];o->col=kcol;o->n=nKcol;o->cap=capKcol;memcpy(o->grid,kgrid,sizeof kgrid);o->st=KSTv;o->nst=nKST;o->capst=capKST;o->bv=bvK;}
+  {const typeof(kWst[0])*o=&kWst[w];kcol=o->col;nKcol=o->n;capKcol=o->cap;memcpy(kgrid,o->grid,sizeof kgrid);KSTv=o->st;nKST=o->nst;capKST=o->capst;bvK=o->bv;}
+  chWorld=w;
 }
 static q32 trR(int t,q32 y){const q32 u=clampd(y/300,0,QI(1));return QM(QM(TT[t].r0,(QI(1)-QM(QL(6,10),qpow(u,QL(8,10))))),(QI(1)+QM(QL(12,100),qexp(-maxd(y,0)/4))));}
 static q32 trRo(int t,int k){return trR(t,TLY[k])+QI(9);}
@@ -8079,7 +8105,7 @@ static char trWhere[96],trPrompt[140],trSayS[200];static q32 trSayT=0;static int
 static int ruleWeapon(void){
   if(!ruleOut||!PL.alive)return 0;
   static int rh=0;const int mw=fireReq||mouseHeld,fw=K[KC_F],w=mw||fw;fireReq=0;
-  if(w&&!rh){if(fw&&!mw&&msState==0&&inCh&&(chWorld?trPrompt[0]:chPrompt[0]))chUse();else ruleClick();}
+  if(w&&!rh){if(fw&&!mw&&msState==0&&inCh&&(chWorld==2?cvPrompt[0]:chWorld?trPrompt[0]:chPrompt[0]))chUse();else ruleClick();}
   rh=w;return 1;
 }
 typedef struct{int on,type,id,dir;q32 t;}TRideS;static TRideS trRide;
@@ -8107,7 +8133,7 @@ static void tgDraw(void){
     cMat(TX_FLAT,120*f,255*f,140*f,QI(1),2,1);kDot(tgX+QM(qsin(a),r),y,tgZ+QM(qcos(a),r),QL(7,100));}
 }
 static void trEnter(void){
-  if(!chWorld){trSwap();chWorld=1;}
+  kWorld(1);
   trBuild();if(!trMade){tCritsInit();trMade=1;}
   for(int i=0;i<nDrones;i++)if(drones[i].voice>=0)stopVoice(drones[i].voice);
   nDrones=0;nMunis=0;nParts=0;
@@ -8118,13 +8144,13 @@ static void trEnter(void){
   sndGate();toast("INTO THE TALLWOOD",0xffa8f0b0,QL(26,10));
 }
 static void trLeave(void){
-  inCh=0;rtHistOK=0;setFar(QI(82),QI(26));if(chWorld){trSwap();chWorld=0;}msGains(NULL);trPanel=-1;trRide.on=0;
+  inCh=0;rtHistOK=0;setFar(QI(82),QI(26));kWorld(0);msGains(NULL);trPanel=-1;trRide.on=0;
   const q32 fx=qsin(tgYaw),fz=qcos(tgYaw);PL.x=tgX+QM(fx,QL(26,10));PL.z=tgZ+QM(fz,QL(26,10));PL.yaw=tgYaw;PL.pitch=0;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.mantleOn=0;
   PL.y=groundAt(PL.x,PL.z,terrainH(PL.x,PL.z)+QL(5,10));PL.ecam=PL.y+QL(162,100);
   trPrevDH=QL(26,10);trGateCD=QL(12,10);trFlash=QI(1);
   sndGate();{char b[96];snprintf(b,sizeof b,"BACK AT %s",plots[tgPlot].n);toast(b,0xffa8f0b0,QL(26,10));}
 }
-static void trReset(void){if(chWorld){trSwap();chWorld=0;}msGains(NULL);trPanel=-1;trRide.on=0;trGateCD=0;}
+static void trReset(void){kWorld(0);msGains(NULL);trPanel=-1;trRide.on=0;trGateCD=0;}
 static void tgUpdate(q32 dt){
   if(tgPlot<0)return;trGateCD-=dt;trFlash=maxd(0,trFlash-QM(dt,QL(15,10)));
   const q32 dx=PL.x-tgX,dz=PL.z-tgZ,d=QM(dx,qsin(tgYaw))+QM(dz,qcos(tgYaw)),l=QM(dx,qcos(tgYaw))-QM(dz,qsin(tgYaw));
@@ -8132,6 +8158,7 @@ static void tgUpdate(q32 dt){
   else trPrevDH=d;
 }
 static int trHold(void){
+  if(inCh&&chWorld==2)return cvHold();
   if(!inCh||(!trRide.on&&trPanel<0))return 0;
   PL.vx=PL.vz=0;if(trRide.on)PL.vy=0;PL.bobAmt=0;PL.jumpBuf=0;return 1;
 }
@@ -8405,6 +8432,993 @@ static void trRender(void){
   if(hyp2(-CX,TGZ-CZ)<QI(90)){kGateSwirl(0,0,TGZ,0,trT);
     for(int i=0;i<14;i++){const q32 a=QM(trT,QL(3,10))+i*QL(45,100),x=QM(qsin(a+QI(i)),(QI(3)+i*QL(4,10))),z=TGZ+QM(qcos(QM(a,QL(13,10))),(QL(25,10)+i*QL(3,10)))+QI((i&1?3:-3)),y=QL(8,10)+QM(QL(14,10),(QL(5,10)+QM(QL(5,10),qsin(QM(trT,QL(11,10))+i*QL(23,10))))),f=QL(6,10)+QM(QL(4,10),qsin(trT*5+QI(i)));
       cMat(TX_FLAT,120*f,255*f,150*f,QI(1),2,1);kDot(x,y,z,QL(7,100));}}
+  ruleAim();ruleDrawWorld();if(!thirdPerson&&PL.alive&&ruleOut)drawRuleVM();
+  if(MODE==RTM)rtResolve();
+  if(LUSHY){lushSplat();drawFlare();}
+}
+
+/* =====================================================================
+ *  USS GERALD R. FORD (CVN 78) (C only). In PEACE a third slipgate, a
+ *  ring of haze-grey steel, stands behind another dacha. Through it you
+ *  step onto the flight deck of a Ford-class supercarrier steaming into
+ *  the wind at 30 knots: 338 m from stern to bow, 78 m across the flight
+ *  deck at the angled deck, the flight deck 19 m above the sea.
+ *  As on the real ship: the island sits far aft on the starboard side
+ *  (moved about 43 m aft of where a Nimitz has it) with the Dual Band
+ *  Radar faces and the 78 on its sides; two deck-edge elevators forward
+ *  of the island on the starboard side and one on the port side; four
+ *  EMALS catapults, two on the bow and two in the waist of the angled
+ *  deck, each with its jet blast deflector; the landing area angled 9
+ *  degrees to port with three Advanced Arresting Gear wires, the Fresnel
+ *  lens (IFLOLS) on the port side and the LSO platform beside it; two
+ *  hangar bays under the flight deck joined by the open fire doors, 8 m
+ *  high, full of aircraft with their wings folded; catwalks along the
+ *  deck edge. The island has the navigation bridge, Pri-Fly and Vulture's
+ *  Row, reached by its inclined ladders; a ladder well runs down from
+ *  the island door to hangar bay 2. The elevators go up and down on F.
+ *  Flight ops run all the time: Super Hornets launch off the bow cats,
+ *  fly the left-hand pattern, come down the glideslope, trap on a wire
+ *  (or bolter), get unhooked and taxi back to the cats. If you stand in
+ *  the landing area they are waved off; at the LSO platform you can wave
+ *  one off yourself. Fall over the side and the plane guard helo fishes
+ *  you out. It lives in the slipgate-world lists (inCh with chWorld 2),
+ *  so no other world's frames change.
+ * ===================================================================== */
+#define CVFD QI(19)          /* flight deck */
+#define CVDK QI(17)          /* underside of the deck edge */
+#define CVCW QL(176,10)      /* deck-edge catwalks */
+#define CVHW QL(205,10)      /* hull side at the hangar */
+#define CVEX0 QL(205,10)     /* elevator platforms run from the hull side ... */
+#define CVEX1 QL(345,10)     /* ... out to here */
+#define CVGX QI(24)          /* the slipgate home, on the starboard quarter */
+#define CVGZ QI(-150)
+#define CVSPD QL(154,10)     /* 30 knots */
+#define CVANG QL(15708,100000)   /* the angled deck: 9 degrees to port */
+#define CVAX QI(4)           /* landing area centreline starts at the ramp here */
+#define CVAZ QI(-169)
+#define CVLW QL(115,10)      /* landing area half width */
+#define CVLEN QI(215)        /* landing area length along its centreline */
+#define CVTD QI(63)          /* where the hook meets wire 2 */
+#define CVIX0 QI(22)         /* the island */
+#define CVIX1 QL(315,10)
+#define CVIZ0 QI(-60)
+#define CVIZ1 QI(-28)
+#define CVBY QL(292,10)      /* navigation bridge floor */
+#define CVPY QL(326,10)      /* Pri-Fly floor */
+#define CVNE 3
+#define CVNJ 2
+#define CVNC 4
+static const q32 CVPR[6][2]={{QI(-169),QI(25)},{QI(-163),QI(31)},{QI(95),QI(31)},{QI(128),QL(275,10)},{QI(152),QI(21)},{QI(169),QI(13)}};
+static const q32 CVPP[7][2]={{QI(-169),QI(-22)},{QI(-60),QI(-40)},{QI(30),QL(-455,10)},{QI(60),QI(-24)},{QI(104),QI(-24)},{QI(140),QL(-195,10)},{QI(169),QI(-13)}};
+static q32 cvPw(const q32(*t)[2],int n,q32 z){if(z<=t[0][0])return t[0][1];for(int i=0;i+1<n;i++)if(z<=t[i+1][0])return lerp(t[i][1],t[i+1][1],QD(z-t[i][0],t[i+1][0]-t[i][0]));return t[n-1][1];}
+static q32 cvXR(q32 z){return cvPw(CVPR,6,z);}
+static q32 cvXL(q32 z){return cvPw(CVPP,7,z);}
+typedef struct{int side;q32 z0,z1,y,y0,y1,t;int fl;const char*n;}CvEl;
+static CvEl cvel[CVNE]={{1,QI(25),QI(51),0,0,0,0,-1,"ELEVATOR 1"},{1,QI(-5),QI(21),0,0,0,0,-1,"ELEVATOR 2"},{-1,QI(-73),QI(-47),0,0,0,0,-1,"ELEVATOR 3"}};
+#define CVET QI(9)           /* an elevator's trip, deck to hangar */
+typedef struct{q32 x0,z0,x1,z1;}CvCat;     /* hookup point to the end of the stroke */
+static const CvCat CVCAT[CVNC]={{QI(8),QI(70),QI(8),QI(166)},{QI(-8),QI(70),QI(-8),QI(166)},{QI(-17),QI(-40),QI(-23),QI(55)},{QI(-30),QI(-40),QI(-35),QI(40)}};
+static q32 cvJBD[CVNC];      /* jet blast deflectors: 0 flush with the deck, 1 raised */
+static const q32 CVWS[3]={QI(49),QI(61),QI(73)};   /* the three wires, along the landing area */
+static int cvBuilt=0,cvMade=0;
+static q32 cvT=0,cvGateCD=0,cvPrevD=0,cvPrevDH=0,cvFlash=0,cvSayT=0,cvFadeT=0,cvWindT=0,cvMobT=-1,cvSuspT=0,cvFoulT=0,cvLsoT=0;
+static q32 cvDX,cvDZ;        /* landing area direction */
+static char cvWhere[96],cvSayS[220];static int cvSeenN=0,cvTraps=0,cvBolters=0,cvWaveoffs=0,cvLaunches=0;static uint32_t cvSeen[64];
+static int cgPlot=-1,cgBuilt=0;static q32 cgX,cgZ,cgY,cgYaw;
+static void cvAxis(q32 s,q32 off,q32*x,q32*z){*x=CVAX+QM(s,cvDX)+QM(off,cvDZ);*z=CVAZ+QM(s,cvDZ)-QM(off,cvDX);}
+static void cvAxisOf(q32 x,q32 z,q32*s,q32*off){const q32 dx=x-CVAX,dz=z-CVAZ;*s=QM(dx,cvDX)+QM(dz,cvDZ);*off=QM(dx,cvDZ)-QM(dz,cvDX);}
+static q32 cvTerr(q32 x,q32 z){(void)x;(void)z;return QI(-60);}
+/* the hull: waterline half beam and the half width up under the flight deck, along the ship */
+static q32 cvHbW(q32 z){if(z<QI(-140))return lerp(QL(205,10),QI(17),QD(QI(-140)-z,QI(22)));if(z<=QI(60))return QL(205,10);const q32 u=QD(z-QI(60),QI(92));return u>=QI(1)?0:QM(QL(205,10),QI(1)-QM(u,u));}
+static q32 cvHbU(q32 z){if(z<=QI(100))return QL(205,10);const q32 u=QD(z-QI(100),QI(68));return u>=QI(1)?0:QM(QL(205,10),QI(1)-qpow(u,QL(15,10)));}
+
+/* ---- colours ---- */
+static Col3 CV_HAZE,CV_HAZD,CV_DECK,CV_DECKD,CV_HANG,CV_WHITE,CV_YEL,CV_RED,CV_BLACK,CV_BOOT,CV_BOTTOM,CV_GLASS,CV_DARK,CV_JET,CV_JETB,CV_F35,CV_STEEL,CV_GRATE,CV_NAVY,CV_SKIN,CV_GREEN;
+static void cvCols(void){
+  CV_HAZE=kc(TX_CONC,QI(126),QI(131),QI(136));CV_HAZD=kc(TX_CONC,QI(98),QI(103),QI(108));CV_DECK=kc(TX_ROAD,QI(62),QI(65),QI(68));CV_DECKD=kc(TX_ROAD,QI(46),QI(48),QI(51));
+  CV_HANG=kc(TX_CONC,QI(112),QI(116),QI(118));CV_WHITE=kc(TX_FLAT,QI(232),QI(232),QI(226));CV_YEL=kc(TX_FLAT,QI(236),QI(196),QI(40));CV_RED=kc(TX_FLAT,QI(196),QI(38),QI(34));
+  CV_BLACK=kc(TX_FLAT,QI(30),QI(31),QI(33));CV_BOOT=kc(TX_FLAT,QI(26),QI(27),QI(29));CV_BOTTOM=kc(TX_FLAT,QI(110),QI(38),QI(34));CV_GLASS=kc(TX_FLAT,QI(36),QI(52),QI(66));
+  CV_DARK=kc(TX_FLAT,QI(52),QI(54),QI(58));CV_JET=kc(TX_FLAT,QI(160),QI(166),QI(172));CV_JETB=kc(TX_FLAT,QI(178),QI(182),QI(186));CV_F35=kc(TX_FLAT,QI(112),QI(118),QI(124));
+  CV_STEEL=kc(TX_FLAT,QI(150),QI(154),QI(158));CV_GRATE=kc(TX_FLAT,QI(70),QI(73),QI(76));CV_NAVY=kc(TX_FLAT,QI(34),QI(40),QI(62));CV_SKIN=kc(TX_FLAT,QI(200),QI(150),QI(118));CV_GREEN=kc(TX_FLAT,QI(46),QI(140),QI(64));
+}
+/* jersey colours on the flight deck: who does what */
+enum{JC_YEL,JC_GRN,JC_BLU,JC_BRN,JC_PUR,JC_RED,JC_WHT,JC_N};
+static const q32 CVJC[JC_N][3]={{QL(92,100),QL(78,100),QL(14,100)},{QL(2,10),QL(56,100),QL(26,100)},{QL(16,100),QL(3,10),QL(72,100)},{QL(46,100),QL(3,10),QL(17,100)},{QL(5,10),QL(22,100),QL(62,100)},{QL(78,100),QL(14,100),QL(12,100)},{QL(93,100),QL(93,100),QL(9,10)}};
+static const char*const CVJN[JC_N]={"YELLOW SHIRT","GREEN SHIRT","BLUE SHIRT","BROWN SHIRT","PURPLE SHIRT","RED SHIRT","WHITE SHIRT"};
+static const char*const CVJS[JC_N]={
+  "Yellow shirt, aircraft handling. I direct every jet on the deck with my hands. Never walk behind one turning up.",
+  "Green shirt, catapult and arresting gear. We hook them to the EMALS shuttle and reset the wires after every trap.",
+  "Blue shirt. Chocks, chains and tractors: we tie the jets down and tow them where the handler wants.",
+  "Brown shirt, plane captain. This is my jet. I know every panel on it and I wipe the canopy myself.",
+  "Purple shirt. They call us grapes. We fuel the jets: JP-5 straight out of the deck-edge stations.",
+  "Red shirt, ordnance. Bombs and missiles come up the Advanced Weapons Elevators and we load them.",
+  "White shirt, safety. I watch everything that moves out here, which is everything."};
+
+/* ---- building helpers ---- */
+static void cvQ(MB*b,V3 a,V3 bb,V3 c,V3 d,Col3 col,V3 n,int tex,int mat){mbMat=mat;mbQuadN(b,a,bb,c,d,tex,col,n,0);mbMat=0;}
+static void cvBox(MB*b,q32 x0,q32 y0,q32 z0,q32 x1,q32 y1,q32 z1,Col3 c,int mat,int coll){kOBox(b,(x0+x1)/2,(z0+z1)/2,qabs(x1-x0)/2,qabs(z1-z0)/2,0,mind(y0,y1),maxd(y0,y1),TX_FLAT,c,mat,coll);}
+static void cvBoxT(MB*b,q32 x0,q32 y0,q32 z0,q32 x1,q32 y1,q32 z1,int tex,Col3 c,int mat,int coll){kOBox(b,(x0+x1)/2,(z0+z1)/2,qabs(x1-x0)/2,qabs(z1-z0)/2,0,mind(y0,y1),maxd(y0,y1),tex,c,mat,coll);}
+static void cvColBox(q32 x0,q32 z0,q32 x1,q32 z1,q32 y0,q32 y1){kAddCol((KCol){.k=1,.x=(x0+x1)/2,.z=(z0+z1)/2,.hx=qabs(x1-x0)/2,.hz=qabs(z1-z0)/2,.c=QI(1),.s=0,.y0=y0,.y1=y1});}
+/* flat paint on the deck: a quad a hair above it, from p to q, w wide */
+static void cvStripe(MB*b,q32 x0,q32 z0,q32 x1,q32 z1,q32 w,q32 y,Col3 c){
+  const q32 dx=x1-x0,dz=z1-z0,l=hyp2(dx,dz);if(l<QL(1,100))return;const q32 nx=QM(QD(dz,l),w/2),nz=QM(QD(-dx,l),w/2);
+  mbQuadN(b,V(x0+nx,y,z0+nz),V(x1+nx,y,z1+nz),V(x1-nx,y,z1-nz),V(x0-nx,y,z0-nz),TX_FLAT,c,V(0,QI(1),0),0);}
+/* a seven-segment numeral the Navy way, h tall, painted on a plane: origin o (bottom left), r along the line, u up */
+static void cvDigit(MB*b,int d,V3 o,V3 r,V3 u,q32 h,Col3 c,V3 n){
+  static const uint8_t SEG[10]={0x3f,0x06,0x5b,0x4f,0x66,0x6d,0x7d,0x07,0x7f,0x6f};
+  const q32 w=QM(h,QL(55,100)),t=QM(h,QL(15,100));
+  /* segments a..g as rectangles in (along, up) */
+  const q32 R[7][4]={{0,h-t,w,h},{w-t,h/2,w,h},{w-t,0,w,h/2},{0,0,w,t},{0,0,t,h/2},{0,h/2,t,h},{0,h/2-t/2,w,h/2+t/2}};
+  for(int s=0;s<7;s++)if(SEG[d]>>s&1){const q32*q=R[s];
+    #define DP(a,bq) V(o.v[0]+QM(r.v[0],a)+QM(u.v[0],bq),o.v[1]+QM(r.v[1],a)+QM(u.v[1],bq),o.v[2]+QM(r.v[2],a)+QM(u.v[2],bq))
+    mbQuadN(b,DP(q[0],q[1]),DP(q[2],q[1]),DP(q[2],q[3]),DP(q[0],q[3]),TX_FLAT,c,n,0);
+    #undef DP
+  }
+}
+static void cvNum(MB*b,const char*s,V3 o,V3 r,V3 u,q32 h,Col3 c,V3 n){
+  const q32 adv=QM(h,QL(75,100));for(int i=0;s[i];i++){const q32 a=adv*i;cvDigit(b,s[i]-'0',V(o.v[0]+QM(r.v[0],a),o.v[1]+QM(r.v[1],a),o.v[2]+QM(r.v[2],a)),r,u,h,c,n);}}
+/* a thin plate between four corners with thickness th along its normal (oriented by hint), edges closed */
+static void cvPlate(MB*b,V3 a,V3 bb,V3 c,V3 d,q32 th,Col3 col,Col3 cb,V3 hint){
+  V3 n=v3cross(v3sub(bb,a),v3sub(d,a));q32 l=hyp3(n.v[0],n.v[1],n.v[2]);if(l<QL(1,100000))return;for(int k=0;k<3;k++)n.v[k]=QD(n.v[k],l);
+  if(v3dot(n,hint)<0)for(int k=0;k<3;k++)n.v[k]=-n.v[k];
+  const q32 h=th/2;V3 P[4]={a,bb,c,d},T[4],B[4];
+  for(int i=0;i<4;i++){T[i]=V(P[i].v[0]+QM(n.v[0],h),P[i].v[1]+QM(n.v[1],h),P[i].v[2]+QM(n.v[2],h));B[i]=V(P[i].v[0]-QM(n.v[0],h),P[i].v[1]-QM(n.v[1],h),P[i].v[2]-QM(n.v[2],h));}
+  mbQuadN(b,T[0],T[1],T[2],T[3],TX_FLAT,col,n,0);mbQuadN(b,B[0],B[1],B[2],B[3],TX_FLAT,cb,V(-n.v[0],-n.v[1],-n.v[2]),0);
+  for(int i=0;i<4;i++){const int j=(i+1)&3;const V3 m=V((P[i].v[0]+P[j].v[0])/2,(P[i].v[1]+P[j].v[1])/2,(P[i].v[2]+P[j].v[2])/2),ce=V((a.v[0]+c.v[0])/2,(a.v[1]+c.v[1])/2,(a.v[2]+c.v[2])/2);
+    mbQuadN(b,T[i],T[j],B[j],B[i],TX_FLAT,col,v3sub(m,ce),0);}
+}
+/* a lofted body: stations {z, half width, half height, centre y}, eight-sided */
+static void cvLoft(MB*b,const q32(*st)[4],int n,Col3 top,Col3 bot,int capEnd,Col3 capc){
+  for(int i=0;i+1<n;i++){V3 A[8],B[8];
+    for(int k=0;k<8;k++){const q32 a=QM(QI(k),M_PI/4);A[k]=V(QM(qcos(a),st[i][1]),st[i][3]+QM(qsin(a),st[i][2]),st[i][0]);B[k]=V(QM(qcos(a),st[i+1][1]),st[i+1][3]+QM(qsin(a),st[i+1][2]),st[i+1][0]);}
+    for(int k=0;k<8;k++){const int k2=(k+1)&7;const q32 am=QM(QI(k)+QL(5,10),M_PI/4);mbQuadN(b,A[k],A[k2],B[k2],B[k],TX_FLAT,qsin(am)>0?top:bot,V(qcos(am),qsin(am),0),0);}}
+  if(capEnd){const int i=n-1;V3 A[8];for(int k=0;k<8;k++){const q32 a=QM(QI(k),M_PI/4);A[k]=V(QM(qcos(a),st[i][1]),st[i][3]+QM(qsin(a),st[i][2]),st[i][0]);}
+    const V3 cc=V(0,st[i][3],st[i][0]),nn=V(0,0,st[i][0]>st[0][0]?QI(1):QI(-1));for(int k=0;k<8;k++)mbTri(b,cc,A[k],A[(k+1)&7],TX_FLAT,capc,7,0,&nn,NULL);}
+}
+/* a cylinder along z (mbCyl runs along y) */
+static void cvTube(MB*b,q32 x,q32 y,q32 za,q32 zb,q32 r,int seg,Col3 c){const int st=b->n;mbCyl(b,0,0,za,zb,r,r,seg,TX_FLAT,c,1);mbXf(b,st,mRaw(QI(1),0,0,x,0,0,QI(-1),y,0,QI(1),0,0));}
+static void cvRod(MB*b,V3 a,V3 bb,q32 w,Col3 c){tBeam(b,a,bb,w,w,TX_FLAT,c,0);}
+static void cvWheel(MB*b,q32 x,q32 y,q32 z,q32 r,q32 w,Col3 c){const int st=b->n;mbCyl(b,0,0,-w/2,w/2,r,r,10,TX_FLAT,c,1);mbXf(b,st,mC(2,mT(x,y,z),mRZ(M_PI/2)));}
+
+/* ---- aircraft, in their own frame: nose +z, y up, the ground at y 0 under the main wheels ---- */
+/* F/A-18E/F Super Hornet (kind 0 E, 1 F two seats, 2 EA-18G Growler). fold: 0 spread, 1 wingtips up */
+static void cvHornet(MB*b,int kind,q32 fold,int gear,q32 hook){
+  const Col3 T=CV_JET,Bc=CV_JETB,D=CV_DARK,G=CV_GLASS;
+  static const q32 ST[11][4]={{QL(106,10),QL(4,100),QL(4,100),QI(2)},{QL(96,10),QL(32,100),QL(32,100),QI(2)},{QL(82,10),QL(58,100),QL(6,10),QL(205,100)},{QL(68,10),QL(76,100),QL(82,100),QL(215,100)},
+    {QL(52,10),QL(86,100),QL(94,100),QL(22,10)},{QL(35,10),QL(13,10),QL(86,100),QL(21,10)},{QI(1),QL(16,10),QL(86,100),QL(205,100)},{QI(-2),QL(16,10),QL(8,10),QL(205,100)},{QI(-5),QL(14,10),QL(7,10),QI(2)},{QI(-7),QL(12,10),QL(56,100),QL(195,100)},{QL(-78,10),QL(115,100),QL(5,10),QL(195,100)}};
+  cvLoft(b,ST,11,T,Bc,1,D);
+  /* canopy */
+  {const q32 z0=QI(7),z1=kind?QL(28,10):QL(38,10);static const q32 CS[5][2]={{QL(4,100),QL(2,100)},{QL(4,10),QL(42,100)},{QL(46,100),QL(56,100)},{QL(4,10),QL(48,100)},{QL(1,10),QL(1,10)}};
+    for(int i=0;i<4;i++){const q32 za=lerp(z0,z1,QD(QI(i),QI(4))),zb=lerp(z0,z1,QD(QI(i+1),QI(4))),ya=QL(296,100),yb=QL(298,100);
+      for(int k=0;k<4;k++){const q32 a0=QM(QI(k),M_PI/4),a1=QM(QI(k+1),M_PI/4);
+        mbQuadN(b,V(QM(qcos(a0),CS[i][0]),ya+QM(qsin(a0),CS[i][1]),za),V(QM(qcos(a1),CS[i][0]),ya+QM(qsin(a1),CS[i][1]),za),V(QM(qcos(a1),CS[i+1][0]),yb+QM(qsin(a1),CS[i+1][1]),zb),V(QM(qcos(a0),CS[i+1][0]),yb+QM(qsin(a0),CS[i+1][1]),zb),TX_FLAT,G,V(qcos((a0+a1)/2),qsin((a0+a1)/2),0),0);}}}
+  for(int s=-1;s<=1;s+=2){const q32 S=QI(s);
+    /* LEX */
+    cvPlate(b,V(QM(S,QL(7,10)),QL(214,100),QI(7)),V(QM(S,QL(15,10)),QL(21,100)*10,QI(1)),V(QM(S,QL(26,10)),QL(208,100),QI(1)),V(QM(S,QL(16,10)),QL(212,100),QL(35,10)),QL(6,100),T,Bc,V(0,QI(1),0));
+    /* wing: inner panel to the fold, outer panel folds up */
+    {const q32 fx=QL(43,10),fl=QL(62,100),ft=QL(-272,100);
+      cvPlate(b,V(QM(S,QL(16,10)),QI(2),QL(16,10)),V(QM(S,QL(16,10)),QI(2),QL(-34,10)),V(QM(S,fx),QL(195,100),ft),V(QM(S,fx),QL(195,100),fl),QL(16,100),T,Bc,V(0,QI(1),0));
+      const int st=b->n;
+      cvPlate(b,V(QM(S,fx),QL(195,100),fl),V(QM(S,fx),QL(195,100),ft),V(QM(S,QL(68,10)),QL(19,10),QL(-21,10)),V(QM(S,QL(68,10)),QL(19,10),QL(-3,10)),QL(1,10),T,Bc,V(0,QI(1),0));
+      if(kind==2)cvTube(b,QM(S,QL(69,10)),QL(19,10),QL(-25,10),QL(9,10),QL(2,10),6,CV_JETB);
+      if(fold)mbXf(b,st,mC(3,mT(QM(S,fx),QL(195,100),0),mRZ(QM(QM(S,fold),QL(157,100))),mT(-QM(S,fx),-QL(195,100),0)));}
+    /* stabilators */
+    cvPlate(b,V(QM(S,QL(13,10)),QL(195,100),QL(-46,10)),V(QM(S,QL(13,10)),QL(195,100),QL(-76,10)),V(QM(S,QI(4)),QL(19,10),QL(-78,10)),V(QM(S,QI(4)),QL(19,10),QL(-63,10)),QL(1,10),T,Bc,V(0,QI(1),0));
+    /* fins, canted out 20 degrees */
+    cvPlate(b,V(QM(S,QL(15,10)),QL(25,10),QL(-24,10)),V(QM(S,QL(15,10)),QL(25,10),QL(-63,10)),V(QM(S,QL(253,100)),QL(532,100),QL(-69,10)),V(QM(S,QL(253,100)),QL(532,100),QI(-5)),QL(12,100),T,T,V(S,0,0));
+    /* intakes under the LEX */
+    cvBox(b,QM(S,QL(9,10)),QL(12,10),QL(15,10),QM(S,QL(17,10)),QL(185,100),QL(42,10),T,0,0);
+    mbQuadN(b,V(QM(S,QL(95,100)),QL(125,100),QL(421,100)),V(QM(S,QL(165,100)),QL(125,100),QL(421,100)),V(QM(S,QL(165,100)),QL(18,10),QL(421,100)),V(QM(S,QL(95,100)),QL(18,10),QL(421,100)),TX_FLAT,CV_BLACK,V(0,0,QI(1)),0);
+    /* nozzles */
+    cvTube(b,QM(S,QL(62,100)),QL(195,100),QL(-83,10),QL(-76,10),QL(48,100),10,D);
+  }
+  if(gear){const Col3 W=CV_STEEL,Ty=CV_BLACK;
+    cvRod(b,V(0,QL(3,10),QL(56,10)),V(0,QL(13,10),QL(54,10)),QL(16,100),W);cvWheel(b,QL(18,100),QL(3,10),QL(56,10),QL(3,10),QL(16,100),Ty);cvWheel(b,-QL(18,100),QL(3,10),QL(56,10),QL(3,10),QL(16,100),Ty);
+    for(int s=-1;s<=1;s+=2){cvRod(b,V(QM(QI(s),QL(155,100)),QL(38,100),-QL(2,10)),V(QM(QI(s),QL(12,10)),QL(14,10),QL(2,10)),QL(18,100),W);cvWheel(b,QM(QI(s),QL(165,100)),QL(38,100),-QL(2,10),QL(38,100),QL(28,100),Ty);}}
+  if(hook>0){const q32 a=QM(hook,QL(5,10));cvRod(b,V(0,QL(16,10),QI(-6)),V(0,QL(16,10)-QM(qsin(a),QL(22,10)),QI(-6)-QM(qcos(a),QL(22,10))),QL(1,10),CV_YEL);}
+}
+/* F-35C Lightning II: bigger wing, one engine, folds its outer wings */
+static void cvF35(MB*b,q32 fold,int gear){
+  const Col3 T=CV_F35,Bc=kc(TX_FLAT,QI(124),QI(129),QI(134)),D=CV_DARK,G=kc(TX_FLAT,QI(120),QI(96),QI(40));
+  static const q32 ST[9][4]={{QL(86,10),QL(4,100),QL(4,100),QI(2)},{QL(75,10),QL(45,100),QL(34,100),QL(198,100)},{QI(6),QL(82,100),QL(55,100),QI(2)},{QL(45,10),QL(15,10),QL(72,100),QL(205,100)},
+    {QI(2),QL(21,10),QL(78,100),QI(2)},{QL(-15,10),QL(21,10),QL(74,100),QI(2)},{QL(-45,10),QL(16,10),QL(6,10),QI(2)},{QL(-64,10),QL(9,10),QL(56,100),QL(195,100)},{QL(-71,10),QL(62,100),QL(52,100),QL(195,100)}};
+  cvLoft(b,ST,9,T,Bc,1,D);
+  {static const q32 CS[5][2]={{QL(4,100),QL(2,100)},{QL(36,100),QL(38,100)},{QL(42,100),QL(5,10)},{QL(36,100),QL(4,10)},{QL(1,10),QL(1,10)}};
+    for(int i=0;i<4;i++){const q32 za=lerp(QL(68,10),QL(38,10),QD(QI(i),QI(4))),zb=lerp(QL(68,10),QL(38,10),QD(QI(i+1),QI(4))),y=QL(266,100);
+      for(int k=0;k<4;k++){const q32 a0=QM(QI(k),M_PI/4),a1=QM(QI(k+1),M_PI/4);
+        mbQuadN(b,V(QM(qcos(a0),CS[i][0]),y+QM(qsin(a0),CS[i][1]),za),V(QM(qcos(a1),CS[i][0]),y+QM(qsin(a1),CS[i][1]),za),V(QM(qcos(a1),CS[i+1][0]),y+QM(qsin(a1),CS[i+1][1]),zb),V(QM(qcos(a0),CS[i+1][0]),y+QM(qsin(a0),CS[i+1][1]),zb),TX_FLAT,G,V(qcos((a0+a1)/2),qsin((a0+a1)/2),0),0);}}}
+  for(int s=-1;s<=1;s+=2){const q32 S=QI(s);
+    {const q32 fx=QL(45,10),fl=QL(-4,10),ft=QL(-38,10);
+      cvPlate(b,V(QM(S,QL(19,10)),QI(2),QL(16,10)),V(QM(S,QL(19,10)),QI(2),QL(-42,10)),V(QM(S,fx),QL(196,100),ft),V(QM(S,fx),QL(196,100),fl),QL(18,100),T,Bc,V(0,QI(1),0));
+      const int st=b->n;cvPlate(b,V(QM(S,fx),QL(196,100),fl),V(QM(S,fx),QL(196,100),ft),V(QM(S,QL(655,100)),QL(194,100),QL(-33,10)),V(QM(S,QL(655,100)),QL(194,100),QL(-147,100)),QL(1,10),T,Bc,V(0,QI(1),0));
+      if(fold)mbXf(b,st,mC(3,mT(QM(S,fx),QL(196,100),0),mRZ(QM(QM(S,fold),QL(157,100))),mT(-QM(S,fx),-QL(196,100),0)));}
+    cvPlate(b,V(QM(S,QL(14,10)),QL(195,100),QL(-36,10)),V(QM(S,QL(14,10)),QL(195,100),QL(-69,10)),V(QM(S,QL(39,10)),QL(19,10),QI(-7)),V(QM(S,QL(39,10)),QL(19,10),QL(-56,10)),QL(1,10),T,Bc,V(0,QI(1),0));
+    cvPlate(b,V(QM(S,QL(13,10)),QL(26,10),QL(-26,10)),V(QM(S,QL(13,10)),QL(26,10),QL(-58,10)),V(QM(S,QL(231,100)),QL(477,100),QL(-59,10)),V(QM(S,QL(231,100)),QL(477,100),QL(-46,10)),QL(12,100),T,T,V(S,0,0));
+    mbQuadN(b,V(QM(S,QL(85,100)),QL(16,10),QL(48,10)),V(QM(S,QL(16,10)),QL(16,10),QL(46,10)),V(QM(S,QL(16,10)),QL(225,100),QL(46,10)),V(QM(S,QL(85,100)),QL(225,100),QL(48,10)),TX_FLAT,CV_BLACK,V(0,0,QI(1)),0);
+  }
+  cvTube(b,0,QL(195,100),QL(-77,10),QL(-7,10),QL(58,100),10,D);
+  if(gear){const Col3 W=CV_STEEL,Ty=CV_BLACK;cvRod(b,V(0,QL(3,10),QL(52,10)),V(0,QL(14,10),QI(5)),QL(16,100),W);cvWheel(b,QL(16,100),QL(3,10),QL(52,10),QL(3,10),QL(14,100),Ty);cvWheel(b,-QL(16,100),QL(3,10),QL(52,10),QL(3,10),QL(14,100),Ty);
+    for(int s=-1;s<=1;s+=2){cvRod(b,V(QM(QI(s),QL(19,10)),QL(4,10),-QL(3,10)),V(QM(QI(s),QL(16,10)),QL(15,10),0),QL(18,100),W);cvWheel(b,QM(QI(s),QL(2,1)),QL(4,10),-QL(3,10),QL(4,10),QL(28,100),Ty);}}
+}
+/* E-2D Advanced Hawkeye: high wing, two turboprops, the rotodome, four fins; folded wings swing back alongside */
+static void cvHawkeye(MB*b,int folded){
+  const Col3 T=kc(TX_FLAT,QI(170),QI(174),QI(178)),Bc=kc(TX_FLAT,QI(186),QI(188),QI(190)),D=CV_DARK;
+  static const q32 ST[7][4]={{QI(8),QL(1,10),QL(1,10),QL(23,10)},{QI(7),QL(7,10),QL(8,10),QL(24,10)},{QL(55,10),QL(105,100),QL(115,100),QL(25,10)},{0,QL(11,10),QL(125,100),QL(25,10)},{QI(-5),QL(9,10),QI(1),QL(26,10)},{QL(-85,10),QL(4,10),QL(5,10),QL(29,10)},{QL(-96,10),QL(15,100),QL(2,10),QI(3)}};
+  cvLoft(b,ST,7,T,Bc,1,D);
+  mbQuadN(b,V(-QL(55,100),QL(31,10),QL(66,10)),V(QL(55,100),QL(31,10),QL(66,10)),V(QL(5,10),QL(34,10),QL(55,10)),V(-QL(5,10),QL(34,10),QL(55,10)),TX_FLAT,CV_GLASS,V(0,QI(1),QI(1)),0);
+  for(int s=-1;s<=1;s+=2){const q32 S=QI(s);
+    cvPlate(b,V(QM(S,QI(1)),QL(37,10),QL(22,10)),V(QM(S,QI(1)),QL(37,10),QL(-8,10)),V(QM(S,QL(43,10)),QL(37,10),QL(-7,10)),V(QM(S,QL(43,10)),QL(37,10),QL(2,1)),QL(3,10),T,Bc,V(0,QI(1),0));
+    const int st=b->n;
+    cvPlate(b,V(QM(S,QL(43,10)),QL(37,10),QI(2)),V(QM(S,QL(43,10)),QL(37,10),QL(-7,10)),V(QM(S,QL(123,10)),QL(38,10),0),V(QM(S,QL(123,10)),QL(38,10),QI(1)),QL(22,100),T,Bc,V(0,QI(1),0));
+    if(folded)mbXf(b,st,mC(3,mT(QM(S,QL(26,10)),QL(36,10),QL(-1,10)),s>0?mRaw(0,QI(1),0,0,0,0,QI(-1),0,QI(-1),0,0,0):mRaw(0,QI(-1),0,0,0,0,QI(-1),0,QI(1),0,0,0),mT(-QM(S,QL(43,10)),-QL(37,10),QL(-2,10))));
+    /* nacelle and the eight-bladed prop */
+    cvBox(b,QM(S,QL(25,10)),QL(29,10),QL(-25,10),QM(S,QL(35,10)),QL(39,10),QL(3,1),T,0,0);
+    cvTube(b,QM(S,QI(3)),QL(34,10),QL(3,1),QL(34,10),QL(3,10),8,D);
+    for(int k=0;k<8;k++){const q32 a=QM(QI(k),M_PI/4)+QL(2,10);cvRod(b,V(QM(S,QI(3)),QL(34,10),QL(34,10)),V(QM(S,QI(3))+QM(qcos(a),QL(205,100)),QL(34,10)+QM(qsin(a),QL(205,100)),QL(34,10)),QL(12,100),D);}
+    /* main gear under the nacelles */
+    cvRod(b,V(QM(S,QI(3)),QL(5,10),QL(-4,10)),V(QM(S,QI(3)),QL(29,10),0),QL(2,10),CV_STEEL);cvWheel(b,QM(S,QI(3)),QL(5,10),QL(-4,10),QL(5,10),QL(3,10),CV_BLACK);
+  }
+  cvRod(b,V(0,QL(3,10),QL(62,10)),V(0,QL(15,10),QL(6,1)),QL(14,100),CV_STEEL);cvWheel(b,0,QL(3,10),QL(62,10),QL(3,10),QL(3,10),CV_BLACK);
+  /* the rotodome on its pylons */
+  {const int st=b->n;mbCyl(b,0,0,-QL(38,100),QL(38,100),QL(365,100),QL(365,100),18,TX_FLAT,kc(TX_FLAT,QI(150),QI(154),QI(160)),1);mbXf(b,st,mT(0,QL(58,10),QL(-15,10)));
+    cvRod(b,V(0,QL(36,10),QL(-4,10)),V(0,QL(54,10),QL(-1,10)),QL(3,10),T);cvRod(b,V(0,QL(34,10),QL(-34,10)),V(0,QL(54,10),QL(-24,10)),QL(3,10),T);}
+  /* tail: the stab and its four fins */
+  cvPlate(b,V(QL(-39,10),QL(33,10),QL(-82,10)),V(QL(-39,10),QL(33,10),QL(-96,10)),V(QL(39,10),QL(33,10),QL(-96,10)),V(QL(39,10),QL(33,10),QL(-82,10)),QL(16,100),T,Bc,V(0,QI(1),0));
+  for(int i=0;i<4;i++){const q32 x=i==0?QL(-39,10):i==1?QL(-13,10):i==2?QL(13,10):QL(39,10);
+    cvPlate(b,V(x,QL(24,10),QL(-82,10)),V(x,QL(24,10),QL(-97,10)),V(x,QL(56,10),QL(-97,10)),V(x,QL(56,10),QL(-86,10)),QL(14,100),T,T,V(QI(1),0,0));}
+}
+/* MH-60S Knighthawk: blades folded aft, or turning (disc drawn separately) */
+static void cvSeahawk(MB*b,int folded){
+  const Col3 T=kc(TX_FLAT,QI(132),QI(138),QI(142)),Bc=kc(TX_FLAT,QI(120),QI(126),QI(130)),D=CV_DARK;
+  static const q32 ST[8][4]={{QL(78,10),QL(3,10),QL(4,10),QL(16,10)},{QL(66,10),QL(9,10),QL(95,100),QL(175,100)},{QL(45,10),QL(115,100),QL(11,10),QL(185,100)},{0,QL(12,10),QL(115,100),QL(19,10)},
+    {QL(-25,10),QI(1),QI(1),QL(2,1)},{QL(-35,10),QL(45,100),QL(5,10),QL(23,10)},{QL(-95,10),QL(25,100),QL(32,100),QL(25,10)},{QL(-105,10),QL(2,10),QL(3,10),QL(26,10)}};
+  cvLoft(b,ST,8,T,Bc,1,D);
+  mbQuadN(b,V(-QL(8,10),QL(22,10),QL(68,10)),V(QL(8,10),QL(22,10),QL(68,10)),V(QL(9,10),QL(27,10),QL(56,10)),V(-QL(9,10),QL(27,10),QL(56,10)),TX_FLAT,CV_GLASS,V(0,QI(1),QI(1)),0);
+  cvBox(b,-QL(7,10),QL(29,10),QL(-25,10),QL(7,10),QL(36,10),QL(15,10),T,0,0);
+  cvPlate(b,V(0,QL(26,10),QL(-96,10)),V(0,QL(26,10),QL(-108,10)),V(QL(2,10),QL(48,10),QL(-115,10)),V(QL(2,10),QL(48,10),QL(-106,10)),QL(18,100),T,T,V(QI(1),0,0));
+  cvPlate(b,V(QL(-15,10),QL(31,10),QL(-100,10)),V(QL(-15,10),QL(31,10),QL(-107,10)),V(QL(15,10),QL(31,10),QL(-107,10)),V(QL(15,10),QL(31,10),QL(-100,10)),QL(1,10),T,Bc,V(0,QI(1),0));
+  cvRod(b,V(0,QL(36,10),QL(3,10)),V(0,QL(4,1),QL(3,10)),QL(3,10),D);
+  if(folded)for(int k=0;k<4;k++){const q32 a=QL(-16,10)*0+QI(k-2)/6+M_PI;cvRod(b,V(0,QL(4,1),QL(3,10)),V(QM(qsin(a),QL(8,1)),QL(38,10),QL(3,10)+QM(qcos(a),QL(8,1))),QL(26,100),D);}
+  for(int s=-1;s<=1;s+=2){cvRod(b,V(QM(QI(s),QL(15,10)),QL(35,100),QL(9,10)),V(QM(QI(s),QL(1,1)),QL(12,10),QL(9,10)),QL(14,100),CV_STEEL);cvWheel(b,QM(QI(s),QL(16,10)),QL(35,100),QL(9,10),QL(35,100),QL(22,100),CV_BLACK);}
+  cvWheel(b,0,QL(25,100),QL(-75,10),QL(25,100),QL(15,100),CV_BLACK);
+}
+/* a person in deck gear: jersey and float coat, cranial helmet with goggles, in the jersey colour */
+static void cvPerson(MB*b,q32 x,q32 y,q32 z,q32 yaw,const q32*jc){
+  const Col3 J=kc(TX_FLAT,QM(jc[0],QI(255)),QM(jc[1],QI(255)),QM(jc[2],QI(255)));const int st=b->n;
+  cvBox(b,-QL(18,100),0,-QL(1,10),-QL(3,100),QL(86,100),QL(1,10),CV_NAVY,0,0);cvBox(b,QL(3,100),0,-QL(1,10),QL(18,100),QL(86,100),QL(1,10),CV_NAVY,0,0);
+  cvBox(b,-QL(22,100),QL(84,100),-QL(14,100),QL(22,100),QL(148,100),QL(14,100),J,0,0);
+  cvBox(b,-QL(3,10),QL(9,10),-QL(7,100),-QL(21,100),QL(146,100),QL(7,100),J,0,0);cvBox(b,QL(21,100),QL(9,10),-QL(7,100),QL(3,10),QL(146,100),QL(7,100),J,0,0);
+  cvBox(b,-QL(1,10),QL(148,100),-QL(1,10),QL(1,10),QL(166,100),QL(1,10),CV_SKIN,0,0);
+  cvBox(b,-QL(12,100),QL(158,100),-QL(12,100),QL(12,100),QL(178,100),QL(12,100),J,0,0);
+  cvBox(b,-QL(1,10),QL(161,100),QL(1,10),QL(1,10),QL(167,100),QL(13,100),CV_BLACK,0,0);
+  mbXf(b,st,mC(2,mT(x,y,z),mRY(yaw)));
+  kCylCol(x,z,QL(3,10),y,y+QL(178,100));
+}
+
+/* ---- the ship ---- */
+static Mesh M_CVHORNET,M_CVHGEAR,M_CVHOOK,M_CVFLAME,M_CVHELO,M_CVPLAT;
+static int cvCmpQ(const void*a,const void*b){const q32 x=*(const q32*)a,y=*(const q32*)b;return x<y?-1:x>y;}
+static int cvElAt(int side,q32 z){for(int e=0;e<CVNE;e++)if(cvel[e].side==side&&z>cvel[e].z0-QL(1,100)&&z<cvel[e].z1+QL(1,100))return e;return -1;}
+/* the hull below the flight deck: lofted stations, boot topping and the red bottom */
+static void cvHull(void){
+  MB mb;mbInit(&mb,QI(8));
+  static const q32 YS[7]={QL(-115,10),QL(-115,10),QI(-8),QL(-15,10),QI(2),QI(8),QI(17)};
+  q32 zs[80];int nz=0;for(q32 z=QI(-162);z<QI(168);z+=QI(10))zs[nz++]=z;zs[nz++]=QI(-150);zs[nz++]=QI(100);zs[nz++]=QI(168);for(q32 z=QI(105);z<QI(168);z+=QI(5))zs[nz++]=z;
+  qsort(zs,nz,sizeof(q32),cvCmpQ);{int m=0;for(int i=0;i<nz;i++)if(!m||zs[i]-zs[m-1]>QL(5,10))zs[m++]=zs[i];nz=m;}
+  for(int i=0;i+1<nz;i++){const q32 za=zs[i],zb=zs[i+1];const int straight=za>=QI(-150)&&zb<=QI(100);
+    q32 XA[7],XB[7];
+    for(int k=0;k<7;k++){const q32 y=YS[k];
+      const q32 wa=k<2?(k?QM(cvHbW(za),QL(78,100)):0):k==2?QM(cvHbW(za),QL(96,100)):k<5?cvHbW(za):lerp(cvHbW(za),cvHbU(za),QD(y,QI(17)));
+      const q32 wb=k<2?(k?QM(cvHbW(zb),QL(78,100)):0):k==2?QM(cvHbW(zb),QL(96,100)):k<5?cvHbW(zb):lerp(cvHbW(zb),cvHbU(zb),QD(y,QI(17)));XA[k]=wa;XB[k]=wb;}
+    for(int s=-1;s<=1;s+=2){const q32 S=QI(s);
+      for(int k=0;k<6;k++){if(straight&&k==5)continue;
+        const Col3 c=k<2?CV_BOTTOM:k==2?CV_BOTTOM:k==3?CV_BOOT:CV_HAZE;const int mat=k>=4?KM_HULL:0;
+        cvQ(&mb,V(QM(S,XA[k]),YS[k],za),V(QM(S,XB[k]),YS[k],zb),V(QM(S,XB[k+1]),YS[k+1],zb),V(QM(S,XA[k+1]),YS[k+1],za),c,V(S,k==0?QI(-4):0,0),TX_CONC,mat);}}
+    if(i==0){for(int k=0;k<6;k++)cvQ(&mb,V(-XA[k],YS[k],za),V(XA[k],YS[k],za),V(XA[k+1],YS[k+1],za),V(-XA[k+1],YS[k+1],za),k<3?CV_BOTTOM:k==3?CV_BOOT:CV_HAZE,V(0,0,QI(-1)),TX_CONC,k>=4?KM_HULL:0);}
+    if(mb.n>1500){kAdd(&mb);mbInit(&mb,QI(8));}}
+  /* the straight sides up under the flight deck, with the hangar door openings at the elevators */
+  for(int s=-1;s<=1;s+=2){const q32 S=QI(s),x=QM(S,CVHW);q32 z=QI(-150);
+    for(int e=0;e<=CVNE;e++){int ne=-1;q32 bz=QI(100);for(int k=0;k<CVNE;k++)if(cvel[k].side==s&&cvel[k].z0>=z&&cvel[k].z0<bz){bz=cvel[k].z0;ne=k;}
+      cvQ(&mb,V(x,QI(8),z),V(x,QI(8),bz),V(x,CVDK,bz),V(x,CVDK,z),CV_HAZE,V(S,0,0),TX_CONC,KM_HULL);
+      if(ne<0)break;
+      cvQ(&mb,V(x,CVHC,bz),V(x,CVHC,cvel[ne].z1),V(x,CVDK,cvel[ne].z1),V(x,CVDK,bz),CV_HAZE,V(S,0,0),TX_CONC,KM_HULL);
+      z=cvel[ne].z1;}}
+  /* the transom: the stern windows of the fantail */
+  for(int i=0;i<6;i++){const q32 x=QI(-15)+QI(i)*6;cvBox(&mb,x,QI(9),QL(-1621,10),x+QI(3),QI(12),QL(-1619,10),CV_BLACK,0,0);}
+  /* the 78 on both bows, white with a black shadow */
+  for(int s=-1;s<=1;s+=2){const q32 z0=QI(132),xa=QM(QI(s),cvHbU(z0)+QL(3,100)),za=QI(132);
+    const q32 zb=QI(141),xb=QM(QI(s),cvHbU(zb)+QL(3,100)),l=hyp2(xb-xa,zb-za);const V3 r=V(QD(xb-xa,l)*(s>0?1:-1),0,QD(zb-za,l)*(s>0?1:-1)),u=V(0,QI(1),0);
+    const V3 o=s>0?V(xa,QI(9),za):V(xb,QI(9),zb);cvNum(&mb,"78",o,r,u,QI(6),CV_WHITE,V(QI(s),0,0));}
+  kAdd(&mb);
+}
+/* the flight deck, its edges and underside, the markings, the catwalks */
+static void cvDeck(void){
+  MB mb;mbInit(&mb,QI(8));
+  q32 zs[160];int nz=0;for(q32 z=QI(-169);z<QI(169);z+=QI(6))zs[nz++]=z;zs[nz++]=QI(169);
+  for(int i=0;i<6;i++)zs[nz++]=CVPR[i][0];for(int i=0;i<7;i++)zs[nz++]=CVPP[i][0];for(int e=0;e<CVNE;e++){zs[nz++]=cvel[e].z0;zs[nz++]=cvel[e].z1;}
+  qsort(zs,nz,sizeof(q32),cvCmpQ);{int m=0;for(int i=0;i<nz;i++)if(!m||zs[i]-zs[m-1]>QL(2,10))zs[m++]=zs[i];nz=m;}
+  for(int i=0;i+1<nz;i++){const q32 za=zs[i],zb=zs[i+1],zm=(za+zb)/2;
+    q32 la=cvXL(za),lb=cvXL(zb),ra=cvXR(za),rb=cvXR(zb);
+    const int eR=cvElAt(1,zm),eL=cvElAt(-1,zm);if(eR>=0){ra=rb=CVEX0;}if(eL>=0){la=lb=-CVEX0;}
+    cvQ(&mb,V(la,CVFD,za),V(ra,CVFD,za),V(rb,CVFD,zb),V(lb,CVFD,zb),CV_DECK,V(0,QI(1),0),TX_ROAD,KM_NONSKID);
+    cvQ(&mb,V(la,CVDK,za),V(ra,CVDK,za),V(rb,CVDK,zb),V(lb,CVDK,zb),CV_HAZD,V(0,QI(-1),0),TX_CONC,0);
+    cvQ(&mb,V(ra,CVDK,za),V(rb,CVDK,zb),V(rb,CVFD,zb),V(ra,CVFD,za),CV_HAZE,V(QI(1),0,QM(-(rb-ra),QI(1))),TX_CONC,KM_HULL);
+    cvQ(&mb,V(la,CVDK,za),V(lb,CVDK,zb),V(lb,CVFD,zb),V(la,CVFD,za),CV_HAZE,V(QI(-1),0,lb-la),TX_CONC,KM_HULL);
+    if(i==0)cvQ(&mb,V(la,CVDK,za),V(ra,CVDK,za),V(ra,CVFD,za),V(la,CVFD,za),CV_HAZE,V(0,0,QI(-1)),TX_CONC,KM_HULL);
+    if(i==nz-2)cvQ(&mb,V(lb,CVDK,zb),V(rb,CVDK,zb),V(rb,CVFD,zb),V(lb,CVFD,zb),CV_HAZE,V(0,0,QI(1)),TX_CONC,KM_HULL);
+    /* the deck as solid slabs; the edges taken in a little so you never stand on air */
+    const q32 cl=maxd(la,lb),cr=mind(ra,rb);cvColBox(cl,za,cr,zb,CVDK,CVFD);
+    if(mb.n>1500){kAdd(&mb);mbInit(&mb,QI(8));}}
+  /* the notches the elevators sit in: their end walls */
+  for(int e=0;e<CVNE;e++){const q32 S=QI(cvel[e].side);for(int k=0;k<2;k++){const q32 z=k?cvel[e].z1:cvel[e].z0,xo=cvel[e].side>0?cvXR(z):-cvXL(z);
+      cvQ(&mb,V(QM(S,CVEX0),CVDK,z),V(QM(S,xo),CVDK,z),V(QM(S,xo),CVFD,z),V(QM(S,CVEX0),CVFD,z),CV_HAZE,V(0,0,k?QI(-1):QI(1)),TX_CONC,0);}
+    cvQ(&mb,V(QM(S,CVEX0),CVHC,cvel[e].z0),V(QM(S,CVEX0),CVHC,cvel[e].z1),V(QM(S,CVEX0),CVFD,cvel[e].z1),V(QM(S,CVEX0),CVFD,cvel[e].z0),CV_HAZE,V(S,0,0),TX_CONC,KM_HULL);
+    /* yellow and black hazard band on the deck lip */
+    for(q32 z=cvel[e].z0;z<cvel[e].z1-QL(1,10);z+=QI(1)){const int k=QT(z)&1;mbQuadN(&mb,V(QM(S,CVEX0-QL(6,10)),CVFD+QL(2,100),z),V(QM(S,CVEX0),CVFD+QL(2,100),z),V(QM(S,CVEX0),CVFD+QL(2,100),z+QI(1)),V(QM(S,CVEX0-QL(6,10)),CVFD+QL(2,100),z+QI(1)),TX_FLAT,k?CV_YEL:CV_BLACK,V(0,QI(1),0),0);}}
+  kAdd(&mb);mbInit(&mb,QI(8));
+  /* markings */
+  const q32 py=CVFD+QL(2,100);
+  {q32 x0,z0,x1,z1;
+    for(int sd=-1;sd<=1;sd+=2){cvAxis(QI(2),QM(QI(sd),CVLW),&x0,&z0);cvAxis(QI(212),QM(QI(sd),CVLW),&x1,&z1);cvStripe(&mb,x0,z0,x1,z1,QL(45,100),py,CV_WHITE);}
+    for(q32 s=QI(8);s<QI(205);s+=QI(8)){cvAxis(s,0,&x0,&z0);cvAxis(s+QI(4),0,&x1,&z1);cvStripe(&mb,x0,z0,x1,z1,QL(3,10),py,CV_WHITE);}
+    /* the foul line, red and white, outboard of the landing area to starboard */
+    for(q32 s=QI(2);s<QI(206);s+=QI(2)){cvAxis(s,CVLW+QL(12,10),&x0,&z0);cvAxis(s+QI(2),CVLW+QL(12,10),&x1,&z1);cvStripe(&mb,x0,z0,x1,z1,QL(4,10),py,(QT(s)/2)&1?CV_RED:CV_WHITE);}
+    /* the ramp: a band across the round-down */
+    cvAxis(QI(1),-CVLW,&x0,&z0);cvAxis(QI(1),CVLW,&x1,&z1);cvStripe(&mb,x0,z0,x1,z1,QL(6,10),py,CV_WHITE);}
+  /* catapult tracks: the shuttle slot, its lead-in line and the hold-back line */
+  for(int c=0;c<CVNC;c++){const CvCat*k=&CVCAT[c];cvStripe(&mb,k->x0,k->z0,k->x1,k->z1,QL(22,100),py,CV_BLACK);
+    const q32 l=hyp2(k->x1-k->x0,k->z1-k->z0),ux=QD(k->x1-k->x0,l),uz=QD(k->z1-k->z0,l);
+    cvStripe(&mb,k->x0-QM(ux,QI(28)),k->z0-QM(uz,QI(28)),k->x0-QM(ux,QI(12)),k->z0-QM(uz,QI(12)),QL(2,10),py,CV_YEL);
+    cvStripe(&mb,k->x0-QM(uz,QI(3)),k->z0+QM(ux,QI(3)),k->x0+QM(uz,QI(3)),k->z0-QM(ux,QI(3)),QL(25,100),py,CV_WHITE);
+    for(int sd=-1;sd<=1;sd+=2)cvStripe(&mb,k->x0+QM(QM(uz,QI(sd)),QI(4)),k->z0-QM(QM(ux,QI(sd)),QI(4)),k->x1+QM(QM(uz,QI(sd)),QI(4)),k->z1-QM(QM(ux,QI(sd)),QI(4)),QL(15,100),py,CV_YEL);}
+  /* taxi lines and the 78 on the bow, read from aft */
+  cvStripe(&mb,QI(-21),QI(-8),QI(-14),QI(10),QL(3,10),py,CV_YEL);cvStripe(&mb,QI(-14),QI(10),QI(-8),QI(30),QL(3,10),py,CV_YEL);cvStripe(&mb,QI(-14),QI(10),QI(8),QI(30),QL(3,10),py,CV_YEL);
+  cvNum(&mb,"78",V(QI(-7),py,QI(127)),V(QI(1),0,0),V(0,0,QI(1)),QI(12),CV_WHITE,V(0,QI(1),0));
+  /* the island's safe-walk outline and the elevator outlines */
+  for(int e=0;e<CVNE;e++){const q32 S=QI(cvel[e].side),xi=QM(S,CVEX0-QL(8,10));cvStripe(&mb,xi,cvel[e].z0,xi,cvel[e].z1,QL(25,100),py,CV_YEL);}
+  kAdd(&mb);mbInit(&mb,QI(8));
+  /* catwalks along the deck edge, a metre and a half down, with their nets */
+  for(int side=-1;side<=1;side+=2){const q32(*P)[2]=side>0?CVPR:CVPP;const int n=side>0?6:7;
+    for(int i=0;i+1<n;i++){const q32 z0=P[i][0],z1=P[i+1][0],x0=P[i][1],x1=P[i+1][1],L=hyp2(x1-x0,z1-z0);const int np=QT(qceil(QD(L,QI(8))));
+      for(int j=0;j<np;j++){const q32 u0=QD(QI(j),QI(np)),u1=QD(QI(j+1),QI(np)),ax=lerp(x0,x1,u0),az=lerp(z0,z1,u0),bx=lerp(x0,x1,u1),bz=lerp(z0,z1,u1),zm=(az+bz)/2;
+        if(zm>QI(162)||zm<QI(-164))continue;if(cvElAt(side,zm)>=0||cvElAt(side,az)>=0||cvElAt(side,bz)>=0)continue;
+        if(side>0&&zm>CVIZ0-QI(4)&&zm<CVIZ1+QI(2))continue;
+        if(side<0&&zm>QI(-139)&&zm<QI(-123))continue;   /* the LSO platform is here */
+        const q32 l=hyp2(bx-ax,bz-az),ox=QM(QD(bz-az,l),QI(side)),oz=QM(QD(-(bx-ax),l),QI(side)),w=QL(16,10);
+        V3 A=V(ax,CVCW,az),B=V(bx,CVCW,bz),C=V(bx+QM(ox,w),CVCW,bz+QM(oz,w)),D=V(ax+QM(ox,w),CVCW,az+QM(oz,w));
+        mbQuadN(&mb,A,B,C,D,TX_FLAT,CV_GRATE,V(0,QI(1),0),0);mbQuadN(&mb,V(ax,CVCW-QL(15,100),az),V(bx,CVCW-QL(15,100),bz),V(C.v[0],CVCW-QL(15,100),C.v[2]),V(D.v[0],CVCW-QL(15,100),D.v[2]),TX_FLAT,CV_HAZD,V(0,QI(-1),0),0);
+        /* the net, sloping up and out */
+        mbQuadN(&mb,D,C,V(C.v[0]+QM(ox,QL(6,10)),CVFD-QL(3,10),C.v[2]+QM(oz,QL(6,10))),V(D.v[0]+QM(ox,QL(6,10)),CVFD-QL(3,10),D.v[2]+QM(oz,QL(6,10))),TX_FLAT,CV_DARK,V(ox,QI(1),oz),1);
+        kAddCol((KCol){.k=1,.x=(A.v[0]+C.v[0])/2,.z=(A.v[2]+C.v[2])/2,.hx=l/2,.hz=w/2,.c=QD(bx-ax,l),.s=QD(-(bz-az),l),.y0=CVCW-QL(2,10),.y1=CVCW});
+        kAddCol((KCol){.k=1,.x=(C.v[0]+D.v[0])/2+QM(ox,QL(3,10)),.z=(C.v[2]+D.v[2])/2+QM(oz,QL(3,10)),.hx=l/2,.hz=QL(15,100),.c=QD(bx-ax,l),.s=QD(-(bz-az),l),.y0=CVCW,.y1=CVFD+QL(2,10)});}}}
+  /* the LSO platform on the port quarter, with its wind screen */
+  {const q32 z0=QI(-139),z1=QI(-123),xe=cvXL(QI(-131));cvBoxT(&mb,xe-QL(45,10),CVCW-QL(3,10),z0,xe,CVCW,z1,TX_FLAT,CV_GRATE,0,1);
+    cvBox(&mb,xe-QL(45,10),CVCW,z0,xe-QL(43,10),CVFD+QL(5,10),z1,CV_HAZE,0,1);cvBox(&mb,xe-QL(45,10),CVCW,z0-QL(2,10),xe,CVFD+QL(5,10),z0,CV_HAZE,0,1);
+    cvBox(&mb,xe-QL(45,10),CVCW,z1,xe,CVFD+QL(5,10),z1+QL(2,10),CV_HAZE,0,1);
+    /* a short step up onto the deck */
+    cvBoxT(&mb,xe-QL(8,10),CVCW,QI(-128),xe,CVCW+QL(5,10),QI(-126),TX_FLAT,CV_GRATE,0,1);cvBoxT(&mb,xe-QL(8,10),CVCW,QI(-126),xe,CVCW+QL(95,100),QI(-124),TX_FLAT,CV_GRATE,0,1);}
+  /* the Fresnel lens: a tall box on the port edge with its datum arms */
+  {const q32 x=cvXL(QI(-92))+QL(5,10),z=QI(-92);cvBox(&mb,x-QL(8,10),CVFD,z-QL(6,10),x+QL(8,10),CVFD+QL(42,10),z+QL(6,10),CV_HAZD,0,1);
+    cvBox(&mb,x-QL(42,10),CVFD+QL(21,10),z-QL(2,10),x+QL(42,10),CVFD+QL(27,10),z+QL(2,10),CV_HAZD,0,0);}
+  kAdd(&mb);
+}
+/* the hangar: two bays, the fire doors between them, beams, lights, the openings to the elevators */
+static void cvHangar(void){
+  MB mb;mbInit(&mb,QI(8));const q32 Z0=CVHZ0,Z1=CVHZ1,X=CVHX;
+  cvQ(&mb,V(-X,CVHD,Z0),V(X,CVHD,Z0),V(X,CVHD,Z1),V(-X,CVHD,Z1),CV_HANG,V(0,QI(1),0),TX_CONC,KM_HANGAR);
+  cvColBox(-CVHW,Z0,CVHW,Z1,QI(-12),CVHD);
+  cvQ(&mb,V(-X,CVHC,Z0),V(X,CVHC,Z0),V(X,CVHC,Z1),V(-X,CVHC,Z1),CV_HAZD,V(0,QI(-1),0),TX_CONC,0);
+  for(q32 z=Z0+QI(4);z<Z1;z+=QI(6))cvBox(&mb,-X,CVHC-QL(7,10),z-QL(2,10),X,CVHC,z+QL(2,10),CV_HAZD,0,0);
+  for(q32 z=Z0+QI(7);z<Z1;z+=QI(12))for(int i=-1;i<=1;i++)cvBox(&mb,QI(i*9)-QL(6,10),CVHC-QL(9,10),z-QL(15,10),QI(i*9)+QL(6,10),CVHC-QL(7,10),z+QL(15,10),kc(TX_FLAT,QI(255),QI(250),QI(232)),0,0);
+  /* end walls */
+  cvQ(&mb,V(-X,CVHD,Z1),V(X,CVHD,Z1),V(X,CVHC,Z1),V(-X,CVHC,Z1),CV_HANG,V(0,0,QI(-1)),TX_CONC,KM_HULL);cvColBox(-CVHW,Z1,CVHW,Z1+QI(2),CVHD,CVFD);
+  cvQ(&mb,V(-X,CVHD,Z0),V(X,CVHD,Z0),V(X,CVHC,Z0),V(-X,CVHC,Z0),CV_HANG,V(0,0,QI(1)),TX_CONC,KM_HULL);cvColBox(-CVHW,Z0-QI(2),CVHW,Z0,CVHD,CVFD);
+  /* side walls with the openings */
+  for(int s=-1;s<=1;s+=2){const q32 S=QI(s),xi=QM(S,X);q32 z=Z0;
+    for(;;){int ne=-1;q32 bz=Z1;for(int k=0;k<CVNE;k++)if(cvel[k].side==s&&cvel[k].z0>=z&&cvel[k].z0<bz){bz=cvel[k].z0;ne=k;}
+      cvQ(&mb,V(xi,CVHD,z),V(xi,CVHD,bz),V(xi,CVHC,bz),V(xi,CVHC,z),CV_HANG,V(-S,0,0),TX_CONC,KM_HULL);
+      kAddCol((KCol){.k=1,.x=QM(S,(X+CVHW)/2),.z=(z+bz)/2,.hx=(CVHW-X)/2,.hz=(bz-z)/2,.c=QI(1),.s=0,.y0=CVHD,.y1=CVFD});
+      /* a stripe of yellow at the foot, the conflag station windows high up */
+      mbQuadN(&mb,V(xi-QM(S,QL(2,100)),CVHD,z),V(xi-QM(S,QL(2,100)),CVHD,bz),V(xi-QM(S,QL(2,100)),CVHD+QL(4,10),bz),V(xi-QM(S,QL(2,100)),CVHD+QL(4,10),z),TX_FLAT,CV_YEL,V(-S,0,0),0);
+      if(ne<0)break;
+      const q32 a=cvel[ne].z0,b=cvel[ne].z1;
+      cvQ(&mb,V(xi,CVHD,a),V(QM(S,CVHW),CVHD,a),V(QM(S,CVHW),CVHC,a),V(xi,CVHC,a),CV_HAZD,V(0,0,QI(1)),TX_CONC,0);
+      cvQ(&mb,V(xi,CVHD,b),V(QM(S,CVHW),CVHD,b),V(QM(S,CVHW),CVHC,b),V(xi,CVHC,b),CV_HAZD,V(0,0,QI(-1)),TX_CONC,0);
+      cvQ(&mb,V(xi,CVHD,a),V(QM(S,CVHW),CVHD,a),V(QM(S,CVHW),CVHD,b),V(xi,CVHD,b),CV_HANG,V(0,QI(1),0),TX_CONC,KM_HANGAR);
+      cvQ(&mb,V(xi,CVHC,a),V(QM(S,CVHW),CVHC,a),V(QM(S,CVHW),CVHC,b),V(xi,CVHC,b),CV_HAZD,V(0,QI(-1),0),TX_CONC,0);
+      /* the big door, rolled up into the head of the opening */
+      cvBox(&mb,QM(S,X+QL(5,10)),CVHC-QL(9,10),a,QM(S,X+QI(2)),CVHC,b,CV_HAZD,0,0);
+      z=b;}
+    for(q32 z2=Z0+QI(9);z2<Z1;z2+=QI(30))if(cvElAt(s,z2)<0&&cvElAt(s,z2+QI(4))<0)cvBox(&mb,xi-QM(S,QL(1,10)),CVHC-QL(26,10),z2,xi,CVHC-QL(12,10),z2+QI(4),CV_GLASS,0,0);}
+  /* the fire doors, open, between bay 1 and bay 2 */
+  {const q32 z=QI(-20);for(int s=-1;s<=1;s+=2){const q32 S=QI(s);cvBox(&mb,QM(S,QI(13)),CVHD,z-QL(9,10),QM(S,X),CVHC,z+QL(9,10),CV_HAZE,KM_HULL,1);
+      for(int k=0;k<4;k++)mbQuadN(&mb,V(QM(S,QL(129,10)),CVHD+QI(k*2),z-QL(9,10)),V(QM(S,QL(129,10)),CVHD+QI(k*2),z+QL(9,10)),V(QM(S,QL(129,10)),CVHD+QI(k*2+1),z+QL(9,10)),V(QM(S,QL(129,10)),CVHD+QI(k*2+1),z-QL(9,10)),TX_FLAT,CV_YEL,V(-S,0,0),0);}
+    cvBox(&mb,-X,CVHC-QL(15,10),z-QL(9,10),X,CVHC,z+QL(9,10),CV_HAZE,KM_HULL,0);}
+  /* deck markings: bay lines and the tie-down rows */
+  {const q32 py=CVHD+QL(2,100);for(int s=-1;s<=1;s+=2)cvStripe(&mb,QM(QI(s),X-QI(2)),Z0+QI(2),QM(QI(s),X-QI(2)),Z1-QI(2),QL(2,10),py,CV_YEL);
+    cvStripe(&mb,0,Z0+QI(3),0,Z1-QI(3),QL(15,100),py,CV_WHITE);cvStripe(&mb,-X,QL(-185,10),X,QL(-185,10),QL(2,10),py,CV_RED);cvStripe(&mb,-X,QL(-215,10),X,QL(-215,10),QL(2,10),py,CV_RED);
+    cvNum(&mb,"1",V(QL(-15,10),py,QI(84)),V(QI(1),0,0),V(0,0,QI(1)),QI(4),CV_WHITE,V(0,QI(1),0));cvNum(&mb,"2",V(QL(-15,10),py,QI(-100)),V(QI(1),0,0),V(0,0,QI(1)),QI(4),CV_WHITE,V(0,QI(1),0));}
+  kAdd(&mb);mbInit(&mb,QI(8));
+  /* the ladder well up to the island door, in bay 2 against the starboard wall */
+  {const q32 x0=QL(135,10),x1=X,z0=QI(-44),z1=QI(-36);
+    cvBox(&mb,x0,CVHD,z0,x1,CVHD+QL(2,10),z0+QL(2,10),CV_YEL,0,0);
+    for(int i=0;i<14;i++){const q32 y=CVHD+QL(55,100)*i,z=z1-QL(55,100)*i;cvBox(&mb,x0+QL(2,10),y,z-QL(55,100),x1-QL(2,10),y+QL(1,10),z,CV_GRATE,0,0);}
+    cvRod(&mb,V(x0+QL(15,100),CVHD+QI(1),z1),V(x0+QL(15,100),CVHD+QL(87,10),z1-QL(77,10)),QL(6,100),CV_YEL);
+    cvBox(&mb,x0,CVHC-QL(2,10),z0,x1,CVHC+QL(1,10),z0+QL(25,10),CV_BLACK,0,0);
+    cvColBox(x0,z0,x1,z1,CVHD,CVHD+QL(22,10));}
+  /* tractors and the Tilly crash crane */
+  {cvBox(&mb,QI(-2),CVHD,QI(-42),QI(1),CVHD+QL(12,10),QI(-38),CV_YEL,0,1);cvBox(&mb,QL(-15,10),CVHD+QL(12,10),QI(-41),QL(5,10),CVHD+QL(18,10),QL(-395,10),CV_BLACK,0,0);
+    cvBox(&mb,QI(7),CVHD,QI(-36),QI(11),CVHD+QL(28,10),QI(-28),CV_YEL,0,1);cvRod(&mb,V(QI(9),CVHD+QL(28,10),QI(-30)),V(QI(9),CVHD+QL(65,10),QI(-20)),QL(5,10),CV_YEL);}
+  kAdd(&mb);
+}
+/* the island: deckhouse, navigation bridge, Pri-Fly, the radar house with the Dual Band Radar, the mast */
+static void cvIsland(void){
+  MB mb;mbInit(&mb,QI(8));const q32 X0=CVIX0,X1=CVIX1,Z0=CVIZ0,Z1=CVIZ1;
+  cvBoxT(&mb,X0,CVFD,Z0,X1,CVBY,Z1,TX_CONC,CV_HAZE,KM_HULL,1);
+  /* level by level: a window band and a dark line where the decks are */
+  for(int l=0;l<3;l++){const q32 y=CVFD+QL(34,10)*l+QL(22,10);
+    for(int s=0;s<2;s++){const q32 x=s?X1+QL(2,100):X0-QL(2,100);for(q32 z=Z0+QI(3);z<Z1-QI(2);z+=QL(35,10))mbQuadN(&mb,V(x,y,z),V(x,y,z+QL(9,10)),V(x,y+QL(6,10),z+QL(9,10)),V(x,y+QL(6,10),z),TX_FLAT,CV_GLASS,V(s?QI(1):QI(-1),0,0),0);}}
+  /* the watertight door at the foot of the island, port side */
+  mbQuadN(&mb,V(X0-QL(2,100),CVFD,QL(-366,10)),V(X0-QL(2,100),CVFD,QL(-354,10)),V(X0-QL(2,100),CVFD+QL(19,10),QL(-354,10)),V(X0-QL(2,100),CVFD+QL(19,10),QL(-366,10)),TX_FLAT,CV_DARK,V(QI(-1),0,0),0);
+  /* the 78 on both sides */
+  cvNum(&mb,"78",V(X0-QL(4,100),CVFD+QL(29,10),QI(-38)),V(0,0,QI(-1)),V(0,QI(1),0),QI(5),CV_WHITE,V(QI(-1),0,0));
+  cvNum(&mb,"78",V(X1+QL(4,100),CVFD+QL(29,10),QI(-47)),V(0,0,QI(1)),V(0,QI(1),0),QI(5),CV_WHITE,V(QI(1),0,0));
+  /* the bridge: sills, corner posts and mullions, the aft wall and the chart room behind it */
+  {const q32 y0=CVBY,ys=CVBY+QL(11,10),yt=CVBY+QL(32,10),zb=QI(-46);
+    cvBoxT(&mb,X0,y0,zb-QL(3,10),X1,yt,zb,TX_CONC,CV_HAZE,KM_HULL,1);cvBoxT(&mb,X0,y0,Z0,X1,yt,zb-QL(3,10),TX_CONC,CV_HAZE,KM_HULL,1);
+    cvBoxT(&mb,X0,y0,QL(-458,10),X0+QL(25,100),ys,QL(-446,10)-QL(12,10),TX_CONC,CV_HAZE,0,1);   /* port sill, aft of the door */
+    cvBoxT(&mb,X0,y0,QL(-446,10),X0+QL(25,100),ys,Z1,TX_CONC,CV_HAZE,0,1);
+    cvBoxT(&mb,X0,y0,Z1-QL(25,100),X1,ys,Z1,TX_CONC,CV_HAZE,0,1);cvBoxT(&mb,X1-QL(25,100),y0,zb,X1,ys,Z1,TX_CONC,CV_HAZE,0,1);
+    for(q32 z=zb;z<=Z1;z+=QL(18,10))for(int s=0;s<2;s++){const q32 x=s?X1-QL(12,100):X0+QL(12,100);cvBox(&mb,x-QL(6,100),ys,z-QL(6,100),x+QL(6,100),yt,z+QL(6,100),CV_HAZD,0,0);}
+    for(q32 x=X0;x<=X1;x+=QL(16,10))cvBox(&mb,x-QL(6,100),ys,Z1-QL(18,100),x+QL(6,100),yt,Z1-QL(6,100),CV_HAZD,0,0);
+    cvBoxT(&mb,X0,yt,Z0,X1,CVPY,Z1,TX_CONC,CV_HAZE,KM_HULL,1);
+    /* inside: deck, consoles, the helm, the captain's chair to port, the chart table */
+    cvBox(&mb,X0+QL(25,100),y0,zb,X1-QL(25,100),y0+QL(2,100),Z1-QL(25,100),kc(TX_FLAT,QI(64),QI(72),QI(86)),0,0);
+    cvBox(&mb,X0+QI(1),y0,Z1-QL(16,10),X1-QI(1),y0+QL(11,10),Z1-QL(9,10),CV_DARK,0,1);
+    for(q32 x=X0+QL(15,10);x<X1-QI(1);x+=QL(13,10))cvBox(&mb,x,y0+QL(11,10),Z1-QL(15,10),x+QI(1),y0+QL(14,10),Z1-QL(14,10),kc(TX_FLAT,QI(80),QI(220),QI(140)),0,0);
+    cvBox(&mb,X0+QL(42,10),y0,QI(-35),X0+QL(52,10),y0+QL(12,10),QI(-34),CV_DARK,0,1);
+    cvBox(&mb,X0+QL(8,10),y0,QI(-33),X0+QL(16,10),y0+QL(6,10),QL(-322,10),CV_DARK,0,1);cvBox(&mb,X0+QL(7,10),y0+QL(6,10),QI(-33),X0+QL(17,10),y0+QL(9,10),QL(-322,10),kc(TX_FLAT,QI(160),QI(130),QI(70)),0,0);
+    cvBox(&mb,X0+QL(7,10),y0+QL(9,10),QL(-334,10),X0+QL(17,10),y0+QL(19,10),QI(-33),kc(TX_FLAT,QI(160),QI(130),QI(70)),0,0);
+    cvBox(&mb,X1-QL(45,10),y0,QI(-43),X1-QL(15,10),y0+QL(95,100),QI(-41),kc(TX_FLAT,QI(120),QI(96),QI(66)),0,1);}
+  /* Pri-Fly: windows aft and to port over the landing area; the boss and mini boss in their chairs */
+  {const q32 y0=CVPY,ys=CVPY+QL(11,10),yt=CVPY+QL(3,1),zf=QI(-44);
+    cvBoxT(&mb,X0,y0,zf,X1,yt+QL(2,10),Z1,TX_CONC,CV_HAZE,KM_HULL,1);
+    cvBoxT(&mb,X1-QL(25,100),y0,Z0,X1,yt,zf,TX_CONC,CV_HAZE,0,1);
+    cvBoxT(&mb,X0,y0,Z0,X1-QL(25,100),ys,Z0+QL(25,100),TX_CONC,CV_HAZE,0,1);
+    cvBoxT(&mb,X0,y0,Z0+QL(25,100),X0+QL(25,100),ys,QL(-474,10),TX_CONC,CV_HAZE,0,1);cvBoxT(&mb,X0,y0,QL(-462,10),X0+QL(25,100),ys,zf,TX_CONC,CV_HAZE,0,1);
+    for(q32 z=Z0;z<=zf;z+=QL(16,10))cvBox(&mb,X0+QL(6,100),ys,z-QL(6,100),X0+QL(18,100),yt,z+QL(6,100),CV_HAZD,0,0);
+    for(q32 x=X0;x<=X1;x+=QL(16,10))cvBox(&mb,x-QL(6,100),ys,Z0+QL(6,100),x+QL(6,100),yt,Z0+QL(18,100),CV_HAZD,0,0);
+    cvBoxT(&mb,X0,yt,Z0,X1,yt+QL(2,10),zf,TX_CONC,CV_HAZE,KM_HULL,0);
+    cvBox(&mb,X0+QL(25,100),y0,Z0+QL(25,100),X1-QL(25,100),y0+QL(2,100),zf,kc(TX_FLAT,QI(64),QI(72),QI(86)),0,0);
+    cvBox(&mb,X0+QL(6,10),y0,Z0+QL(5,10),X1-QI(1),y0+QL(1,1),Z0+QL(13,10),CV_DARK,0,1);cvBox(&mb,X0+QL(5,10),y0,Z0+QL(13,10),X0+QL(13,10),y0+QI(1),zf-QI(1),CV_DARK,0,1);
+    for(int k=0;k<2;k++){const q32 x=X0+QL(28,10)+QI(k*3),z=Z0+QL(32,10);cvBox(&mb,x-QL(4,10),y0,z-QL(4,10),x+QL(4,10),y0+QL(6,10),z+QL(4,10),CV_DARK,0,1);
+      cvBox(&mb,x-QL(45,100),y0+QL(6,10),z-QL(3,10),x+QL(45,100),y0+QL(1,1),z+QL(45,100),kc(TX_FLAT,QI(120),QI(90),QI(52)),0,0);
+      static const q32 KH[3]={QL(55,100),QL(5,10),QL(3,10)};cvPerson(&mb,x,y0+QL(4,10),z+QL(1,10),M_PI,KH);}}
+  /* the radar house: tapered, with the S-band and X-band faces of the Dual Band Radar, and the mast */
+  {const q32 y0=CVPY+QL(32,10),y1=y0+QI(8),i=QL(12,10);
+    V3 B[4]={V(X0+QL(5,10),y0,Z0+QI(4)),V(X1-QL(5,10),y0,Z0+QI(4)),V(X1-QL(5,10),y0,Z1-QI(1)),V(X0+QL(5,10),y0,Z1-QI(1))},Tp[4]={V(X0+QL(5,10)+i,y1,Z0+QI(4)+i),V(X1-QL(5,10)-i,y1,Z0+QI(4)+i),V(X1-QL(5,10)-i,y1,Z1-QI(1)-i),V(X0+QL(5,10)+i,y1,Z1-QI(1)-i)};
+    for(int k=0;k<4;k++){const int j=(k+1)&3;const V3 m=V((B[k].v[0]+B[j].v[0])/2-QI(26),0,(B[k].v[2]+B[j].v[2])/2+QI(44));cvQ(&mb,B[k],B[j],Tp[j],Tp[k],CV_HAZE,m,TX_CONC,KM_HULL);}
+    cvQ(&mb,Tp[0],Tp[1],Tp[2],Tp[3],CV_HAZE,V(0,QI(1),0),TX_CONC,0);
+    kAddCol((KCol){.k=1,.x=(X0+X1)/2,.z=(Z0+Z1)/2,.hx=(X1-X0)/2,.hz=(Z1-Z0)/2,.c=QI(1),.s=0,.y0=CVPY+QL(32,10),.y1=y1});
+    /* three array faces: forward, to port and aft; each a big S-band octagon with the X-band one above */
+    for(int f=0;f<3;f++){const int k=f==0?2:f==1?3:0,j=(k+1)&3;
+      const V3 a=B[k],bq=B[j],ta=Tp[k],tb=Tp[j];V3 n=v3cross(v3sub(bq,a),v3sub(ta,a));const q32 nl=hyp3(n.v[0],n.v[1],n.v[2]);for(int q=0;q<3;q++)n.v[q]=QD(n.v[q],nl);
+      const V3 mc=V((a.v[0]+bq.v[0]+ta.v[0]+tb.v[0])/4,(a.v[1]+bq.v[1]+ta.v[1]+tb.v[1])/4,(a.v[2]+bq.v[2]+ta.v[2]+tb.v[2])/4);
+      if(v3dot(n,v3sub(mc,V((X0+X1)/2,y0,(Z0+Z1)/2)))<0)for(int q=0;q<3;q++)n.v[q]=-n.v[q];
+      const V3 r=V(QD(bq.v[0]-a.v[0],hyp2(bq.v[0]-a.v[0],bq.v[2]-a.v[2])),0,QD(bq.v[2]-a.v[2],hyp2(bq.v[0]-a.v[0],bq.v[2]-a.v[2]))),u=v3cross(n,r);
+      const V3 uu=u.v[1]<0?V(-u.v[0],-u.v[1],-u.v[2]):u;
+      for(int ar=0;ar<2;ar++){const q32 R=ar?QL(13,10):QL(22,10),cu=ar?QL(28,10):-QL(12,10);const Col3 col=ar?kc(TX_FLAT,QI(70),QI(76),QI(80)):kc(TX_FLAT,QI(84),QI(92),QI(94));
+        const V3 cc=V(mc.v[0]+QM(uu.v[0],cu)+QM(n.v[0],QL(12,100)),mc.v[1]+QM(uu.v[1],cu)+QM(n.v[1],QL(12,100)),mc.v[2]+QM(uu.v[2],cu)+QM(n.v[2],QL(12,100)));
+        for(int q=0;q<8;q++){const q32 a0=QM(QI(q),M_PI/4)+M_PI/8,a1=a0+M_PI/4;
+          mbTri(&mb,cc,V(cc.v[0]+QM(r.v[0],QM(qcos(a0),R))+QM(uu.v[0],QM(qsin(a0),R)),cc.v[1]+QM(uu.v[1],QM(qsin(a0),R)),cc.v[2]+QM(r.v[2],QM(qcos(a0),R))+QM(uu.v[2],QM(qsin(a0),R))),
+            V(cc.v[0]+QM(r.v[0],QM(qcos(a1),R))+QM(uu.v[0],QM(qsin(a1),R)),cc.v[1]+QM(uu.v[1],QM(qsin(a1),R)),cc.v[2]+QM(r.v[2],QM(qcos(a1),R))+QM(uu.v[2],QM(qsin(a1),R))),TX_FLAT,col,7,0,&n,NULL);}}}
+    /* the mast: a pole with yards, the radome and the whips; the halyards fly the signal flags */
+    const q32 mx=(X0+X1)/2,mz=QI(-46),mt=y1+QI(15);
+    cvRod(&mb,V(mx,y1,mz),V(mx,mt,mz),QL(6,10),CV_HAZE);
+    cvRod(&mb,V(mx-QI(4),y1+QI(6),mz),V(mx+QI(4),y1+QI(6),mz),QL(25,100),CV_HAZE);cvRod(&mb,V(mx-QL(28,10),y1+QI(10),mz),V(mx+QL(28,10),y1+QI(10),mz),QL(2,10),CV_HAZE);
+    {const int st=mb.n;mbIco(&mb,QL(12,10),TX_FLAT,CV_WHITE);mbXf(&mb,st,mT(mx,mt+QL(9,10),mz));}
+    cvRod(&mb,V(mx,mt+QL(18,10),mz),V(mx,mt+QI(5),mz),QL(8,100),CV_DARK);
+    for(int s=-1;s<=1;s+=2)for(int k=0;k<3;k++){const q32 x=mx+QM(QI(s),QI(2)+QI(k)),y=y1+QI(6);cvRod(&mb,V(x,y,mz),V(x,y+QL(25,10),mz),QL(5,100),CV_DARK);}
+    static const uint8_t FC[6][3]={{220,40,40},{240,220,40},{40,70,170},{240,240,240},{40,140,60},{220,120,30}};
+    for(int k=0;k<6;k++){const q32 y=y1+QI(6)-QL(13,10)*(k+1),zz=mz-QM(QI(k+1),QL(17,10));
+      cvPlate(&mb,V(mx-QI(4)+QI(k)/4,y,zz),V(mx-QI(4)+QI(k)/4,y-QL(9,10),zz),V(mx-QI(4)+QI(k)/4,y-QL(9,10),zz-QL(13,10)),V(mx-QI(4)+QI(k)/4,y,zz-QL(13,10)),QL(3,100),kc(TX_FLAT,QI(FC[k][0]),QI(FC[k][1]),QI(FC[k][2])),kc(TX_FLAT,QI(FC[k][0]),QI(FC[k][1]),QI(FC[k][2])),V(QI(1),0,0));}}
+  kAdd(&mb);mbInit(&mb,QI(8));
+  /* balconies: the bridge wings round the port side and aft, Vulture's Row above, with their rails */
+  for(int lv=0;lv<2;lv++){const q32 y=lv?CVPY:CVBY,zf=lv?QI(-44):Z1,xo=X0-QL(17,10),rz=Z0-QL(15,10);
+    cvBoxT(&mb,xo,y-QL(3,10),rz,X0,y,zf,TX_FLAT,CV_GRATE,0,1);cvBoxT(&mb,X0,y-QL(3,10),rz,X1,y,Z0,TX_FLAT,CV_GRATE,0,1);
+    cvBox(&mb,xo,y,rz,xo+QL(8,100),y+QL(11,10),zf,CV_HAZE,0,1);
+    if(lv){cvBox(&mb,xo,y,rz,X1,y+QL(11,10),rz+QL(8,100),CV_HAZE,0,1);}
+    else{cvBox(&mb,xo,y,rz,QL(258,10),y+QL(11,10),rz+QL(8,100),CV_HAZE,0,1);cvBox(&mb,QL(272,10),y,rz,X1,y+QL(11,10),rz+QL(8,100),CV_HAZE,0,1);}
+    cvBox(&mb,X1-QL(8,100),y,rz,X1,y+QL(11,10),Z0,CV_HAZE,0,1);cvBox(&mb,xo,y,zf-QL(8,100),X0,y+QL(11,10),zf,CV_HAZE,0,1);
+    for(q32 z=rz;z<zf;z+=QI(2))cvBox(&mb,xo,y-QL(9,10),z,xo+QL(1,10),y-QL(3,10),z+QL(8,100),CV_HAZD,0,0);}
+  /* the inclined ladders: deck to the bridge wing aft, bridge wing to Vulture's Row */
+  {const q32 x=QL(265,10);for(int sd=-1;sd<=1;sd+=2)cvRod(&mb,V(x+QM(QI(sd),QL(45,100)),CVFD,QL(-665,10)),V(x+QM(QI(sd),QL(45,100)),CVBY+QI(1),QL(-609,10)),QL(7,100),CV_YEL);
+    for(int i=1;i<20;i++){const q32 u=QD(QI(i),QI(20)),y=lerp(CVFD,CVBY,u),z=lerp(QL(-665,10),QL(-614,10),u);cvBox(&mb,x-QL(45,100),y-QL(3,100),z-QL(12,100),x+QL(45,100),y,z+QL(12,100),CV_GRATE,0,0);}
+    const q32 x2=X0-QL(85,100);for(int sd=-1;sd<=1;sd+=2)cvRod(&mb,V(x2+QM(QI(sd),QL(4,10)),CVBY,QL(-405,10)),V(x2+QM(QI(sd),QL(4,10)),CVPY+QI(1),QL(-432,10)),QL(6,100),CV_YEL);
+    for(int i=1;i<8;i++){const q32 u=QD(QI(i),QI(8)),y=lerp(CVBY,CVPY,u),z=lerp(QL(-405,10),QL(-442,10),u);cvBox(&mb,x2-QL(4,10),y-QL(3,100),z-QL(1,10),x2+QL(4,10),y,z+QL(1,10),CV_GRATE,0,0);}}
+  kAdd(&mb);
+}
+
+/* ---- the air wing parked, the deck crew, the escorts ---- */
+typedef struct{q32 x,y,z,r;int kind;const char*n;}CvThing;   /* something F tells you about */
+#define CVMT 64
+static CvThing cvth[CVMT];static int nCvth=0;
+static void cvThing(q32 x,q32 y,q32 z,q32 r,int kind,const char*n){if(nCvth<CVMT)cvth[nCvth++]=(CvThing){x,y,z,r,kind,n};}
+enum{CT_HORNET,CT_GROWLER,CT_F35,CT_E2,CT_HELO,CT_CREW,CT_TILLY,CT_LENS,CT_WIRES,CT_CAT,CT_JBD,CT_CAPT,CT_BOSS,CT_HELM,CT_TOW};
+static void cvPark(int kind,q32 x,q32 y,q32 z,q32 yaw,const char*n){
+  MB mb;mbInit(&mb,QI(8));q32 hx=QI(5),hz=QI(9);
+  switch(kind){case CT_HORNET:cvHornet(&mb,0,QI(1),1,0);break;case CT_GROWLER:cvHornet(&mb,2,QI(1),1,0);break;case CT_F35:cvF35(&mb,QI(1),1);hx=QL(48,10);hz=QL(78,10);break;
+    case CT_E2:cvHawkeye(&mb,1);hx=QL(45,10);hz=QI(9);break;default:cvSeahawk(&mb,1);hx=QL(18,10);hz=QI(10);break;}
+  mbXf(&mb,0,mC(2,mT(x,y,z),mRY(yaw)));kAdd(&mb);
+  kAddCol((KCol){.k=1,.x=x,.z=z,.hx=hx,.hz=hz,.c=qcos(yaw),.s=qsin(yaw),.y0=y,.y1=y+QL(26,10)});
+  cvThing(x,y,z,maxd(hx,hz)+QI(2),kind,n);
+}
+typedef struct{q32 x,z,yaw;int jc;}CvCrewS;
+static const CvCrewS CVCREW[]={
+  {QI(15),QI(66),-M_PI/2,JC_GRN},{QI(-15),QI(66),M_PI/2,JC_GRN},{QI(14),QI(58),-M_PI/2,JC_GRN},{QI(-14),QI(58),M_PI/2,JC_GRN},
+  {QI(13),QI(-84),M_PI/2,JC_BLU},{QI(13),QI(-100),M_PI/2,JC_BRN},{QI(14),QI(-116),M_PI/2,JC_BLU},{QI(18),QI(-68),M_PI,JC_PUR},{QI(20),QI(-66),M_PI,JC_PUR},
+  {QI(16),QI(84),-M_PI/2,JC_RED},{QI(16),QI(98),-M_PI/2,JC_RED},{QI(17),QI(112),-M_PI/2,JC_BRN},{QI(17),QI(-30),-M_PI/2,JC_YEL},{QI(-26),QI(-64),M_PI/2,JC_WHT},{QI(-12),QI(112),M_PI/2,JC_BRN}};
+#define CVNCREW ((int)(sizeof CVCREW/sizeof CVCREW[0]))
+static void cvAirWing(void){
+  /* flight deck: Super Hornets and a Hawkeye aft of the island, F-35Cs on the starboard bow, two Knighthawks to port of the bow cats */
+  cvPark(CT_HORNET,QI(22),CVFD,QI(-78),-M_PI/2+QL(6,10),"F/A-18E SUPER HORNET");cvPark(CT_HORNET,QI(22),CVFD,QI(-94),-M_PI/2+QL(6,10),"F/A-18F SUPER HORNET");
+  cvPark(CT_GROWLER,QI(22),CVFD,QI(-110),-M_PI/2+QL(6,10),"EA-18G GROWLER");cvPark(CT_E2,QI(20),CVFD,QI(-129),-M_PI/2,"E-2D ADVANCED HAWKEYE");
+  cvPark(CT_F35,QI(23),CVFD,QI(88),-M_PI/2+QL(6,10),"F-35C LIGHTNING II");cvPark(CT_F35,QI(23),CVFD,QI(103),-M_PI/2+QL(6,10),"F-35C LIGHTNING II");cvPark(CT_F35,QI(22),CVFD,QI(118),-M_PI/2+QL(6,10),"F-35C LIGHTNING II");
+  cvPark(CT_HELO,QI(-17),CVFD,QI(96),M_PI/4,"MH-60S KNIGHTHAWK");cvPark(CT_HELO,QI(-17),CVFD,QI(115),M_PI/4,"MH-60S KNIGHTHAWK");
+  /* hangar bay 1 and bay 2 */
+  cvPark(CT_HORNET,QI(-9),CVHD,QI(84),-M_PI/2-QL(6,10),"F/A-18E SUPER HORNET");cvPark(CT_HORNET,QI(-9),CVHD,QI(66),-M_PI/2-QL(6,10),"F/A-18F SUPER HORNET");
+  cvPark(CT_F35,QI(-9),CVHD,QI(42),-M_PI/2-QL(6,10),"F-35C LIGHTNING II");cvPark(CT_F35,QI(-9),CVHD,QI(22),-M_PI/2-QL(6,10),"F-35C LIGHTNING II");
+  cvPark(CT_GROWLER,QI(9),CVHD,QI(84),M_PI/2+QL(6,10),"EA-18G GROWLER");cvPark(CT_F35,QI(9),CVHD,QI(64),M_PI/2+QL(6,10),"F-35C LIGHTNING II");
+  cvPark(CT_HORNET,QI(-9),CVHD,QI(-34),-M_PI/2-QL(6,10),"F/A-18E SUPER HORNET");cvPark(CT_E2,QI(7),CVHD,QI(-64),M_PI,"E-2D ADVANCED HAWKEYE");
+  cvPark(CT_HELO,QI(-8),CVHD,QI(-94),0,"MH-60S KNIGHTHAWK");cvPark(CT_HELO,QI(8),CVHD,QI(-94),0,"MH-60R SEAHAWK");
+  cvThing(QI(9),CVHD,QI(-32),QI(5),CT_TILLY,"TILLY");cvThing(QL(-5,10),CVHD,QI(-40),QI(3),CT_TOW,"TOW TRACTOR");
+  /* the crew at their stations */
+  {MB mb;mbInit(&mb,QI(8));for(int i=0;i<CVNCREW;i++){const CvCrewS*c=&CVCREW[i];cvPerson(&mb,c->x,CVFD,c->z,c->yaw,CVJC[c->jc]);cvThing(c->x,CVFD,c->z,QL(25,10),CT_CREW,CVJN[c->jc]);}
+    static const q32 OFF[3]={QL(78,100),QL(62,100),QL(4,10)};cvPerson(&mb,QL(285,10),CVBY,QI(-38),M_PI,OFF);cvThing(QL(285,10),CVBY,QI(-38),QI(2),CT_CAPT,"OFFICER OF THE DECK");
+    cvPerson(&mb,QL(245,10),CVBY,QI(-31),0,CVJC[JC_WHT]);cvThing(QL(245,10),CVBY,QI(-31),QI(2),CT_HELM,"HELMSMAN");kAdd(&mb);}
+  cvThing(QL(285,10),CVPY,QL(-568,10),QI(3),CT_BOSS,"THE AIR BOSS");
+  cvThing(cvXL(QI(-92))+QI(1),CVFD,QI(-92),QI(4),CT_LENS,"IFLOLS");
+  {q32 x,z;cvAxis(CVWS[1],QI(-9),&x,&z);cvThing(x,CVFD,z,QI(5),CT_WIRES,"WIRES");}
+  for(int c=0;c<CVNC;c++){const q32 x=c<2?CVCAT[c].x0+QI(c?-5:5):CVCAT[c].x0,z=CVCAT[c].z0+QI(c<2?12:0);cvThing(x,CVFD,z,QI(3),CT_CAT,"EMALS");}
+  /* the escorts: an Arleigh Burke destroyer off the port beam, a Ticonderoga cruiser ahead to starboard */
+  for(int e=0;e<2;e++){MB mb;mbInit(&mb,QI(4));const q32 L=e?QI(173):QI(155),Bm=e?QI(17):QI(20),ox=e?QI(1300):QI(-1150),oz=e?QI(700):QI(-260);
+    static const q32 SS[6][2]={{QL(-50,100),QL(80,100)},{QL(-40,100),QI(1)},{0,QI(1)},{QL(30,100),QL(95,100)},{QL(45,100),QL(6,10)},{QL(5,10),0}};
+    for(int i=0;i<5;i++){const q32 za=QM(SS[i][0],L),zb=QM(SS[i+1][0],L),wa=QM(SS[i][1],Bm/2),wb=QM(SS[i+1][1],Bm/2);
+      for(int s=-1;s<=1;s+=2){const q32 S=QI(s);mbQuadN(&mb,V(QM(S,wa),QI(-4),za),V(QM(S,wb),QI(-4),zb),V(QM(S,wb),QI(7),zb),V(QM(S,wa),QI(7),za),TX_CONC,CV_HAZE,V(S,0,0),0);}
+      mbQuadN(&mb,V(-wa,QI(7),za),V(wa,QI(7),za),V(wb,QI(7),zb),V(-wb,QI(7),zb),TX_CONC,CV_HAZD,V(0,QI(1),0),0);}
+    mbQuadN(&mb,V(-QM(SS[0][1],Bm/2),QI(-4),QM(SS[0][0],L)),V(QM(SS[0][1],Bm/2),QI(-4),QM(SS[0][0],L)),V(QM(SS[0][1],Bm/2),QI(7),QM(SS[0][0],L)),V(-QM(SS[0][1],Bm/2),QI(7),QM(SS[0][0],L)),TX_CONC,CV_HAZE,V(0,0,QI(-1)),0);
+    mbBox(&mb,QI(-6),QI(7),QM(QL(-5,100),L),QI(6),QI(16),QM(QL(22,100),L),TX_CONC,CV_HAZE,"b");
+    mbBox(&mb,QI(-4),QI(16),QM(QL(5,100),L),QI(4),QI(22),QM(QL(18,100),L),TX_CONC,CV_HAZE,"b");
+    mbBox(&mb,QI(-5),QI(7),QM(QL(-30,100),L),QI(5),QI(14),QM(QL(-14,100),L),TX_CONC,CV_HAZE,"b");
+    mbBox(&mb,-QL(15,10),QI(14),QM(QL(-26,100),L),QL(15,10),QI(19),QM(QL(-20,100),L),TX_CONC,CV_HAZD,"b");
+    cvRod(&mb,V(0,QI(22),QM(QL(12,100),L)),V(0,QI(36),QM(QL(11,100),L)),QL(8,10),CV_HAZE);cvRod(&mb,V(QI(-5),QI(31),QM(QL(11,100),L)),V(QI(5),QI(31),QM(QL(11,100),L)),QL(3,10),CV_HAZE);
+    mbBox(&mb,-QL(15,10),QI(7),QM(QL(34,100),L),QL(15,10),QL(85,10),QM(QL(37,100),L),TX_FLAT,CV_HAZD,"b");cvRod(&mb,V(0,QI(8),QM(QL(36,100),L)),V(0,QI(8),QM(QL(42,100),L)),QL(3,10),CV_DARK);
+    mbXf(&mb,0,mT(ox,0,oz));kAdd(&mb);}
+}
+/* ---- elevators ---- */
+static void cvElevBuild(void){
+  MB mb;mbInit(&mb,QI(8));
+  cvQ(&mb,V(CVEX0,0,0),V(CVEX1,0,0),V(CVEX1,0,QI(26)),V(CVEX0,0,QI(26)),CV_DECK,V(0,QI(1),0),TX_ROAD,0);
+  cvQ(&mb,V(CVEX0,-QL(6,10),0),V(CVEX1,-QL(6,10),0),V(CVEX1,-QL(6,10),QI(26)),V(CVEX0,-QL(6,10),QI(26)),CV_HAZD,V(0,QI(-1),0),TX_CONC,0);
+  cvQ(&mb,V(CVEX1,-QL(6,10),0),V(CVEX1,-QL(6,10),QI(26)),V(CVEX1,0,QI(26)),V(CVEX1,0,0),CV_HAZE,V(QI(1),0,0),TX_CONC,0);
+  cvQ(&mb,V(CVEX0,-QL(6,10),0),V(CVEX1,-QL(6,10),0),V(CVEX1,0,0),V(CVEX0,0,0),CV_HAZE,V(0,0,QI(-1)),TX_CONC,0);
+  cvQ(&mb,V(CVEX0,-QL(6,10),QI(26)),V(CVEX1,-QL(6,10),QI(26)),V(CVEX1,0,QI(26)),V(CVEX0,0,QI(26)),CV_HAZE,V(0,0,QI(1)),TX_CONC,0);
+  for(q32 z=0;z<QI(26);z+=QI(2))mbQuadN(&mb,V(CVEX1-QL(5,10),QL(2,100),z),V(CVEX1,QL(2,100),z),V(CVEX1,QL(2,100),z+QI(1)),V(CVEX1-QL(5,10),QL(2,100),z+QI(1)),TX_FLAT,CV_YEL,V(0,QI(1),0),0);
+  cvStripe(&mb,CVEX0+QI(1),QI(1),CVEX1-QI(1),QI(1),QL(2,10),QL(2,100),CV_YEL);cvStripe(&mb,CVEX0+QI(1),QI(25),CVEX1-QI(1),QI(25),QL(2,10),QL(2,100),CV_YEL);
+  M_CVPLAT=mbMesh(&mb);
+  for(int e=0;e<CVNE;e++){CvEl*E=&cvel[e];const q32 S=QI(E->side);E->y=E->y0=E->y1=e==2?CVHD:CVFD;E->t=CVET;
+    E->fl=nKcol;kAddCol((KCol){.k=1,.x=QM(S,(CVEX0+CVEX1)/2),.z=(E->z0+E->z1)/2,.hx=(CVEX1-CVEX0)/2,.hz=(E->z1-E->z0)/2,.c=QI(1),.s=0,.y0=E->y-QL(6,10),.y1=E->y});}
+}
+static void cvElevMove(q32 dt){
+  for(int e=0;e<CVNE;e++){CvEl*E=&cvel[e];const q32 y0=E->y;if(E->t<CVET){E->t=mind(CVET,E->t+dt);const q32 u=QD(E->t,CVET);E->y=lerp(E->y0,E->y1,QM(QM(u,u),QI(3)-2*u));}
+    const q32 dy=E->y-y0;if(E->fl>=0){kcol[E->fl].y0=E->y-QL(6,10);kcol[E->fl].y1=E->y;}
+    if(dy){const q32 ax=QM(QI(E->side),PL.x);
+      if(ax>CVEX0-QL(2,10)&&ax<CVEX1+QL(2,10)&&PL.z>E->z0-QL(2,10)&&PL.z<E->z1+QL(2,10)&&qabs(PL.y-y0)<QL(4,10)){PL.y+=dy;PL.ecam+=dy;PL.vy=0;PL.grounded=1;}
+      if(QT(cvT*2)!=QT((cvT-dt)*2)&&hyp2(PL.x-QM(QI(E->side),QI(27)),PL.z-(E->z0+E->z1)/2)<QI(60))sndNoise(0,QL(6,10),FT_LP,QI(160),QL(8,10),QL(7,100),0,0);}}
+}
+static void cvElevGo(int e){CvEl*E=&cvel[e];if(E->t<CVET)return;E->y0=E->y;E->y1=E->y>QI(13)?CVHD:CVFD;E->t=0;
+  sndTone(0,QL(25,100),OSC_SQUARE,QI(880),QI(880),QL(3,100),0,0);sndTone(QL(4,10),QL(25,100),OSC_SQUARE,QI(880),QI(880),QL(3,100),0,0);}
+
+/* ---- flight ops: the pattern as lines and left-hand arcs ---- */
+typedef struct{q32 x,z,yaw,len,R;}CvSeg;
+typedef struct{CvSeg sg[6];int n;q32 off[7],alt[7],spd[7];int lin[6];q32 join;}CvPath;
+static CvPath cvMain[CVNJ],cvGo[CVNJ];
+static void cvSegAt(const CvSeg*g,q32 s,q32*x,q32*z,q32*yaw){
+  if(!g->R){*x=g->x+QM(qsin(g->yaw),s);*z=g->z+QM(qcos(g->yaw),s);*yaw=g->yaw;return;}
+  const q32 cx=g->x+QM(g->R,-qcos(g->yaw)),cz=g->z+QM(g->R,qsin(g->yaw)),y=g->yaw-QD(s,g->R);
+  *x=cx-QM(g->R,-qcos(y));*z=cz-QM(g->R,qsin(y));*yaw=y;}
+static void cvPathFin(CvPath*p){p->off[0]=0;for(int i=0;i<p->n;i++)p->off[i+1]=p->off[i]+p->sg[i].len;}
+/* position, heading, climb, speed and turn rate along a path */
+static void cvPathAt(const CvPath*p,q32 s,q32*x,q32*y,q32*z,q32*yaw,q32*v,q32*R){
+  int i=0;while(i<p->n-1&&s>p->off[i+1])i++;const q32 u=clampd(s-p->off[i],0,p->sg[i].len),f=QD(u,maxd(p->sg[i].len,QI(1))),g=p->lin[i]?f:QM(QM(f,f),QI(3)-2*f);
+  cvSegAt(&p->sg[i],u,x,z,yaw);*y=lerp(p->alt[i],p->alt[i+1],g);*v=lerp(p->spd[i],p->spd[i+1],f);*R=p->sg[i].R;}
+static void cvPaths(int j){
+  const q32 xc=CVCAT[j].x1,a=CVANG,ca=qcos(a),sa=qsin(a),R1=QI(650),xD=xc-2*R1;q32 Tx,Tz,Fx,Fz;
+  cvAxis(CVTD,0,&Tx,&Tz);Fx=Tx-QM(cvDX,QI(1300));Fz=Tz-QM(cvDZ,QI(1300));
+  const q32 R2=QD(Fx-xD,QI(1)+ca),Pz=Fz-QM(R2,sa);
+  CvPath*p=&cvMain[j];p->n=5;
+  p->sg[0]=(CvSeg){xc,CVCAT[j].z1,0,QI(1200),0};
+  p->sg[1]=(CvSeg){xc,CVCAT[j].z1+QI(1200),0,QM(M_PI,R1),R1};
+  p->sg[2]=(CvSeg){xD,CVCAT[j].z1+QI(1200),M_PI,CVCAT[j].z1+QI(1200)-Pz,0};
+  p->sg[3]=(CvSeg){xD,Pz,M_PI,QM(M_PI+a,R2),R2};
+  p->sg[4]=(CvSeg){Fx,Fz,-a,QI(1300),0};
+  static const q32 AL[6]={0,QI(240),QI(180),QI(180),0,0},SP[6]={QI(80),QI(135),QI(118),QI(112),QI(72),QI(68)};
+  for(int i=0;i<6;i++){p->alt[i]=AL[i]+CVFD;p->spd[i]=SP[i];}p->alt[4]=CVFD+QL(795,10);p->alt[5]=CVFD;
+  memset(p->lin,0,sizeof p->lin);p->lin[4]=1;cvPathFin(p);
+  /* the go-around: up the angled deck's line to abeam 700 m ahead, then left round onto the same downwind */
+  CvPath*g=&cvGo[j];const q32 s3=QD(QI(700)-CVAZ,cvDZ);q32 P3x,P3z;cvAxis(s3,0,&P3x,&P3z);
+  const q32 R3=QD(P3x-xD,QI(1)+ca);g->n=2;g->sg[1]=(CvSeg){P3x,P3z,-a,QM(M_PI-a,R3),R3};
+  g->join=p->off[2]+(CVCAT[j].z1+QI(1200)-(P3z-QM(R3,sa)));
+}
+static void cvGoFrom(int j,q32 x,q32 y,q32 z,q32 v){
+  CvPath*g=&cvGo[j];q32 s,o;cvAxisOf(x,z,&s,&o);const q32 s3=QD(QI(700)-CVAZ,cvDZ);
+  g->sg[0]=(CvSeg){x,z,-CVANG,maxd(QI(50),s3-s),0};g->alt[0]=y;g->alt[1]=CVFD+QI(200);g->alt[2]=CVFD+QI(180);g->spd[0]=v;g->spd[1]=QI(120);g->spd[2]=QI(115);g->lin[0]=g->lin[1]=0;cvPathFin(g);}
+/* the jets */
+enum{CJ_TAXI,CJ_HOLD,CJ_HOOK,CJ_RUN,CJ_LAUNCH,CJ_FLY,CJ_GO,CJ_TRAP,CJ_BACK};
+typedef struct{int st,wp,susp,said;q32 s,v,t,x,y,z,yaw,pit,roll,ab,gear,hook,eng;const char*cs;}CvJet;
+static CvJet cvj[CVNJ];
+static const char*const CVCS[CVNJ]={"ROOK 204","GUNSLINGER 312"};
+static q32 cvWire=-1,cvWireS=0;        /* the wire a jet is in and how far it has been pulled */
+static void cvTaxiWp(int j,int w,q32*x,q32*z){
+  const q32 xc=CVCAT[j].x0;switch(w){case 0:*x=QI(-14);*z=QI(10);break;case 1:*x=xc;*z=QI(30);break;case 2:*x=xc;*z=QI(46);break;default:*x=xc;*z=CVCAT[j].z0;break;}}
+static void cvJetHook(CvJet*J,int j){J->st=CJ_HOOK;J->t=0;J->x=CVCAT[j].x0;J->z=CVCAT[j].z0;J->y=CVFD;J->yaw=0;J->pit=J->roll=0;J->v=0;J->gear=QI(1);J->hook=0;J->ab=0;J->susp=0;J->said=0;}
+static void cvJetsInit(void){
+  for(int j=0;j<CVNJ;j++){cvPaths(j);CvJet*J=&cvj[j];memset(J,0,sizeof*J);J->cs=CVCS[j];}
+  cvJetHook(&cvj[0],0);cvj[0].t=QI(-4);
+  {CvJet*J=&cvj[1];J->st=CJ_FLY;J->s=cvMain[1].off[2]+QI(900);q32 v,R;cvPathAt(&cvMain[1],J->s,&J->x,&J->y,&J->z,&J->yaw,&v,&R);J->v=v;J->gear=0;}
+  for(int c=0;c<CVNC;c++)cvJBD[c]=0;cvJBD[0]=QI(1);cvWire=-1;
+}
+/* is the landing area fouled: you, or a jet still in it */
+static int cvFoul(int self){
+  q32 s,o;cvAxisOf(PL.x,PL.z,&s,&o);if(qabs(PL.y-CVFD)<QI(3)&&s>QI(-5)&&s<CVLEN&&qabs(o)<CVLW+QI(1))return 1;
+  for(int j=0;j<CVNJ;j++){if(j==self)continue;const CvJet*J=&cvj[j];if(J->st==CJ_TRAP||J->st==CJ_BACK)return 2;
+    if(J->st==CJ_TAXI&&J->wp==0){cvAxisOf(J->x,J->z,&s,&o);if(qabs(o)<CVLW+QI(6)&&s<CVLEN)return 2;}}
+  return 0;
+}
+static q32 cvPan(q32 x,q32 z){return clampd(qsin(qatan2(x-PL.x,z-PL.z)-PL.yaw),QI(-1),QI(1));}
+static q32 cvLoud(q32 x,q32 y,q32 z,q32 g){const q32 d=hyp3(x-PL.x,y-PL.y,z-PL.z);const q32 in=PL.y<CVHC&&qabs(PL.x)<CVHX?QL(35,100):QI(1);return QM(QM(g,in),QD(QI(40),maxd(QI(40),d)));}
+static void cvJetUpdate(int j,q32 dt){
+  CvJet*J=&cvj[j];J->t+=dt;const int near=hyp3(J->x-PL.x,J->y-PL.y,J->z-PL.z)<QI(320)&&PL.y>CVHC;
+  switch(J->st){
+  case CJ_TAXI:{q32 tx,tz;cvTaxiWp(j,J->wp,&tx,&tz);const q32 dx=tx-J->x,dz=tz-J->z,d=hyp2(dx,dz);
+    /* wait for anyone standing in front of the jet */
+    int block=0;{const q32 px=PL.x-J->x,pz=PL.z-J->z,ah=QM(px,qsin(J->yaw))+QM(pz,qcos(J->yaw)),sd=QM(px,qcos(J->yaw))-QM(pz,qsin(J->yaw));if(qabs(PL.y-CVFD)<QI(2)&&ah>0&&ah<QI(16)&&qabs(sd)<QI(6))block=1;}
+    if(J->wp==2&&d<QI(2)&&cvJBD[j]>QL(2,100))block=1;
+    const q32 want=qatan2(dx,dz),e=wrapA(want-J->yaw);J->yaw=wrapA(J->yaw+clampd(e,-QM(dt,QL(7,10)),QM(dt,QL(7,10))));
+    const q32 sp=block?0:qabs(e)>QL(5,10)?QL(15,10):J->wp==3?QL(25,10):QI(5);J->v+=clampd(sp-J->v,-QM(dt,QI(3)),QM(dt,QI(2)));
+    J->x+=QM(QM(qsin(J->yaw),J->v),dt);J->z+=QM(QM(qcos(J->yaw),J->v),dt);J->eng=QL(3,10);
+    if(d<QL(15,10)){if(J->wp<3)J->wp++;else{cvJetHook(J,j);toast("JET ON THE CAT",0xffffd27a,QL(15,10));}}
+    break;}
+  case CJ_HOOK:J->eng=QL(3,10);cvJBD[j]=mind(QI(1),cvJBD[j]+QD(dt,QL(25,10)));if(J->t>QI(3)){J->st=CJ_RUN;J->t=0;}break;
+  case CJ_RUN:{q32 s,o;const q32 dx=CVCAT[j].x1-CVCAT[j].x0;(void)dx;
+    const int onCat=qabs(PL.y-CVFD)<QI(2)&&PL.z>CVCAT[j].z0-QI(3)&&PL.z<CVCAT[j].z1+QI(4)&&qabs(PL.x-CVCAT[j].x0)<QI(9);(void)s;(void)o;
+    if(onCat){J->t=mind(J->t,QI(2));if(!J->susp){J->susp=1;char b[80];snprintf(b,sizeof b,"LAUNCH SUSPENDED \xc2\xb7 CLEAR CAT %d",j+1);toast(b,0xffff8a5c,QI(2));cvSuspT=QI(2);}}
+    else J->susp=0;
+    J->eng=J->t<QI(2)?QL(6,10):QI(1);J->ab=J->t>QL(45,10)?mind(QI(1),QM(J->t-QL(45,10),QI(2))):0;
+    if(J->t>QI(6)){J->st=CJ_LAUNCH;J->t=0;J->s=0;J->v=0;cvLaunches++;
+      if(near){sndNoise(0,QL(28,10),FT_LP,QI(700),QL(6,10),cvLoud(J->x,J->y,J->z,QL(5,10)),cvPan(J->x,J->z),QI(200));sndTone(0,QL(24,10),OSC_SAW,QI(60),QI(240),cvLoud(J->x,J->y,J->z,QL(6,100)),cvPan(J->x,J->z),0);
+        char b[96];snprintf(b,sizeof b,"CAT %d \xc2\xb7 %s IS OFF THE BOW",j+1,J->cs);toast(b,0xff9fd8ff,QL(25,10));}}
+    break;}
+  case CJ_LAUNCH:{const q32 L=hyp2(CVCAT[j].x1-CVCAT[j].x0,CVCAT[j].z1-CVCAT[j].z0),A=QD(QM(QI(80),QI(80)),2*L);
+    J->v+=QM(A,dt);J->s+=QM(J->v,dt);const q32 u=QD(J->s,L);J->x=lerp(CVCAT[j].x0,CVCAT[j].x1,u);J->z=lerp(CVCAT[j].z0,CVCAT[j].z1,u);J->y=CVFD;J->eng=QI(1);J->ab=QI(1);
+    if(J->s>=L){J->st=CJ_FLY;J->s=0;J->t=0;}break;}
+  case CJ_FLY:case CJ_GO:{CvPath*p=J->st==CJ_FLY?&cvMain[j]:&cvGo[j];q32 x,y,z,yw,v,R;
+    J->s+=QM(J->v,dt);cvPathAt(p,J->s,&x,&y,&z,&yw,&v,&R);
+    const q32 vy=QD(y-J->y,maxd(dt,QL(1,1000)));J->v+=clampd(v-J->v,-QM(dt,QI(6)),QM(dt,QI(9)));
+    J->x=x;J->y=y;J->z=z;J->yaw=yw;
+    const q32 bank=R?clampd(qatan(QD(QM(J->v,J->v),QM(R,QL(98,10)))),0,QL(12,10)):0;J->roll+=QM(bank-J->roll,mind(QI(1),dt*2));
+    const q32 aoa=J->v<QI(90)?QL(14,100):QL(4,100);J->pit+=QM(clampd(qatan(QD(vy,maxd(J->v,QI(20))))+aoa,QL(-3,10),QL(4,10))-J->pit,mind(QI(1),dt*3));
+    J->eng=QL(7,10);J->ab=J->st==CJ_FLY&&J->s<QI(150)?QI(1)-QD(J->s,QI(150)):0;
+    const int onFinal=J->st==CJ_FLY&&J->s>p->off[3];J->gear=(J->st==CJ_GO||onFinal||J->s<QI(250))?QI(1):0;J->hook=onFinal?QI(1):0;
+    if(J->st==CJ_FLY&&J->s>QI(300)&&J->s<QI(320)&&cvJBD[j]>0)cvJBD[j]=0;
+    if(J->st==CJ_GO&&J->s>=p->off[p->n]){J->st=CJ_FLY;J->s=cvGo[j].join;}
+    else if(J->st==CJ_FLY){const q32 sT=p->off[5];
+      /* the LSO waves it off if the deck is foul, or if you hit the pickle */
+      if(J->s>sT-QI(520)&&J->s<sT-QI(500)&&!J->said){J->said=1;const int f=cvFoul(j);
+        if(f||cvLsoT>0){cvWaveoffs++;cvGoFrom(j,J->x,J->y,J->z,J->v);J->st=CJ_GO;J->s=0;cvLsoT=0;cvFoulT=QI(3);
+          toast(f==1?"FOUL DECK! WAVE OFF, WAVE OFF!":f==2?"WAVE OFF: THE LANDING AREA IS STILL FOUL":"WAVE OFF! THE LSO SENDS HIM AROUND",0xffff5a3c,QL(25,10));
+          if(f==1)toast("GET OUT OF THE LANDING AREA",0xffffd27a,QI(2));}}
+      if(J->s<sT-QI(600))J->said=0;
+      if(J->s>=sT){J->y=CVFD;J->pit=QL(4,100);J->roll=0;
+        if(frand()<QL(1,10)){cvBolters++;cvGoFrom(j,J->x,J->y,J->z,J->v);J->st=CJ_GO;J->s=0;if(near)toast("BOLTER, BOLTER, BOLTER!",0xffffd27a,QI(2));
+          if(near)sndNoise(0,QL(4,10),FT_BP,QI(2400),QI(2),cvLoud(J->x,J->y,J->z,QL(2,10)),cvPan(J->x,J->z),QI(800));}
+        else{J->st=CJ_TRAP;J->s=CVTD;J->t=0;cvTraps++;cvWire=QI(1);cvWireS=0;
+          if(near){sndNoise(0,QL(25,100),FT_LP,QI(180),QL(7,10),cvLoud(J->x,J->y,J->z,QL(6,10)),cvPan(J->x,J->z),0);sndNoise(QL(5,100),QL(25,10),FT_BP,QI(1400),QI(3),cvLoud(J->x,J->y,J->z,QL(12,100)),cvPan(J->x,J->z),QI(300));
+            char b[96];snprintf(b,sizeof b,"%s TRAPS ON THE 2 WIRE",J->cs);toast(b,0xff7dff8a,QL(22,10));}}}}
+    break;}
+  case CJ_TRAP:{J->v=maxd(0,J->v-QM(dt,QI(25)));J->s+=QM(J->v,dt);cvAxis(J->s,0,&J->x,&J->z);J->y=CVFD;J->yaw=-CVANG;J->pit+=QM(-J->pit,mind(QI(1),dt*4));J->eng=J->v>QI(20)?QI(1):QL(4,10);
+    cvWireS=J->s-CVWS[1];if(J->v<=0){J->st=CJ_BACK;J->t=0;}break;}
+  case CJ_BACK:{const q32 u=clampd(QD(J->t,QL(15,10)),0,QI(1));cvAxis(CVTD+cvWireS-QM(u,QI(2)),0,&J->x,&J->z);J->eng=QL(3,10);J->hook=QI(1)-u;
+    if(J->t>QL(15,10)){cvWireS=cvWireS-QI(2);J->st=CJ_TAXI;J->wp=0;J->v=0;J->t=0;J->hook=0;cvWire=-1;}break;}
+  }
+  if(J->st!=CJ_TRAP&&J->st!=CJ_BACK&&cvWire>=0&&J->st==CJ_TAXI)cvWire=-1;
+}
+
+/* ---- ladders: F at either end climbs you along the path ---- */
+typedef struct{q32 p[4][3];int n,fade;const char*n0,*n1;}CvLad;
+static const CvLad CVLAD[3]={
+  {{{QL(265,10),QI(19),QL(-672,10)},{QL(265,10),QI(19),QL(-665,10)},{QL(265,10),QL(292,10),QL(-614,10)},{QL(265,10),QL(292,10),QL(-606,10)}},4,0,"the ladder up to the bridge wing","the ladder down to the flight deck"},
+  {{{QL(2115,100),QL(292,10),QL(-395,10)},{QL(2115,100),QL(292,10),QL(-405,10)},{QL(2115,100),QL(326,10),QL(-442,10)},{QL(2115,100),QL(326,10),QL(-452,10)}},4,0,"the ladder up to Vulture's Row","the ladder down to the bridge wing"},
+  {{{QL(152,10),QI(8),QL(-345,10)},{QL(152,10),QI(16),QL(-425,10)},{QL(208,10),QI(19),QI(-36)},{QL(204,10),QI(19),QI(-36)}},4,1,"the ladder well up to the flight deck","the ladder well down to hangar bay 2"}};
+static struct{int on,l,dir;q32 t,T;}cvRide;
+static void cvLadPos(const CvLad*L,q32 u,q32*x,q32*y,q32*z){
+  q32 tot=0,seg[3];for(int i=0;i+1<L->n;i++){seg[i]=hyp3(L->p[i+1][0]-L->p[i][0],L->p[i+1][1]-L->p[i][1],L->p[i+1][2]-L->p[i][2]);tot+=seg[i];}
+  q32 d=QM(clampd(u,0,QI(1)),tot);for(int i=0;i+1<L->n;i++){if(d<=seg[i]||i==L->n-2){const q32 f=QD(d,maxd(seg[i],QL(1,100)));*x=lerp(L->p[i][0],L->p[i+1][0],f);*y=lerp(L->p[i][1],L->p[i+1][1],f);*z=lerp(L->p[i][2],L->p[i+1][2],f);return;}d-=seg[i];}}
+static void cvRideStart(int l,int dir){cvRide.on=1;cvRide.l=l;cvRide.dir=dir;cvRide.t=0;cvRide.T=CVLAD[l].fade?QL(35,10):QI(4);PL.mantleOn=0;
+  if(CVLAD[l].fade)toast(dir?"DOWN FIVE DECKS OF LADDERS...":"UP FIVE DECKS OF LADDERS...",0xffe8e4d2,QL(2,1));sndNoise(0,QL(2,10),FT_BP,QI(1800),QI(3),QL(5,100),0,0);}
+static void cvRideUpdate(q32 dt){
+  if(!cvRide.on)return;const CvLad*L=&CVLAD[cvRide.l];cvRide.t+=dt;const q32 u=QD(cvRide.t,cvRide.T),w=cvRide.dir?QI(1)-u:u;
+  q32 x=PL.x,y=PL.y,z=PL.z;cvLadPos(L,w,&x,&y,&z);PL.x=x;PL.y=y;PL.z=z;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.ecam=y+QL(162,100);
+  if(L->fade)cvFadeT=QI(1)-QM(QD(qabs(u-QL(5,10)),QL(5,10)),QD(qabs(u-QL(5,10)),QL(5,10)));
+  if(QT(cvRide.t*3)!=QT((cvRide.t-dt)*3))sndNoise(0,QL(8,100),FT_BP,QI(1500)+frand()*400,QI(3),QL(4,100),0,0);
+  if(u>=QI(1)){cvRide.on=0;cvFadeT=0;const int e=cvRide.dir?0:L->n-1;PL.x=L->p[e][0];PL.z=L->p[e][2];PL.y=chGround(PL.x,PL.z,L->p[e][1]+QL(5,10));PL.ecam=PL.y+QL(162,100);
+    PL.yaw=qatan2(L->p[e][0]-L->p[cvRide.dir?1:L->n-2][0],L->p[e][2]-L->p[cvRide.dir?1:L->n-2][2]);if(cvRide.l==0&&!cvRide.dir)PL.yaw=-TAU/4; /* up top: look out over the deck, not at the wall */
+    PL.landDip=QL(15,100);}
+}
+static int cvHold(void){if(!inCh||chWorld!=2)return 0;if(cvRide.on||cvMobT>=0){PL.vx=PL.vz=0;PL.bobAmt=0;PL.jumpBuf=0;return 1;}return 0;}
+
+/* ---- building it all, going in and out ---- */
+static void cvBuild(void){
+  if(cvBuilt)return;cvBuilt=1;kCols();cvCols();
+  const uint32_t saved=rngState;rngSeed(19750714);
+  cvDX=-qsin(CVANG);cvDZ=qcos(CVANG);
+  cvHull();cvDeck();cvHangar();cvIsland();cvAirWing();cvElevBuild();
+  {MB mb;mbInit(&mb,QI(32));kGateRing(&mb,CVGX,CVFD,CVGZ,0,CL(QL(5,10),QL(53,100),QL(57,100)),KM_PAINT);kAdd(&mb);}
+  {MB b;mbInit(&b,QI(8));cvHornet(&b,0,0,0,0);M_CVHORNET=mbMesh(&b);mbInit(&b,QI(8));
+    const Col3 W=CV_STEEL,Ty=CV_BLACK;cvRod(&b,V(0,QL(3,10),QL(56,10)),V(0,QL(13,10),QL(54,10)),QL(16,100),W);cvWheel(&b,QL(18,100),QL(3,10),QL(56,10),QL(3,10),QL(16,100),Ty);cvWheel(&b,-QL(18,100),QL(3,10),QL(56,10),QL(3,10),QL(16,100),Ty);
+    for(int s=-1;s<=1;s+=2){cvRod(&b,V(QM(QI(s),QL(155,100)),QL(38,100),-QL(2,10)),V(QM(QI(s),QL(12,10)),QL(14,10),QL(2,10)),QL(18,100),W);cvWheel(&b,QM(QI(s),QL(165,100)),QL(38,100),-QL(2,10),QL(38,100),QL(28,100),Ty);}
+    M_CVHGEAR=mbMesh(&b);
+    mbInit(&b,QI(8));cvRod(&b,V(0,0,0),V(0,0,QL(-22,10)),QL(1,10),CV_YEL);M_CVHOOK=mbMesh(&b);
+    mbInit(&b,QI(8));mbCyl(&b,0,0,0,QI(1),QI(1),QL(2,10),8,TX_FLAT,W1,0);const int st=0;mbXf(&b,st,mRX(-M_PI/2));M_CVFLAME=mbMesh(&b);
+    mbInit(&b,QI(8));cvSeahawk(&b,0);M_CVHELO=mbMesh(&b);}
+  rngState=saved;
+}
+static void cvEnter(void){
+  kWorld(2);cvBuild();
+  if(!cvMade){cvJetsInit();cvMade=1;}
+  for(int i=0;i<nDrones;i++)if(drones[i].voice>=0)stopVoice(drones[i].voice);
+  nDrones=0;nMunis=0;nParts=0;
+  if(pRide>=0)critDismount();pSit=0;PL.crouch=0;
+  inCh=1;rtHistOK=0;setFar(QI(1400),QI(420));
+  PL.x=CVGX;PL.z=CVGZ+QL(35,10);PL.y=CVFD;PL.ecam=PL.y+QL(162,100);PL.yaw=0;PL.pitch=QL(5,100);PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.surface=0;PL.inTrench=PL.underRoof=PL.hidden=0;PL.mantleOn=0;
+  cvPrevD=PL.z-CVGZ;cvGateCD=QL(12,10);cvFlash=QI(1);cvT=0;cvRide.on=0;cvMobT=-1;flashT=0;
+  sndGate();toast("ABOARD USS GERALD R. FORD (CVN 78)",0xff9fd8ff,QL(26,10));
+}
+static void cvLeave(void){
+  inCh=0;rtHistOK=0;setFar(QI(82),QI(26));kWorld(0);cvRide.on=0;cvMobT=-1;cvFadeT=0;
+  const q32 fx=qsin(cgYaw),fz=qcos(cgYaw);PL.x=cgX+QM(fx,QL(26,10));PL.z=cgZ+QM(fz,QL(26,10));PL.yaw=cgYaw;PL.pitch=0;PL.vx=PL.vz=PL.vy=0;PL.grounded=1;PL.mantleOn=0;
+  PL.y=groundAt(PL.x,PL.z,terrainH(PL.x,PL.z)+QL(5,10));PL.ecam=PL.y+QL(162,100);
+  cvPrevDH=QL(26,10);cvGateCD=QL(12,10);cvFlash=QI(1);
+  sndGate();{char b[96];snprintf(b,sizeof b,"BACK AT %s",plots[cgPlot].n);toast(b,0xff9fd8ff,QL(26,10));}
+}
+static void cvReset(void){cvRide.on=0;cvMobT=-1;cvFadeT=0;cvGateCD=0;}
+/* the dacha side */
+static void cgSetup(void){
+  if(cgBuilt||!nPlots)return;cgBuilt=1;kCols();
+  for(int pi=0;pi<nPlots&&cgPlot<0;pi++){if(pi==sgPlot||pi==tgPlot)continue;const Plot*p=&plots[pi];plotFrame(pi);
+    const q32 cand[3][2]={{0,p->hz+QL(36,10)},{p->hx+QL(36,10),0},{-p->hx-QL(36,10),0}};
+    for(int c=0;c<3&&cgPlot<0;c++){q32 wx,wz;lw(cand[c][0],cand[c][1],&wx,&wz);int ok=hyp2(wx-sgX,wz-sgZ)>QI(20)&&(tgPlot<0||hyp2(wx-tgX,wz-tgZ)>QI(20));q32 lo=QHUGE,hi=-QHUGE;
+      for(q32 dz=QI(-3);dz<=QI(3)&&ok;dz+=QI(1))for(q32 dx=QI(-3);dx<=QI(3)&&ok;dx+=QI(1)){const q32 px=wx+dx,pz=wz+dz;const int ce=cellAt(px,pz);
+        if(ce<0||ctype[ce]==T_TRENCH||ctype[ce]==T_ROAD||ctype[ce]==T_FOREST){ok=0;break;}
+        const IList*l=colsNear(px,pz);for(int i=0;i<l->n;i++)if(insideCol(&cols[l->v[i]],px,pz,QL(6,10))){ok=0;break;}
+        if(waterLevelAt(px,pz)>terrainH(px,pz)-QL(4,10))ok=0;const q32 h=terrainH(px,pz);lo=mind(lo,h);hi=maxd(hi,h);}
+      if(!ok||hi-lo>QL(12,10))continue;
+      cgPlot=pi;cgX=wx;cgZ=wz;cgY=terrainH(wx,wz);cgYaw=qatan2(wx-p->x,wz-p->z);}}
+  if(cgPlot<0){for(int pi=0;pi<nPlots;pi++)if(pi!=sgPlot&&pi!=tgPlot){cgPlot=pi;break;}if(cgPlot<0)cgPlot=0;plotFrame(cgPlot);lw(plots[cgPlot].hx+QL(36,10),0,&cgX,&cgZ);cgY=terrainH(cgX,cgZ);cgYaw=plots[cgPlot].yaw+M_PI/2;}
+  MB mb;mbInit(&mb,QI(32));kGateRing(&mb,cgX,cgY,cgZ,cgYaw,CL(QL(5,10),QL(53,100),QL(57,100)),KM_PAINT);addStaticTo(&mb,I3,&PSTv,&nPST,&capPST);rtStaticsBuilt=-1;
+}
+static void cgDraw(void){
+  if(cgPlot<0||hyp2(cgX-CX,cgZ-CZ)>FAR+QI(5))return;
+  kGateSwirl(cgX,cgY,cgZ,cgYaw,QM(peaceT,QL(9,10))+QI(4));
+  for(int i=0;i<10;i++){const q32 a=QM(peaceT,QL(4,10))+i*QL(63,100),r=QL(26,10)+QM(QL(6,10),qsin(peaceT+QI(i))),y=cgY+QL(6,10)+QM(QL(18,10),(QL(5,10)+QM(QL(5,10),qsin(QM(peaceT,QL(12,10))+i*QL(19,10))))),f=QL(6,10)+QM(QL(4,10),qsin(peaceT*5+QI(i)));
+    cMat(TX_FLAT,160*f,200*f,255*f,QI(1),2,1);kDot(cgX+QM(qsin(a),r),y,cgZ+QM(qcos(a),r),QL(7,100));}
+}
+static void cgUpdate(q32 dt){
+  if(cgPlot<0)return;cvGateCD-=dt;cvFlash=maxd(0,cvFlash-QM(dt,QL(15,10)));
+  const q32 dx=PL.x-cgX,dz=PL.z-cgZ,d=QM(dx,qsin(cgYaw))+QM(dz,qcos(cgYaw)),l=QM(dx,qcos(cgYaw))-QM(dz,qsin(cgYaw));
+  if(cvGateCD<=0&&QM(cvPrevDH,d)<=0&&qabs(l)<QL(14,10)&&PL.y<cgY+QL(26,10)&&!bRace&&PL.alive)cvEnter();
+  else cvPrevDH=d;
+}
+
+/* ---- where you are, what F does ---- */
+static void cvWhereAt(char*o,size_t n){
+  const q32 x=PL.x,y=PL.y,z=PL.z;
+  if(cvRide.on){snprintf(o,n,"ON THE LADDER");return;}
+  if(cvMobT>=0){snprintf(o,n,"MAN OVERBOARD");return;}
+  for(int e=0;e<CVNE;e++){const CvEl*E=&cvel[e];const q32 ax=QM(QI(E->side),x);if(ax>CVEX0&&ax<CVEX1&&z>E->z0&&z<E->z1&&qabs(y-E->y)<QI(1)){snprintf(o,n,"%s",E->n);return;}}
+  if(y>CVPY-QL(5,10)&&x>CVIX0-QI(2)&&z<CVIZ1){snprintf(o,n,x<CVIX0?"VULTURE'S ROW":"PRI-FLY \xc2\xb7 PRIMARY FLIGHT CONTROL");return;}
+  if(y>CVBY-QL(5,10)&&x>CVIX0-QI(2)&&z<CVIZ1+QI(1)){snprintf(o,n,x<CVIX0||z<CVIZ0?"THE BRIDGE WING":"THE NAVIGATION BRIDGE");return;}
+  if(y<CVHC&&y>CVHD-QI(1)&&qabs(x)<CVHW+QI(1)){snprintf(o,n,z>QI(-20)?"HANGAR BAY 1":"HANGAR BAY 2");return;}
+  if(y<CVFD-QL(5,10)&&y>CVCW-QI(1)){q32 s,f;cvAxisOf(x,z,&s,&f);if(x<cvXL(z)&&z>QI(-140)&&z<QI(-120))snprintf(o,n,"THE LSO PLATFORM");else snprintf(o,n,"THE DECK-EDGE CATWALK");return;}
+  if(y<CVHD){snprintf(o,n,"IN THE ATLANTIC");return;}
+  q32 s,f;cvAxisOf(x,z,&s,&f);
+  if(s>QI(-2)&&s<CVLEN&&qabs(f)<CVLW){snprintf(o,n,s<QI(85)?"THE LANDING AREA \xc2\xb7 THE WIRES":"THE LANDING AREA");return;}
+  if(z>QI(60)&&qabs(x)<QI(14)){snprintf(o,n,"THE BOW CATAPULTS");return;}
+  if(x>QI(12)&&z<CVIZ0&&z>QI(-150)){snprintf(o,n,"AFT OF THE ISLAND");return;}
+  if(x>QI(16)&&z>=CVIZ0&&z<CVIZ1+QI(4)){snprintf(o,n,"THE FOOT OF THE ISLAND");return;}
+  if(z<QI(-150)){snprintf(o,n,"THE FANTAIL END OF THE DECK");return;}
+  if(x<QI(-18)&&z>QI(-50)&&z<QI(55)){snprintf(o,n,"THE WAIST CATAPULTS");return;}
+  snprintf(o,n,z>QI(40)?"THE BOW":"THE FLIGHT DECK");
+}
+/* 1 ladder (a=which, b=dir), 2 elevator, 3 thing, 4 gate, 5 LSO pickle */
+static int cvTarget(int*a,int*b){
+  for(int l=0;l<3;l++){const CvLad*L=&CVLAD[l];for(int e=0;e<2;e++){const int k=e?L->n-1:0;if(hyp2(PL.x-L->p[k][0],PL.z-L->p[k][2])<QL(16,10)&&qabs(PL.y-L->p[k][1])<QI(1)){*a=l;*b=e;return 1;}}}
+  for(int e=0;e<CVNE;e++){const CvEl*E=&cvel[e];const q32 ax=QM(QI(E->side),PL.x);if(PL.z>E->z0&&PL.z<E->z1&&ax>QI(13)&&ax<CVEX1&&(qabs(PL.y-CVFD)<QI(1)||qabs(PL.y-CVHD)<QI(1))){*a=e;return 2;}}
+  {const q32 xe=cvXL(QI(-131));if(PL.x<xe&&PL.x>xe-QI(5)&&PL.z>QI(-139)&&PL.z<QI(-123)&&PL.y<CVFD)return 5;}
+  int bi=-1;q32 bd=QHUGE;for(int i=0;i<nCvth;i++){const CvThing*t=&cvth[i];if(qabs(PL.y-t->y)>QI(2))continue;const q32 d=hyp2(PL.x-t->x,PL.z-t->z);if(d<t->r&&d<bd){bd=d;bi=i;}}
+  if(bi>=0){*a=bi;return 3;}
+  if(hyp2(PL.x-CVGX,PL.z-CVGZ)<QI(5)&&qabs(PL.y-CVFD)<QI(1))return 4;
+  return 0;
+}
+static const char*const CVFACT[]={
+  "Gerald R. Ford (CVN 78): first of her class, commissioned 22 July 2017. 338 m long, 78 m across the flight deck, about 100,000 tons.",
+  "Two A1B reactors. They make about three times the electricity of a Nimitz: enough for EMALS, the arresting gear and the radar.",
+  "The island is smaller than a Nimitz's and sits about 43 m further aft, which frees the deck for more sorties.",
+  "Three elevators instead of four: two to starboard forward of the island, one to port. Weapons come up eleven Advanced Weapons Elevators.",
+  "About 4,500 sailors and aviators live aboard when the air wing is embarked.",
+  "Designed for 160 sorties a day, 270 in a surge. The deck is laid out like a pit stop: jets are refuelled and rearmed where they park."};
+static const char*cvThingSay(const CvThing*t,int k){
+  static char b[220];
+  switch(t->kind){
+  case CT_HORNET:return "F/A-18E/F Super Hornet: 18.3 m long, two GE F414s. The wingtips fold up so more of them fit on the deck and in the hangar.";
+  case CT_GROWLER:return "EA-18G Growler: a Super Hornet that jams radar. The pods on its wingtips listen for the other side's emitters.";
+  case CT_F35:return "F-35C Lightning II: the carrier version, with a bigger wing that folds and a tailhook. Stealthy, so it carries its weapons inside.";
+  case CT_E2:return "E-2D Advanced Hawkeye: the 7.3 m rotodome turns six times a minute. Its wings fold back alongside the fuselage.";
+  case CT_HELO:return "MH-60 Seahawk family: plane guard, search and rescue, and vertical replenishment. The rotor blades fold aft for stowage.";
+  case CT_TILLY:return "Tilly, the crash crane: if a jet breaks on the deck, Tilly picks it up and clears the landing area.";
+  case CT_TOW:return "A spotting dolly: it tows a jet backwards into a tight parking spot.";
+  case CT_CREW:for(int j=0;j<JC_N;j++)if(!strcmp(t->n,CVJN[j]))return CVJS[j];return "Hey.";
+  case CT_LENS:return "The IFLOLS, the Fresnel lens: pilots fly the amber 'meatball' against the green datum lights to stay on the 3.5 degree glideslope.";
+  case CT_WIRES:return "Advanced Arresting Gear: three wires. Water twisters and an induction motor stop a 25 ton jet from 140 knots in about 100 m.";
+  case CT_CAT:return "EMALS: a linear induction motor 90 m long throws a jet to flying speed in about two seconds. No steam, no water brake.";
+  case CT_CAPT:snprintf(b,sizeof b,"\"Steady on course zero-one-zero, 30 knots, wind over the deck. %s\"",CVFACT[k%6]);return b;
+  case CT_HELM:return "\"Helm aye. She steers with a little wheel and a throttle panel these days.\"";
+  case CT_BOSS:snprintf(b,sizeof b,"\"Launches %d, traps %d, bolters %d, wave-offs %d today. Now get off my glass.\"",cvLaunches,cvTraps,cvBolters,cvWaveoffs);return b;
+  default:return "";
+  }
+}
+static void cvUse(void){
+  if(cvRide.on||cvMobT>=0)return;
+  int a=0,b=0;static int fact=0;
+  switch(cvTarget(&a,&b)){
+  case 1:cvRideStart(a,b);break;
+  case 2:{const CvEl*E=&cvel[a];if(E->t<CVET)break;cvElevGo(a);
+    const q32 ax=QM(QI(E->side),PL.x);snprintf(cvSayS,sizeof cvSayS,ax>CVEX0?"%s: going %s. Stay inside the yellow line.":"Calling %s %s.",E->n,ax>CVEX0?(E->y>QI(13)?"down to the hangar":"up to the flight deck"):(E->y>QI(13)?"down":"up"));cvSayT=QI(3);break;}
+  case 3:{const CvThing*t=&cvth[a];snprintf(cvSayS,sizeof cvSayS,"%s",cvThingSay(t,fact++));cvSayT=QI(6);sndTone(0,QL(6,100),OSC_SINE,QI(900),QI(1100),QL(2,100),0,0);break;}
+  case 4:snprintf(cvSayS,sizeof cvSayS,"Walk through the grey ring to go back to the dacha.");cvSayT=QI(3);break;
+  case 5:cvLsoT=QI(20);snprintf(cvSayS,sizeof cvSayS,"You take the pickle switch. The next jet on the ball gets the wave-off lights.");cvSayT=QI(4);sndTone(0,QL(1,10),OSC_SQUARE,QI(600),QI(600),QL(3,100),0,0);break;
+  default:break;
+  }
+}
+static void cvUpdate(q32 dt){
+  cvT+=dt;cvGateCD-=dt;cvFlash=maxd(0,cvFlash-QM(dt,QL(15,10)));cvSayT=maxd(0,cvSayT-dt);cvSuspT=maxd(0,cvSuspT-dt);cvFoulT=maxd(0,cvFoulT-dt);cvLsoT=maxd(0,cvLsoT-dt);
+  {const q32 d=PL.z-CVGZ;if(cvGateCD<=0&&QM(cvPrevD,d)<=0&&qabs(PL.x-CVGX)<QL(14,10)&&qabs(PL.y-CVFD)<QL(26,10)&&!cvRide.on){cvLeave();return;}cvPrevD=d;}
+  cvElevMove(dt);
+  for(int j=0;j<CVNJ;j++)cvJetUpdate(j,dt);
+  for(int c=2;c<CVNC;c++)cvJBD[c]=0;
+  /* jets on deck shove you out of the way */
+  for(int j=0;j<CVNJ;j++){const CvJet*J=&cvj[j];if(J->y>CVFD+QI(1)||qabs(PL.y-CVFD)>QI(2))continue;const q32 dx=PL.x-J->x,dz=PL.z-J->z,d=hyp2(dx,dz);if(d<QI(6)&&d>QL(1,1000)){PL.x=J->x+QM(QD(dx,d),QI(6));PL.z=J->z+QM(QD(dz,d),QI(6));}}
+  cvRideUpdate(dt);
+  /* over the side: the plane guard fishes you out */
+  if(cvMobT<0&&!cvRide.on&&PL.y<QL(5,10)&&!(qabs(PL.x)<CVHW&&PL.z>CVHZ0&&PL.z<CVHZ1&&PL.y>QI(6))){cvMobT=0;sndNoise(0,QI(1),FT_LP,QI(500),QL(6,10),QL(35,100),0,0);toast("MAN OVERBOARD! MAN OVERBOARD!",0xffff5a3c,QI(3));}
+  if(cvMobT>=0){cvMobT+=dt;PL.vx=PL.vz=0;PL.vy=0;PL.y=mind(PL.y,0);cvFadeT=clampd(QD(cvMobT-QL(15,10),QI(1)),0,QI(1));
+    if(cvMobT>QL(35,10)){cvMobT=-1;cvFadeT=0;PL.x=QI(17);PL.z=QI(-40);PL.y=CVFD;PL.ecam=PL.y+QL(162,100);PL.yaw=-M_PI/2;PL.grounded=1;toast("THE PLANE GUARD HELO HOISTED YOU OUT. STAY OFF THE EDGE.",0xff9fd8ff,QI(3));}}
+  if(PL.vy<QI(-14))PL.vy=QI(-14);
+  cvWhereAt(cvWhere,sizeof cvWhere);
+  {uint32_t h=2166136261u;for(const char*p=cvWhere;*p;p++)h=(h^(uint8_t)*p)*16777619u;int seen=0;for(int i=0;i<cvSeenN;i++)if(cvSeen[i]==h)seen=1;
+    if(!seen&&cvSeenN<64&&!cvRide.on&&cvMobT<0){cvSeen[cvSeenN++]=h;if(cvSeenN>1){score+=QI(25);char b[140];snprintf(b,sizeof b,"%s \xc2\xb7 +25",cvWhere);toast(b,0xff9fd8ff,QL(22,10));}}}
+  cvPrompt[0]=0;
+  if(!cvRide.on&&cvMobT<0){int a=0,b=0;switch(cvTarget(&a,&b)){
+    case 1:snprintf(cvPrompt,sizeof cvPrompt,"*F* %s",b?CVLAD[a].n1:CVLAD[a].n0);break;
+    case 2:{const CvEl*E=&cvel[a];const q32 ax=QM(QI(E->side),PL.x);if(E->t<CVET)snprintf(cvPrompt,sizeof cvPrompt,"%s is moving",E->n);
+      else if(ax>CVEX0)snprintf(cvPrompt,sizeof cvPrompt,"*F* take %s %s",E->n,E->y>QI(13)?"down to the hangar":"up to the flight deck");
+      else if(qabs(E->y-PL.y)>QI(2))snprintf(cvPrompt,sizeof cvPrompt,"*F* call %s",E->n);break;}
+    case 3:snprintf(cvPrompt,sizeof cvPrompt,cvth[a].kind==CT_CREW||cvth[a].kind>=CT_CAPT?"*F* talk to the %s":"*F* look at the %s",cvth[a].n);break;
+    case 4:snprintf(cvPrompt,sizeof cvPrompt,"Walk through the ring to go home");break;
+    case 5:snprintf(cvPrompt,sizeof cvPrompt,cvLsoT>0?"The pickle is armed: the next jet gets waved off":"*F* take the LSO's pickle switch");break;}}
+  /* the wind over the deck, the sea below */
+  cvWindT-=dt;if(cvWindT<=0){cvWindT=QL(35,100);const int in=PL.y<CVHC&&qabs(PL.x)<CVHW;
+    sndNoise(0,QL(5,10),FT_LP,in?QI(220):QI(520),QL(5,10),in?QL(25,1000):QL(6,100),0,0);if(!in)sndNoise(0,QL(5,10),FT_BP,QI(1800),QL(4,10),QL(15,1000),0,0);
+    for(int j=0;j<CVNJ;j++){const CvJet*J=&cvj[j];if(J->eng<=0)continue;const q32 g=cvLoud(J->x,J->y,J->z,QM(QL(16,100),J->eng)+QM(QL(2,10),J->ab));if(g>QL(4,1000))sndNoise(0,QL(45,100),FT_LP,QI(300)+QM(J->eng,QI(900))+QM(J->ab,QI(900)),QL(6,10),g,cvPan(J->x,J->z),0);}}
+  PL.hp=mind(QI(100),PL.hp+dt*2);
+}
+
+/* ---- drawing ---- */
+static q32 cvWave(q32 x,q32 z){const q32 zz=z+QM(cvT,CVSPD);
+  return QM(QL(35,100),qsin(QM(x,QL(6,100))+QM(zz,QL(4,100))+QM(cvT,QL(9,10))))+QM(QL(2,10),qsin(QM(x,QL(17,100))-QM(zz,QL(11,100))+QM(cvT,QL(17,10))))+QM(QL(1,10),qsin(QM(x+zz,QL(31,100))+QM(cvT,QL(26,10))));}
+static void cvSea(void){
+  /* the deep water under the surface, then the surface in rings round the camera */
+  const q32 cy=CYAW;q32 r[40];int nr=0;r[nr++]=0;while(nr<40&&r[nr-1]<FAR){r[nr]=QM(r[nr-1],QL(122,100))+QI(5);nr++;}r[nr-1]=mind(r[nr-1],QM(FAR,QL(97,100)));
+  const int NA=32;cMat(TX_FLAT,QI(10),QI(30),QI(44),QI(1),0,0);
+  for(int a=0;a<NA;a++){const q32 a0=QD(QM(QI(a),TAU),QI(NA)),a1=QD(QM(QI(a+1),TAU),QI(NA)),am=(a0+a1)/2;if(qabs(wrapA(am-cy))>QL(14,10))continue;
+    for(int k=0;k+1<nr;k+=4){const int k2=tmini(k+4,nr-1);const q32 ra=r[k],rb=r[k2];
+      ctri(CX+QM(qsin(a0),ra),QI(-4),CZ+QM(qcos(a0),ra),CX+QM(qsin(a1),ra),QI(-4),CZ+QM(qcos(a1),ra),CX+QM(qsin(a1),rb),QI(-4),CZ+QM(qcos(a1),rb),0);
+      ctri(CX+QM(qsin(a0),ra),QI(-4),CZ+QM(qcos(a0),ra),CX+QM(qsin(a1),rb),QI(-4),CZ+QM(qcos(a1),rb),CX+QM(qsin(a0),rb),QI(-4),CZ+QM(qcos(a0),rb),0);}}
+}
+static void cvSeaTop(void){
+  const q32 cy=CYAW;q32 r[40];int nr=0;r[nr++]=QI(1);while(nr<40&&r[nr-1]<FAR){r[nr]=QM(r[nr-1],QL(122,100))+QI(5);nr++;}r[nr-1]=mind(r[nr-1],QM(FAR,QL(97,100)));
+  const int NA=32;
+  for(int a=0;a<NA;a++){const q32 a0=QD(QM(QI(a),TAU),QI(NA)),a1=QD(QM(QI(a+1),TAU),QI(NA)),am=(a0+a1)/2;if(qabs(wrapA(am-cy))>QL(14,10))continue;
+    const q32 s0=qsin(a0),c0=qcos(a0),s1=qsin(a1),c1=qcos(a1);
+    for(int k=0;k+1<nr;k++){const q32 ra=r[k],rb=r[k+1],fa=ra<QI(300)?QI(1):QD(QI(300),ra),fb=rb<QI(300)?QI(1):QD(QI(300),rb);
+      const q32 x00=CX+QM(s0,ra),z00=CZ+QM(c0,ra),x10=CX+QM(s1,ra),z10=CZ+QM(c1,ra),x01=CX+QM(s0,rb),z01=CZ+QM(c0,rb),x11=CX+QM(s1,rb),z11=CZ+QM(c1,rb);
+      const q32 h00=QM(cvWave(x00,z00),fa),h10=QM(cvWave(x10,z10),fa),h01=QM(cvWave(x01,z01),fb),h11=QM(cvWave(x11,z11),fb);
+      kWaterTri(x00,h00,z00,x10,h10,z10,x11,h11,z11,QI(3));kWaterTri(x00,h00,z00,x11,h11,z11,x01,h01,z01,QI(3));}}
+}
+/* foam: the wake astern and the bow wave down both sides */
+static void cvFoam(q32 x0,q32 z0,q32 x1,q32 z1,q32 x2,q32 z2,q32 x3,q32 z3,q32 a){
+  if(a<QL(3,100))return;cMat(TX_FLAT,QI(232),QI(240),QI(244),QI(1),3,1);MA=mind(QL(9,10),a);
+  const q32 y=QL(45,100);ctri(x0,y,z0,x1,y,z1,x2,y,z2,0);cMat(TX_FLAT,QI(232),QI(240),QI(244),QI(1),3,1);MA=mind(QL(9,10),a);ctri(x0,y,z0,x2,y,z2,x3,y,z3,0);}
+static void cvWake(void){
+  for(int i=0;i<24;i++){const q32 za=QI(-160)-QI(i*22),zb=za-QI(22),wa=QI(16)+QM(QI(i*22),QL(12,100)),wb=wa+QM(QI(22),QL(12,100));
+    if(hyp2(CX,(za+zb)/2-CZ)>FAR)continue;const q32 a=QM(QL(75,100),QI(1)-QD(QI(i),QI(24)));
+    for(int l=-2;l<2;l++){const q32 fl=QL(7,10)+QM(QL(3,10),vnoise(QI(l*7),QD(za+QM(cvT,CVSPD),QI(9)),811,0));
+      cvFoam(QM(wa,QI(l))/2,za,QM(wa,QI(l+1))/2,za,QM(wb,QI(l+1))/2,zb,QM(wb,QI(l))/2,zb,QM(a,fl)*(qabs(QI(l)+QL(5,10))<QI(1)?1:1));}}
+  for(int s=-1;s<=1;s+=2)for(q32 z=QI(40);z<QI(152);z+=QI(8)){const q32 xa=QM(QI(s),cvHbW(z)),xb=QM(QI(s),cvHbW(z+QI(8))),w=QM(QI(s),QI(2)+QM(QI(152)-z,QL(4,100)));
+    const q32 fl=QL(6,10)+QM(QL(4,10),vnoise(QI(s*3),QD(z+QM(cvT,CVSPD),QI(5)),812,0));cvFoam(xa,z,xa+w,z,xb+w,z+QI(8),xb,z+QI(8),QM(QL(7,10),fl));}
+}
+static void cvDrawJet(const CvJet*J,int j){
+  if(J->st==CJ_FLY&&hyp3(J->x-CX,J->y-CY,J->z-CZ)>FAR)return;
+  const M34 M=mC(4,mT(J->x,J->y,J->z),mRY(J->yaw),mRX(-J->pit),mRZ(J->roll));
+  setWire(QI(160),QI(220),QI(255));drawMesh(&M_CVHORNET,M);
+  if(J->gear>0)drawMesh(&M_CVHGEAR,M);
+  if(J->hook>0)drawMesh(&M_CVHOOK,mMul(M,mC(2,mT(0,QL(16,10),QI(-6)),mRX(QM(J->hook,QL(5,10))))));
+  if(J->ab>QL(5,100)){static const q32 C1[3]={QI(1),QL(55,100),QL(25,100)};const q32 fl=QI(1)+QM(QL(15,100),qsin(QM(cvT,QI(53))+QI(j)));
+    for(int s=-1;s<=1;s+=2)drawMeshO(&M_CVFLAME,mMul(M,mC(2,mT(QM(QI(s),QL(62,100)),QL(195,100),QL(-83,10)),mS(QL(42,100),QL(42,100),QM(QM(J->ab,QI(5)),fl)))),DO(.lit=1,.blend=2,.tint=C1));}
+  else if(J->eng>QL(5,10)){static const q32 C2[3]={QL(5,10),QL(28,100),QL(12,100)};for(int s=-1;s<=1;s+=2)drawMeshO(&M_CVFLAME,mMul(M,mC(2,mT(QM(QI(s),QL(62,100)),QL(195,100),QL(-83,10)),mS(QL(4,10),QL(4,10),QL(8,10)))),DO(.lit=1,.blend=2,.tint=C2));}
+  /* its shadow on the deck */
+  if(MODE!=RTM&&J->y<CVFD+QI(40)&&qabs(J->x)<QI(45)&&J->z>QI(-170)&&J->z<QI(170)){cMat(TX_FLAT,0,0,0,QI(1),1,1);const q32 y=CVFD+QL(3,100),c=qcos(J->yaw),s=qsin(J->yaw);
+    #define SP(a,b) J->x+QM(c,a)+QM(s,b),y,J->z-QM(s,a)+QM(c,b)
+    ctri(SP(0,QL(105,10)),SP(QL(68,10),QI(-3)),SP(QL(-68,10),QI(-3)),0);ctri(SP(QI(2),QI(-1)),SP(QI(2),QI(-8)),SP(QI(-2),QI(-8)),0);ctri(SP(QI(2),QI(-1)),SP(QI(-2),QI(-8)),SP(QI(-2),QI(-1)),0);
+    #undef SP
+  }
+}
+static void cvDrawHelo(void){
+  const q32 a=QM(cvT,QL(7,100)),x=QI(120)+QM(qsin(a),QI(340)),z=QM(qcos(a),QI(420)),y=QI(45)+QM(QI(6),qsin(QM(cvT,QL(3,10)))),yaw=a+M_PI/2;
+  if(hyp3(x-CX,y-CY,z-CZ)>FAR)return;
+  const M34 M=mC(3,mT(x,y,z),mRY(yaw),mRZ(QL(18,100)));setWire(QI(200),QI(220),QI(255));drawMesh(&M_CVHELO,M);
+  cMat(TX_FLAT,0,0,0,QI(1),1,1);const q32 hy=QI(4),R=QL(82,10);
+  for(int i=0;i<12;i++){const q32 b0=QD(QM(QI(i),TAU),QI(12)),b1=QD(QM(QI(i+1),TAU),QI(12));q32 P[3][3]={{0,hy,QL(3,10)},{QM(qsin(b0),R),hy,QL(3,10)+QM(qcos(b0),R)},{QM(qsin(b1),R),hy,QL(3,10)+QM(qcos(b1),R)}};
+    q32 W[3][3];for(int k=0;k<3;k++){const q32*m=M.m;W[k][0]=QM(m[0],P[k][0])+QM(m[1],P[k][1])+QM(m[2],P[k][2])+m[3];W[k][1]=QM(m[4],P[k][0])+QM(m[5],P[k][1])+QM(m[6],P[k][2])+m[7];W[k][2]=QM(m[8],P[k][0])+QM(m[9],P[k][1])+QM(m[10],P[k][2])+m[11];}
+    if(i&1)ctri(W[0][0],W[0][1],W[0][2],W[1][0],W[1][1],W[1][2],W[2][0],W[2][1],W[2][2],0);}
+}
+static void cvDrawDeckGear(void){
+  /* elevators */
+  for(int e=0;e<CVNE;e++){const CvEl*E=&cvel[e];setWire(QI(200),QI(200),QI(120));drawMesh(&M_CVPLAT,E->side>0?mT(0,E->y,E->z0):mC(2,mT(0,E->y,E->z1),mRY(M_PI)));}
+  /* jet blast deflectors: hinged at the forward edge, the top tips aft */
+  for(int c=0;c<CVNC;c++){const CvCat*k=&CVCAT[c];const q32 l=hyp2(k->x1-k->x0,k->z1-k->z0),ux=QD(k->x1-k->x0,l),uz=QD(k->z1-k->z0,l),hx=k->x0-QM(ux,QI(9)),hz=k->z0-QM(uz,QI(9));
+    if(hyp2(hx-CX,hz-CZ)>QI(300))continue;const q32 th=QM(cvJBD[c],QL(87,100)),L=QL(42,10),bx=hx-QM(QM(ux,qcos(th)),L),bz=hz-QM(QM(uz,qcos(th)),L),by=CVFD+QL(3,100)+QM(qsin(th),L);
+    const q32 px=QM(uz,QI(5)),pz=-QM(ux,QI(5));setWire(QI(220),QI(220),QI(160));
+    cMat(TX_FLAT,QI(128),QI(132),QI(138),QI(1),0,1);ctri(hx+px,CVFD+QL(3,100),hz+pz,hx-px,CVFD+QL(3,100),hz-pz,bx-px,by,bz-pz,0);ctri(hx+px,CVFD+QL(3,100),hz+pz,bx-px,by,bz-pz,bx+px,by,bz+pz,0);
+    /* the shuttle in its slot */
+    q32 sx=k->x0,sz=k->z0;if(c<CVNJ&&cvj[c].st==CJ_LAUNCH){sx=cvj[c].x;sz=cvj[c].z;}
+    cMat(TX_FLAT,QI(200),QI(170),QI(40),QI(1),0,0);ctri(sx-QL(2,10),CVFD+QL(15,100),sz+QL(6,10),sx+QL(2,10),CVFD+QL(15,100),sz+QL(6,10),sx,CVFD+QL(15,100),sz-QL(6,10),0);}
+  /* the wires, on their bow springs; one pulled out by a jet */
+  for(int w=0;w<3;w++){q32 ax,az,bx,bz;cvAxis(CVWS[w],-QI(15),&ax,&az);cvAxis(CVWS[w],QI(15),&bx,&bz);if(hyp2((ax+bx)/2-CX,(az+bz)/2-CZ)>QI(260))continue;
+    const q32 y=CVFD+QL(12,100);cMat(TX_FLAT,QI(40),QI(40),QI(42),QI(1),0,1);setWire(QI(200),QI(200),QI(200));
+    if(w==1&&cvWire>=0){q32 mx,mz;cvAxis(CVWS[1]+maxd(0,cvWireS),0,&mx,&mz);trRope(ax,y,az,mx,y,mz,QL(6,100));trRope(mx,y,mz,bx,y,bz,QL(6,100));}
+    else trRope(ax,y,az,bx,y,bz,QL(6,100));}
+  /* the lens: the meatball and the green datums; the red wave-off lights flash when it is foul */
+  {const q32 x=cvXL(QI(-92))+QL(5,10),z=QI(-92),d=hyp2(x-CX,z-CZ);if(d<QI(400)){static const q32 AMB_[3]={QI(1),QL(65,100),QL(1,10)},GRN[3]={QL(2,10),QI(1),QL(3,10)},RD[3]={QI(1),QL(1,10),QL(1,10)};
+      glowBox(x,CVFD+QL(24,10)+QM(QL(4,10),qsin(QM(cvT,QL(7,10)))),z,QL(5,10),QL(5,10),QL(5,10),I3,AMB_);
+      for(int s=-1;s<=1;s+=2)for(int k=0;k<4;k++)glowBox(x+QM(QI(s),QI(2)+QI(k)/2),CVFD+QL(24,10),z,QL(3,10),QL(25,100),QL(25,100),I3,GRN);
+      if((cvFoulT>0||cvLsoT>0)&&QT(cvT*4)%2)for(int s=-1;s<=1;s+=2)glowBox(x+QM(QI(s),QL(6,10)),CVFD+QL(36,10),z,QL(35,100),QL(35,100),QL(35,100),I3,RD);}}
+}
+static void cvRender(void){
+  if(MODE==M_VECTOR){FR=FG=FB=0;}else if(LUSHY){FR=LFOG[0];FG=LFOG[1];FB=LFOG[2];}else{FR=FOGC[0];FG=FOGC[1];FB=FOGC[2];}
+  triCount=0;
+  if(LUSHY)lushInit();
+  drawSky();memset(zb,0,sizeof(q32)*W*H);
+  setWire(QI(30),QI(80),QI(120));cvSea();
+  setWire(QI(200),QI(210),QI(220));drawStatics(KSTv,nKST);
+  cvDrawDeckGear();
+  for(int j=0;j<CVNJ;j++)cvDrawJet(&cvj[j],j);
+  cvDrawHelo();
+  if(hyp2(CVGX-CX,CVGZ-CZ)<QI(90)){kGateSwirl(CVGX,CVFD,CVGZ,0,cvT);
+    for(int i=0;i<12;i++){const q32 a=QM(cvT,QL(35,100))+i*QL(52,100),x=CVGX+QM(qsin(a),QL(25,10)),z=CVGZ+QM(qcos(a),QL(4,10)),y=CVFD+QL(6,10)+QM(QI(3),QL(5,10)+QM(QL(5,10),qsin(QM(cvT,QL(11,10))+i*QL(23,10)))),f=QL(6,10)+QM(QL(4,10),qsin(cvT*5+QI(i)));
+      cMat(TX_FLAT,160*f,200*f,255*f,QI(1),2,1);kDot(x,y,z,QL(7,100));}}
+  if(thirdPerson){setWire(QI(255),QI(120),QI(60));drawSoldier();}
+  setWire(QI(60),QI(150),QI(200));cvSeaTop();cvWake();
   ruleAim();ruleDrawWorld();if(!thirdPerson&&PL.alive&&ruleOut)drawRuleVM();
   if(MODE==RTM)rtResolve();
   if(LUSHY){lushSplat();drawFlare();}
@@ -9617,11 +10631,12 @@ static void togglePeace(void){
   if(inCh){toast("THE SLIPGATE IS THE WAY HOME",0xffc8a0ff,QI(2));return;}
   peace=!peace;rtStaticsBuilt=-1;
   if(peace){
-    if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();obBuild();pMeadows();}beachBuild();mcBuild();afBuild();sgSetup();tgSetup();
+    if(!peaceBuilt){peaceBuild();peaceSettle();muBuild();obBuild();pMeadows();}beachBuild();mcBuild();afBuild();sgSetup();tgSetup();cgSetup();
     nMunis=0;nArty=0;ewOn=0;OBJ.on=0;PL.reload=0;birdT=QL(5,10);pSit=0;
     toast("PEACE. THE DRONES ARE GOING HOME.",0xff7dff8a,QI(3));toast("Visit the dachas and the animals \xc2\xb7 F use \xc2\xb7 R eat \xc2\xb7 P back to war",0xffe8e4d2,QI(4));toast("BEACH PARTY ON THE NORTH SHORE \xc2\xb7 COCONUT FUNWORLD \xc2\xb7 JET SKI RACE \xc2\xb7 THE MAGIC RIVER",0xffff6ad5,QI(4));toast("F1 STREET CIRCUIT ON THE SOUTH COAST \xc2\xb7 SOFT TYRES \xc2\xb7 THE MONACO GRAND PRIX",0xffff3b30,QI(4));toast("A MUSEUM OF OLIVER HEAVISIDE AND RICHARD D JAMES STANDS IN THE MIDDLE OF THE STEPPE",0xffffd27a,QI(4));
     if(sgPlot>=0){char b[96];snprintf(b,sizeof b,"A SLIPGATE HUMS BEHIND %s",plots[sgPlot].n);toast(b,0xffc8a0ff,QI(4));}
     if(tgPlot>=0){char b[96];snprintf(b,sizeof b,"A GREEN SLIPGATE BEHIND %s: THE TALLWOOD",plots[tgPlot].n);toast(b,0xffa8f0b0,QI(4));}
+    if(cgPlot>=0){char b[96];snprintf(b,sizeof b,"A GREY STEEL SLIPGATE BEHIND %s: USS GERALD R. FORD",plots[cgPlot].n);toast(b,0xff9fd8ff,QI(4));}
     sndTone(0,QL(5,10),OSC_SINE,QI(523),QI(523),QL(6,100),0,1);sndTone(QL(25,100),QL(5,10),OSC_SINE,QI(659),QI(659),QL(6,100),0,1);sndTone(QL(5,10),QL(9,10),OSC_SINE,QI(784),QI(784),QL(6,100),0,1);
   }else{
     if(pRide>=0){critDismount();}beachOff();mcOff();pSit=0;PL.crouch=0;spawnT=QI(6);fpvT=QI(18);nextObjective();
@@ -9629,7 +10644,7 @@ static void togglePeace(void){
   }
 }
 
-static void peaceReset(void){trReset();afReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;obView=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
+static void peaceReset(void){trReset();cvReset();afReset();ruleOut=0;msState=0;if(inCh){inCh=0;setFar(QI(82),QI(26));}chGateCD=0;peace=0;pSit=0;obView=0;pRide=-1;beachReset();mcReset();for(int i=0;i<nCrit;i++){crit[i].follow=0;crit[i].shorn=0;crit[i].cd=0;}pWater=0;pHarv=0;pGifts=0;memset(basket,0,sizeof basket);for(int i=0;i<nPlots;i++)plots[i].visited=0;
   for(int i=0;i<nGard;i++){gard[i].met=0;gard[i].want=-1;gard[i].lineT=0;}}
 /* ---- photo mode (O): the world stops, the camera comes loose and flies anywhere, the HUD goes; O or Esc puts it back where it was.
    RAYTRACE keeps accumulating while the camera holds still, so a still shot converges to a clean frame. ---- */
@@ -9907,6 +10922,7 @@ static int ptHidden(const q32*pp){
   return 1;}
 /* HUD */
 static void chHUD(q32 c0,q32 y0,q32 cw,q32 span){
+  if(chWorld==2){cvHUD(c0,y0,cw,span);return;}
   if(chWorld){trHUD(c0,y0,cw,span);return;}
   const q32 s=UI,w=QI(CW),h=QI(CH);char b[200];
   {const q32 an=wrapA(qatan2(0-PL.x,KGZ-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0xc8a0ff));
@@ -10431,6 +11447,33 @@ static void kWallHUD(void){
       const q32 x0=16*s+textW(b,12*s,0)+10*s;for(int st=0;st<16;st++){const int on=st==m->shown,pl=m->prob[st]<m->p[MP_DENS];fillRect(x0+st*9*s,86*s,7*s,8*s,on?HEX(0xff7a5a):pl?RGBA(255,215,140,QL(8,10)):RGBA(255,255,255,QL(18,100)));}}}
   snprintf(b,sizeof b,"NOVELTIES PLACED %d \xc2\xb7 IN HAND: %s",kPlaced,kCarry>=0?KNOVNAME[kCarry]:"nothing");txt(b,16*s,112*s,HEX(0xb9b39a),12*s,AL_LEFT);
   if(trPanel>=0)trPanelDraw();
+}
+
+/* ---- the HUD ---- */
+static void cvHUD(q32 c0,q32 y0,q32 cw,q32 span){
+  const q32 s=UI,w=QI(CW),h=QI(CH);char b[220];
+  {const q32 an=wrapA(qatan2(CVGX-PL.x,CVGZ-PL.z)-PL.yaw),x=c0+QM(clampd(QD(an,(span/2)),QI(-1),QI(1)),cw)/2;tri2(x,y0-18*s,7*s,M_PI,HEX(0x9fd8ff));
+    snprintf(b,sizeof b,"\xe2\x96\xb6 SLIPGATE HOME  %dm",(int)QT(jsround(hyp2(PL.x-CVGX,PL.z-CVGZ))));txt(b,c0,y0+44*s,HEX(0x9fd8ff),14*s,AL_CENTER);}
+  txt("USS GERALD R. FORD (CVN 78)",16*s,30*s,HEX(0x9fd8ff),20*s,AL_LEFT);
+  txt(cvWhere,16*s,52*s,HEX(0xf2efe4),14*s,AL_LEFT);
+  snprintf(b,sizeof b,"SCORE %d \xc2\xb7 PLACES %d \xc2\xb7 LAUNCHES %d \xc2\xb7 TRAPS %d \xc2\xb7 BOLTERS %d \xc2\xb7 WAVE-OFFS %d",(int)QT(qfloor(score)),cvSeenN,cvLaunches,cvTraps,cvBolters,cvWaveoffs);txt(b,16*s,72*s,HEX(0xb9b39a),12*s,AL_LEFT);
+  /* the air plan: what each jet is doing */
+  for(int j=0;j<CVNJ;j++){const CvJet*J=&cvj[j];const char*st="";
+    switch(J->st){case CJ_TAXI:st="TAXIING TO THE CAT";break;case CJ_HOLD:st="HOLDING";break;case CJ_HOOK:st="ON THE CAT, JBD UP";break;case CJ_RUN:st=J->susp?"LAUNCH SUSPENDED":"RUN-UP, AFTERBURNER";break;case CJ_LAUNCH:st="LAUNCHING";break;
+      case CJ_FLY:st=J->s<cvMain[j].off[1]?"CLIMBING OUT":J->s<cvMain[j].off[3]?"IN THE PATTERN":J->s<cvMain[j].off[4]?"THE 180":"ON THE BALL";break;case CJ_GO:st="GOING AROUND";break;case CJ_TRAP:st="TRAPPED";break;case CJ_BACK:st="WIRE OUT, HOOK UP";break;}
+    snprintf(b,sizeof b,"CAT %d \xc2\xb7 %s \xc2\xb7 %s",j+1,J->cs,st);txt(b,16*s,(94+j*16)*s,J->st==CJ_FLY&&J->s>cvMain[j].off[4]?HEX(0xffd27a):HEX(0xc8d8e4),12*s,AL_LEFT);}
+  bar(16*s,h-38*s,220*s,8*s,PL.stam/100,HEX(0xffd400));
+  if(cvT<QI(7)){const q32 a=clampd(mind(QD(cvT,QL(8,10)),QD((QI(7)-cvT),QL(12,10))),0,QI(1));gAlpha=a;
+    txt("USS GERALD R. FORD",w/2,QM(h,QL(3,10)),HEX(0x9fd8ff),44*s,AL_CENTER);txt("CVN 78 \xc2\xb7 338 m \xc2\xb7 flight ops in progress \xc2\xb7 F to use things \xc2\xb7 keep out of the landing area",w/2,QM(h,QL(3,10))+30*s,HEX(0xe8e4d2),15*s,AL_CENTER);gAlpha=QI(1);}
+  if(cvFlash>QL(1,100))fillRect(0,0,w,h,RGBA(170,210,255,mind(QL(85,100),cvFlash)));
+  if(cvFadeT>QL(1,100))fillRect(0,0,w,h,RGBA(0,0,0,mind(QI(1),cvFadeT)));
+  if(cvSayT>0){gAlpha=mind(QI(1),QD(cvSayT,QL(5,10)));const q32 fs=14*s,tw=mind(textW(cvSayS,fs,0)+20*s,w-8*s),X=w/2,Y=QM(h,QL(78,100));
+    fillRect(X-tw/2,Y-34*s,tw,30*s,RGBA(14,20,30,QL(85,100)));strokeRect(X-tw/2,Y-34*s,tw,30*s,QI(1),RGBA(150,200,255,QL(6,10)));txt(cvSayS,X,Y-13*s,HEX(0xf2efe4),fs,AL_CENTER);gAlpha=QI(1);}
+  if(cvPrompt[0]){const q32 fs=17*s,y=QM(h,QL(58,100));const char*p=cvPrompt;int key=0;if(!strncmp(p,"*F* ",4)){p+=4;key=1;}
+    const q32 tw=textW(p,fs,0),kw=key?QM(fs,QL(14,10))+8*s:0,x0=w/2-(tw+kw)/2;
+    fillRect(x0-10*s,y-fs-6*s,tw+kw+20*s,fs+16*s,RGBA(0,0,0,QL(45,100)));
+    if(key){fillRect(x0,y-fs-1*s,QM(fs,QL(14,10)),fs+6*s,HEX(0xffd400));txt("F",x0+QM(fs,QL(7,10)),y,HEX(0x1a1a12),fs,AL_CENTER);}
+    txt(p,x0+kw,y,HEX(0xf2efe4),fs,AL_LEFT);}
 }
 
 /* PEACE HUD: harvest stats, basket, prompt, speech bubbles, the nearest dacha on the compass */
@@ -11363,7 +12406,7 @@ static void saveBest(void){for(int alt=0;alt<2;alt++){char p[512];bestPath(p,siz
 static void update(q32 dt){
   if(gstate==GS_PAUSE)return;
   if(gstate==GS_PLAY){
-    gameT+=dt;if(!inCh)updateConceal();updatePlayer(dt);weapon(dt);if(inCh)chUpdate(dt);else if(peace){updatePeace(dt);sgUpdate(dt);tgUpdate(dt);}else director(dt);
+    gameT+=dt;if(!inCh)updateConceal();updatePlayer(dt);weapon(dt);if(inCh)chUpdate(dt);else if(peace){updatePeace(dt);sgUpdate(dt);tgUpdate(dt);cgUpdate(dt);}else director(dt);
     if(PL.alive&&!peace)score+=dt*wave;
     if(PL.alive&&PL.hp<QI(30)){hbT-=dt;if(hbT<=0){hbT=QL(85,100);sndTone(0,QL(12,100),OSC_SINE,QI(60),QI(45),QL(2,10),0,0);sndTone(QL(18,100),QL(12,100),OSC_SINE,QI(55),QI(40),QL(14,100),0,0);}}
     ambT-=dt;if(ambT<=0&&!peace){ambT=rnd(QI(5),QI(13));sndExplosion(rnd(QI(300),QI(900)),rnd(QI(-1),QI(1)),rnd(QL(8,10),QL(16,10)));}
